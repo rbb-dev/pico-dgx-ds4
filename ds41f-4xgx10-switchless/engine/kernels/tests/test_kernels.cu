@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/common.cuh"  // mbar_* and cp_bulk (the bulk-copy pilot)
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
 #include "kernels/tests/npy.h"
@@ -2526,32 +2527,38 @@ static void test_rg() {
     pool.sh_w2 = tile8(shw2, D, I), pool.sh_s2 = dev(shs2);
     uint32_t rr = 2468;
     auto rnd = [&]() { rr = rr * 1664525u + 1013904223u; return rr >> 8; };
-    auto synth = [&](size_t per) {  // [kPoolE][per] scales, tiled: groups of 32 bytes, expert e's off the pair with p = (e % 12) / 11
+    // [kPoolE][per] scales, tiled: groups of 32 bytes. one_in 0: expert e's off the pair with p = (e % 12) / 11 (about half
+    // the groups stay codable); one_in N: one group in N off the pair (the model's experts: 97.97 % coded)
+    auto synth = [&](size_t per, uint32_t one_in) {
       std::vector<uint8_t> h(kPoolE * per);
       for (int e = 0; e < kPoolE; ++e)
         for (size_t gi = 0; gi < per / 32; ++gi) {
           uint8_t* grp = &h[e * per + gi * 32];
           for (int i = 0; i < 32; ++i) grp[i] = rnd() % 5 < 3 ? 120 : 121;
-          if (rnd() % 11 < (uint32_t)(e % 12)) grp[rnd() % 32] = (uint8_t)(116 + rnd() % 4 + (rnd() & 1) * 6);
+          if (one_in ? rnd() % one_in == 0 : rnd() % 11 < (uint32_t)(e % 12)) grp[rnd() % 32] = (uint8_t)(116 + rnd() % 4 + (rnd() & 1) * 6);
         }
       return (const uint8_t*)to_dev(h);
     };
-    pool.w1 = dev_fill16(kPoolE * w13, 1), pool.s1 = synth(s13);
-    pool.w3 = dev_fill16(kPoolE * w13, 3), pool.s3 = synth(s13);
-    pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = synth(s2b);
-    dsk::MoeWeights poolc = pool;  // the same weights with their scales' 1-bit code
-    {
+    pool.w1 = dev_fill16(kPoolE * w13, 1), pool.s1 = synth(s13, 0);
+    pool.w3 = dev_fill16(kPoolE * w13, 3), pool.s3 = synth(s13, 0);
+    pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = synth(s2b, 0);
+    dsk::MoeWeights pool98 = pool;  // the same weights, the model's share of coded scale groups (taken from the F3a tree's test)
+    pool98.s1 = synth(s13, 50), pool98.s3 = synth(s13, 50), pool98.s2 = synth(s2b, 50);
+    auto with_code = [&](const dsk::MoeWeights& w, const char* name) {  // w with its scales' 1-bit code
+      dsk::MoeWeights c = w;
       const size_t n13 = dsk::scale_code_words(kPoolE, I, D / 32), n2 = dsk::scale_code_words(kPoolE, D, I / 32);
       uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
       int b1, b3, b2;
-      const double f1 = dsk::scale_code(pool.s1, kPoolE, I, D / 32, code, &b1, 0);
-      const double f3 = dsk::scale_code(pool.s3, kPoolE, I, D / 32, code + n13, &b3, 0);
-      const double f2 = dsk::scale_code(pool.s2, kPoolE, D, I / 32, code + 2 * n13, &b2, 0);
-      poolc.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      poolc.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      poolc.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      printf("  moe pool: groups coded w1 %.1f %%, w3 %.1f %%, w2 %.1f %%\n", 100 * f1, 100 * f3, 100 * f2);
-    }
+      const double f1 = dsk::scale_code(w.s1, kPoolE, I, D / 32, code, &b1, 0);
+      const double f3 = dsk::scale_code(w.s3, kPoolE, I, D / 32, code + n13, &b3, 0);
+      const double f2 = dsk::scale_code(w.s2, kPoolE, D, I / 32, code + 2 * n13, &b2, 0);
+      c.c1 = {code, (uint32_t)b1 * 0x01010101u};
+      c.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
+      c.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+      printf("  %s: groups coded w1 %.1f %%, w3 %.1f %%, w2 %.1f %%\n", name, 100 * f1, 100 * f3, 100 * f2);
+      return c;
+    };
+    const dsk::MoeWeights poolc = with_code(pool, "moe pool"), poolc98 = with_code(pool98, "moe pool98");
     auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(x.as<uint16_t>(), D)));
     uint8_t *dq = dev_alloc<uint8_t>((size_t)64 * D), *dqs = dev_alloc<uint8_t>((size_t)64 * D / 32);
     dsk::act_quant(dx, 64, D, dq, dqs, 0);
@@ -2561,15 +2568,49 @@ static void test_rg() {
     float *y1 = dev_alloc<float>((size_t)64 * D), *y2 = dev_alloc<float>((size_t)64 * D);
     int* didx = dev_alloc<int>(384);
     float* dwts = dev_alloc<float>(384);
-    const char* rname[] = {"moe spread", "moe shared", "moe same 6", "moe copy-like"};
-    for (int routing = 0; routing < 4; ++routing) {
+    {  // k_moe_down_ra: what the compiler and the occupancy calculator say (the design wants 2 blocks an SM)
+      for (int cs = 0; cs < 2; ++cs) {
+        int regs = 0;
+        size_t smem = 0;
+        const int occ = dsk::moe_down_ra_blocks_per_sm(cs, &regs, &smem);
+        printf("  k_moe_down_ra %s: %d registers a thread, %zu B of static shared memory a block, %d blocks an SM by cudaOccupancyMaxActiveBlocksPerMultiprocessor (128 threads)\n",
+               cs ? "code" : "raw ", regs, smem, occ);
+      }
+    }
+    const char* rname[] = {"moe spread", "moe shared", "moe same 6", "moe copy-like", "moe serving-like", "moe odd union"};
+    // Routing 4, serving-like (a MODEL, not a capture): every row picks 6 DISTINCT experts out of the pool's 128, each draw from a
+    // popularity curve p(rank) ~ (rank + 1)^-0.75 (a fixed LCG, rank r = expert (37 r + 5) % 128), so that rows overlap the way a
+    // router's rows do. The 0.75 was chosen by a host simulation to give a union of about 107 experts at 64 rows, the figure
+    // DESIGN.md 13.3 gives for serving (ESTIMATED there, interpolated); the union the run really has is printed on every line.
+    std::vector<int> serving(384);
+    {
+      double cdf[kPoolE], tot = 0;
+      for (int r = 0; r < kPoolE; ++r) cdf[r] = (tot += std::pow(r + 1.0, -0.75));
+      uint32_t sr = 77031;
+      for (int r = 0; r < 64; ++r)
+        for (int k = 0; k < 6; ++k)
+          for (;;) {
+            sr = sr * 1664525u + 1013904223u;
+            const double u = (double)(sr >> 8) / 16777216.0 * tot;
+            const int rank = (int)(std::lower_bound(cdf, cdf + kPoolE, u) - cdf);
+            const int ex = (37 * std::min(rank, kPoolE - 1) + 5) % kPoolE;
+            bool dup = false;
+            for (int j = 0; j < k; ++j) dup |= serving[r * 6 + j] == ex;
+            if (!dup) {
+              serving[r * 6 + k] = ex;
+              break;
+            }
+          }
+    }
+    // routing 5: 39 experts (an ODD union: the shared half-units of k_moe_down_ra then straddle the old kernel's rounds); bit rows only
+    for (int routing = 0; routing < 6; ++routing) {
       std::vector<int> hi(384);
       std::vector<float> hw(384);
       for (int r = 0; r < 64; ++r)
         for (int k = 0; k < 6; ++k) {
           const int i = r * 6 + k;
           hi[i] = routing == 0 ? (i * 37 + 11) % kPoolE : routing == 1 ? (r * 3 + k * 5) % 40 : routing == 2 ? (k * 9 + 1) % 40
-                                                                                              : (k < 4 ? k * 11 + 2 : 40 + 20 * (k - 4) + r / 5);
+                  : routing == 3 ? (k < 4 ? k * 11 + 2 : 40 + 20 * (k - 4) + r / 5) : routing == 4 ? serving[i] : (r * 3 + k * 5) % 39;
           hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
         }
       CUDA_CHECK(cudaMemcpy(didx, hi.data(), 384 * 4, cudaMemcpyHostToDevice));
@@ -2635,6 +2676,89 @@ static void test_rg() {
             CUDA_CHECK(cudaStreamDestroy(ss));
           }
         }
+      // k_moe_down_ra (DSK_MOE_DOWN=1; the setter's 1) against (1) k_moe_down_rg on the same inputs and (2) the 8-row calls, bit for bit,
+      // with both pools (51 % and 98 % of the scale groups coded), raw and code scales, gq 0 / 2 / 4, every row count, and with Fix 1's
+      // phases (the shared launch on a side stream, the routed up, the join, the down). The controls (setter 2: a tile's routed experts
+      // summed in descending order; 3: no bf16 rounding of a unit's output) must differ from k_moe_down_rg, or these rows cannot fail.
+      {
+        float *y3 = dev_alloc<float>((size_t)64 * D), *y1b = dev_alloc<float>((size_t)64 * D);
+        for (int r0 = 0; r0 < 64; r0 += 8)  // the 98 % pool's 8-row reference
+          dsk::moe(dq + (size_t)r0 * D, dqs + (size_t)r0 * D / 32, 8, didx + r0 * 6, dwts + r0 * 6, pool98, ws8, y1b + (size_t)r0 * D,
+                   dsk::MoeCfg{}, 0);
+        float* YR[2] = {y1, y1b};
+        const dsk::MoeWeights* PW[2][2] = {{&pool, &poolc}, {&pool98, &poolc98}};
+        const char* pname[2] = {"pool51", "pool98"};
+        for (int pi = 0; pi < 2; ++pi)
+          for (int cs = 0; cs < 2; ++cs)
+            for (int gq : {0, 2, 4})
+              for (int m : kRgM) {
+                if (!rg_on(m)) continue;
+                for (int ra = 0; ra < 2; ++ra) {
+                  dsk::set_moe_down_async(ra);
+                  CUDA_CHECK(cudaMemset(ra ? y3 : y2, 0xFF, (size_t)64 * D * 4));
+                  CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+                  dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, ra ? y3 : y2, 0, gq);
+                }
+                char what[96];
+                snprintf(what, sizeof what, "%s (union %zu) ra gq=%d %s %s", rname[routing], nun, gq, cs ? "code" : "raw", pname[pi]);
+                rg_verdict(what, m, diffd(YR[pi], y3, (size_t)m * D));
+                const size_t dold = diffd(y2, y3, (size_t)m * D);
+                g_fail += dold != 0;
+                if (dold) printf("  %-44s M=%2d FAIL %zu outputs differ from k_moe_down_rg\n", what, m, dold);
+              }
+        for (int pi = 0; pi < 2; ++pi)
+          for (int cs = 0; cs < 2; ++cs)
+            for (int m : kRgM) {  // Fix 1's phases
+              if (!rg_on(m)) continue;
+              dsk::set_moe_down_async(1);
+              CUDA_CHECK(cudaDeviceSynchronize());
+              CUDA_CHECK(cudaMemset(y3, 0xFF, (size_t)64 * D * 4));
+              CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+              CUDA_CHECK(cudaDeviceSynchronize());
+              cudaStream_t sm, ss;
+              cudaEvent_t evf, evj;
+              CUDA_CHECK(cudaStreamCreateWithFlags(&sm, cudaStreamNonBlocking));
+              CUDA_CHECK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));
+              CUDA_CHECK(cudaEventCreateWithFlags(&evf, cudaEventDisableTiming));
+              CUDA_CHECK(cudaEventCreateWithFlags(&evj, cudaEventDisableTiming));
+              CUDA_CHECK(cudaEventRecord(evf, sm));
+              CUDA_CHECK(cudaStreamWaitEvent(ss, evf, 0));
+              dsk::moe_rows(dq, dqs, m, nullptr, nullptr, *PW[pi][cs], wsr, y3, ss, 0, 2);
+              CUDA_CHECK(cudaEventRecord(evj, ss));
+              dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, y3, sm, 0, 1);
+              CUDA_CHECK(cudaStreamWaitEvent(sm, evj, 0));
+              dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, y3, sm, 0, 4);
+              CUDA_CHECK(cudaStreamSynchronize(sm));
+              char what[96];
+              snprintf(what, sizeof what, "%s (union %zu) ra shared on a side stream %s %s", rname[routing], nun, cs ? "code" : "raw", pname[pi]);
+              rg_verdict(what, m, diffd(YR[pi], y3, (size_t)m * D));
+              CUDA_CHECK(cudaEventDestroy(evf));
+              CUDA_CHECK(cudaEventDestroy(evj));
+              CUDA_CHECK(cudaStreamDestroy(sm));
+              CUDA_CHECK(cudaStreamDestroy(ss));
+            }
+        {
+          int mc = 0;
+          for (int m : kRgM) mc = rg_on(m) ? m : mc;
+          for (int pi = 0; pi < 2; ++pi)
+            for (int cs = 0; cs < 2; ++cs)
+              for (int ctl : {2, 3}) {
+                for (int ra : {0, ctl}) {
+                  dsk::set_moe_down_async(ra);
+                  CUDA_CHECK(cudaMemset(ra ? y3 : y2, 0xFF, (size_t)64 * D * 4));
+                  CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+                  dsk::moe_rows(dq, dqs, mc, didx, dwts, *PW[pi][cs], wsr, ra ? y3 : y2, 0, 0);
+                }
+                const size_t d = diffd(y2, y3, (size_t)mc * D);
+                g_fail += d == 0;
+                printf("  CONTROL %-34s M=%2d ra %s %s %s: %s %zu outputs differ from k_moe_down_rg (must be > 0, or the bit rows cannot fail)\n", rname[routing], mc,
+                       ctl == 2 ? "descending order" : "no bf16 rounding", cs ? "code" : "raw", pname[pi], d ? "ok  " : "FAIL", d);
+              }
+        }
+        dsk::set_moe_down_async(0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        cudaFree(y3), cudaFree(y1b);
+      }
       for (int m : {17, 32, 64}) {
         if (!rg_on(m)) continue;
         const double tw = time_ms([&] { dsk::moe_prefill(dq, dqs, m, didx, dwts, kPoolE, pool, wsp, y2, 0); }, 10);
@@ -2653,11 +2777,233 @@ static void test_rg() {
         printf("  TIME %-14s M=%2d: wide moe_prefill %.3f (code %.3f) | 16-row groups %.3f | row-group gq2 %.3f gq4 %.3f code %.3f\n",
                rname[routing], m, tw, twc, tg, t2, t4, tc);
       }
+      // The up and the down kernel each ALONE, exact path and plain path, with the model-like pool (98 % of the scale groups coded, the
+      // code path both engines run), the pair and the pair with the shared expert on a side stream (Fix 1's serving order). Each
+      // call is timed alone (TK_COLD=1: L2 evicted before it; unset: warm, back to back), median of 10. The kernel test's old pair line
+      // (up + down together) hid that k_moe_down_rg is slower than k_moe_down_p while k_moe_up_rg is faster than k_moe_up_ws.
+      //  exact (moe_rows): phases 3 = routed + shared up tasks in one launch (k_moe_up_rg), 1 = routed only, 2 = shared only, 4 = down
+      //    (k_moe_down_rg, reads the up's slots from ws), 7 = all; the side-stream pair is 2 on a side stream, 1, join, 4.
+      //  plain (moe_prefill): phases 1 bucketing, 2 shared expert, 4 routed up (k_moe_up_ws), 8 down (k_moe_down_p, the combine
+      //    fused at these sizes), 16 combine. Its bucketing re-zeroes the fused combine's counters, so up and down are timed
+      //    WITH the bucketing (1 | 4 and 1 | 8 | 16) and the bucketing alone (1) is printed; "alone" = the difference of two medians.
+      for (int m : {17, 32, 64}) {
+        if (!rg_on(m) || routing == 5) continue;
+        const char* mode = g_cold ? "cold" : "warm";
+        auto mp = [&](int ph) { dsk::MoePCfg c; c.phases = ph; return c; };
+        auto run_x = [&](int ph, cudaStream_t st) { dsk::moe_rows(dq, dqs, m, didx, dwts, poolc98, wsr, y2, st, 0, ph); };
+        auto run_p = [&](int ph, cudaStream_t st) { dsk::moe_prefill(dq, dqs, m, didx, dwts, kPoolE, poolc98, wsp, y2, st, mp(ph)); };
+        run_x(7, 0);  // the workspaces hold a whole call's data before any part is timed alone
+        run_p(31, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const bool fuses = dsk::moe_prefill_fuses(m);
+        const int pdown = fuses ? (1 | 8) : (1 | 8 | 16);  // with the combine inside the down kernel there is no phase 16 launch
+        // the two-stream sequences (streams and events made once)
+        static cudaStream_t sm_ = nullptr, ss_ = nullptr;
+        static cudaEvent_t evf_, evj_, evd_;
+        if (!sm_) {
+          CUDA_CHECK(cudaStreamCreateWithFlags(&sm_, cudaStreamNonBlocking));
+          CUDA_CHECK(cudaStreamCreateWithFlags(&ss_, cudaStreamNonBlocking));
+          for (cudaEvent_t* e : {&evf_, &evj_, &evd_}) CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+        }
+        auto two_streams = [&](auto&& side, auto&& main_up, auto&& down) {  // inside the timed call, on stream 0's events
+          CUDA_CHECK(cudaEventRecord(evf_, 0));
+          CUDA_CHECK(cudaStreamWaitEvent(sm_, evf_, 0));
+          CUDA_CHECK(cudaStreamWaitEvent(ss_, evf_, 0));
+          side(ss_);
+          CUDA_CHECK(cudaEventRecord(evj_, ss_));
+          main_up(sm_);
+          CUDA_CHECK(cudaStreamWaitEvent(sm_, evj_, 0));
+          down(sm_);
+          CUDA_CHECK(cudaEventRecord(evd_, sm_));
+          CUDA_CHECK(cudaStreamWaitEvent(0, evd_, 0));
+        };
+        const double xu3 = time_ms([&] { run_x(3, 0); }, 10), xu1 = time_ms([&] { run_x(1, 0); }, 10), xs2 = time_ms([&] { run_x(2, 0); }, 10);
+        const double xd = time_ms([&] { run_x(4, 0); }, 10), xp = time_ms([&] { run_x(7, 0); }, 10);
+        const double xps = time_ms([&] { two_streams([&](cudaStream_t t) { run_x(2, t); }, [&](cudaStream_t t) { run_x(1, t); },
+                                                     [&](cudaStream_t t) { run_x(4, t); }); }, 10);
+        const double pb = time_ms([&] { run_p(1, 0); }, 10), pu = time_ms([&] { run_p(1 | 4, 0); }, 10), ps = time_ms([&] { run_p(2, 0); }, 10);
+        const double pd = time_ms([&] { run_p(pdown, 0); }, 10), pp = time_ms([&] { run_p(31, 0); }, 10);
+        const double pps = time_ms([&] { two_streams([&](cudaStream_t t) { run_p(2, t); }, [&](cudaStream_t t) { run_p(1 | 4, t); },
+                                                     [&](cudaStream_t t) { run_p(fuses ? 8 : (8 | 16), t); }); }, 10);
+        dsk::set_moe_down_async(1);  // the same three exact lines with k_moe_down_ra
+        const double ad = time_ms([&] { run_x(4, 0); }, 10), ap = time_ms([&] { run_x(7, 0); }, 10);
+        const double aps = time_ms([&] { two_streams([&](cudaStream_t t) { run_x(2, t); }, [&](cudaStream_t t) { run_x(1, t); },
+                                                     [&](cudaStream_t t) { run_x(4, t); }); }, 10);
+        dsk::set_moe_down_async(0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        printf("  TIME-A %-17s M=%2d (union %zu, pool98 code, %s): k_moe_down_ra DOWN ALONE %.3f (%+.1f %% against k_moe_down_rg %.3f; plain down %.3f)"
+               " | pair %.3f (%+.1f %%) | pair, shared on a side stream %.3f (%+.1f %%)\n", rname[routing], m, nun, mode, ad, 100 * (ad / xd - 1), xd,
+               pd - pb, ap, 100 * (ap / xp - 1), aps, 100 * (aps / xps - 1));
+        printf("  TIME-X %-17s M=%2d (union %zu, pool98 code, %s): exact up routed+shared %.3f | routed %.3f | shared %.3f | DOWN ALONE %.3f"
+               " | pair %.3f | pair, shared on a side stream %.3f\n", rname[routing], m, nun, mode, xu3, xu1, xs2, xd, xp, xps);
+        printf("  TIME-P %-17s M=%2d (union %zu, pool98 code, %s): plain bucketing %.3f | bucketing+up %.3f | shared %.3f | bucketing+down%s %.3f"
+               " | pair %.3f | pair, shared on a side stream %.3f | derived: up alone %.3f, DOWN ALONE %.3f\n", rname[routing], m, nun, mode,
+               pb, pu, ps, fuses ? "+fused combine" : "+combine", pd, pp, pps, pu - pb, pd - pb);
+      }
     }
     CUDA_CHECK(cudaDeviceSynchronize());
   }
   printf("rg inputs: synthetic:%s\n           from files:%s\n", g_syn_used.empty() ? " none" : g_syn_used.c_str(),
          g_file_used.empty() ? " none" : g_file_used.c_str());
+}
+
+// ---- bulk: the pilot of the bulk copy (DESIGN.md 13.4, P0). `test_kernels bulk` (never in the full run).
+// 128-thread blocks, one warp = one independent reader of its share of a 200 MiB buffer, in pieces of `piece` bytes. Two ways to get
+// the same bytes into the warp: ONE cp.async.bulk a piece into a ring of NB landing stages in shared memory with an mbarrier a stage
+// (lane 0 issues, the warp drains each stage into a checksum and refills it), against 16-byte ldg_stream128 loads of the same
+// bytes straight into registers (the loads' own rate is the control). Both add every 32-bit word of every piece into a 64-bit sum.
+// Pieces go to warps round-robin (piece p to warp p mod W), so every byte is read once whatever the grid.
+template <int NB>
+__global__ void __launch_bounds__(128) k_bulk_copy(const uint8_t* src, uint32_t piece, uint32_t npieces, unsigned long long* sum) {
+  constexpr uint32_t kNB = NB;
+  extern __shared__ __align__(128) uint8_t stage_mem[];
+  __shared__ __align__(8) uint64_t bars[4 * NB];
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const uint32_t W = gridDim.x * 4, gw = blockIdx.x * 4 + w;
+  const uint32_t bar0 = (uint32_t)__cvta_generic_to_shared(&bars[w * kNB]);
+  const uint32_t buf0 = (uint32_t)__cvta_generic_to_shared(stage_mem) + (uint32_t)(w * kNB) * piece;
+  if (lane == 0)
+    for (uint32_t s = 0; s < kNB; ++s) dsk::mbar_init(bar0 + 8 * s, 1);
+  __syncthreads();
+  const uint32_t count = npieces > gw ? (npieces - gw + W - 1) / W : 0;
+  auto issue = [&](uint32_t i) {  // lane 0: piece number i of this warp into stage i % NB
+    const uint32_t s = i % kNB, p = gw + i * W;
+    dsk::mbar_expect_tx(bar0 + 8 * s, piece);
+    dsk::cp_bulk(buf0 + s * piece, src + (size_t)p * piece, piece, bar0 + 8 * s);
+    dsk::mbar_arrive(bar0 + 8 * s);
+  };
+  if (lane == 0)
+    for (uint32_t i = 0; i < kNB && i < count; ++i) issue(i);
+  unsigned long long acc = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t s = i % kNB;
+    dsk::mbar_wait(bar0 + 8 * s, (i / kNB) & 1u);
+    const uint4* b = reinterpret_cast<const uint4*>(stage_mem + ((size_t)(w * kNB + s)) * piece);
+    for (uint32_t c = lane; c < piece / 16; c += 32) {
+      const uint4 v = b[c];
+      acc += (unsigned long long)v.x + v.y + v.z + v.w;
+    }
+    __syncwarp();  // every lane has its reads done: the stage may be written again
+    if (lane == 0 && i + kNB < count) issue(i + kNB);
+  }
+  atomicAdd(sum, acc);
+}
+__global__ void __launch_bounds__(128) k_bulk_ldg(const uint8_t* src, uint32_t piece, uint32_t npieces, unsigned long long* sum) {
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const uint32_t W = gridDim.x * 4, gw = blockIdx.x * 4 + w;
+  unsigned long long acc = 0;
+  for (uint32_t p = gw; p < npieces; p += W) {
+    const uint4* b = reinterpret_cast<const uint4*>(src + (size_t)p * piece);
+    for (uint32_t c0 = lane; c0 < piece / 16; c0 += 32 * 8) {  // up to 8 loads a lane in flight, then their adds
+      uint4 v[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t c = c0 + 32 * j;
+        v[j] = c < piece / 16 ? dsk::ldg_stream128(b + c) : make_uint4(0, 0, 0, 0);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc += (unsigned long long)v[j].x + v[j].y + v[j].z + v[j].w;
+    }
+  }
+  atomicAdd(sum, acc);
+}
+
+static void test_bulk() {
+  int dev = 0, sms = 0, smem_max = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&smem_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  const size_t total = (size_t)200 << 20;
+  printf("bulk: %d SMs, %d bytes of shared memory a block (opt-in); source %zu MiB, L2 evicted before every timed call (a %zu MiB write),"
+         " median of 20; every sum is over all 32-bit words\n", sms, smem_max, total >> 20, kEvictBytes >> 20);
+  g_cold = true;
+  g_rg_reps = 0;
+  g_evict = dev_alloc<uint8_t>(kEvictBytes);
+  std::vector<uint8_t> h(total);
+  {
+    uint32_t r = 12345;
+    for (size_t i = 0; i < total; i += 4) {
+      r = r * 1664525u + 1013904223u;
+      std::memcpy(&h[i], &r, 4);
+    }
+  }
+  uint8_t* d = dev_alloc<uint8_t>(total);
+  CUDA_CHECK(cudaMemcpy(d, h.data(), total, cudaMemcpyHostToDevice));
+  unsigned long long* dsum = dev_alloc<unsigned long long>(1);
+  auto host_sum = [&](size_t bytes) {
+    unsigned long long a = 0;
+    for (size_t i = 0; i < bytes; i += 4) {
+      uint32_t v;
+      std::memcpy(&v, &h[i], 4);
+      a += v;
+    }
+    return a;
+  };
+  auto get = [&] {
+    unsigned long long v = 0;
+    CUDA_CHECK(cudaMemcpy(&v, dsum, 8, cudaMemcpyDeviceToHost));
+    return v;
+  };
+  struct Cfg { uint32_t piece; int nb; };
+  // 1,536 and 4,608 are the down kernel's chunk (3 of a unit's 9 steps) and a whole unit; 16,384 a large piece
+  const Cfg cfgs[] = {{1536, 1}, {1536, 3}, {4608, 1}, {4608, 2}, {16384, 1}};
+  for (const Cfg& c : cfgs) {
+    const uint32_t npieces = (uint32_t)(total / c.piece);
+    const size_t bytes = (size_t)npieces * c.piece;
+    const size_t smem = (size_t)4 * c.nb * c.piece;
+    if (smem > (size_t)smem_max) {
+      printf("  piece %5u B x %d stages: %zu B of shared memory a block exceeds the %d the device allows: skipped\n", c.piece, c.nb, smem, smem_max);
+      continue;
+    }
+    void (*kern)(const uint8_t*, uint32_t, uint32_t, unsigned long long*) = c.nb == 1 ? k_bulk_copy<1> : c.nb == 2 ? k_bulk_copy<2> : k_bulk_copy<3>;
+    CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    int occ = 0;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kern, 128, smem));
+    cudaFuncAttributes fa{};
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, kern));
+    const int grid = std::min(80, occ * sms);  // 80 blocks = 320 warps when they all fit at once; else exactly the resident ones
+    const unsigned long long want = host_sum(bytes);
+    auto bulk = [&] {
+      CUDA_CHECK(cudaMemset(dsum, 0, 8));
+      kern<<<grid, 128, smem>>>(d, c.piece, npieces, dsum);
+      CUDA_CHECK(cudaGetLastError());
+    };
+    auto ldg = [&] {
+      CUDA_CHECK(cudaMemset(dsum, 0, 8));
+      k_bulk_ldg<<<grid, 128>>>(d, c.piece, npieces, dsum);
+      CUDA_CHECK(cudaGetLastError());
+    };
+    bulk();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const unsigned long long got_bulk = get();
+    ldg();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const unsigned long long got_ldg = get();
+    const bool ok = got_bulk == want && got_ldg == want;
+    g_fail += !ok;
+    const double tb = time_ms(bulk, 20), tl = time_ms(ldg, 20);
+    // RED: one source byte flipped (inside the bytes read) must change both sums
+    const size_t at = bytes / 2 + 3;
+    const uint8_t flipped = h[at] ^ 1;
+    CUDA_CHECK(cudaMemcpy(d + at, &flipped, 1, cudaMemcpyHostToDevice));
+    bulk();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const unsigned long long red_bulk = get();
+    ldg();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const unsigned long long red_ldg = get();
+    CUDA_CHECK(cudaMemcpy(d + at, &h[at], 1, cudaMemcpyHostToDevice));
+    const bool red = red_bulk != want && red_ldg != want;
+    g_fail += !red;
+    printf("  piece %5u B x %d stages: %d blocks x 4 warps (%d resident an SM; %d regs, %zu B of shared memory a block, %zu B of landing"
+           " buffers a warp); bulk %.3f ms = %.1f GB/s | ldg %.3f ms = %.1f GB/s | sums %s (%llu) | RED one flipped byte: %s\n",
+           c.piece, c.nb, grid, occ, fa.numRegs, smem, (size_t)c.nb * c.piece, tb, bytes / (tb * 1e6), tl, bytes / (tl * 1e6),
+           ok ? "equal" : "FAIL", want, red ? "both sums change, ok" : "FAIL: a sum did not change");
+    if (c.piece == 1536 && c.nb == 3)
+      printf("  pilot line (DESIGN 13.4): 1,536-byte pieces at 200 GB/s or more: %s (%.1f GB/s; the loads' own rate %.1f)\n",
+             bytes / (tb * 1e6) >= 200.0 ? "YES" : "NO", bytes / (tb * 1e6), bytes / (tl * 1e6));
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 int main(int argc, char** argv) {
@@ -2686,6 +3032,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "prefill" || only == "p_16") test_prefill_16();
   if (only.empty() || only == "prefill" || only == "p_moe") test_prefill_moe();
   if (only.empty() || only == "prefill" || only == "p_tune") test_pf_tune_env();
+  if (only == "bulk") test_bulk();  // the bulk-copy pilot (not in the full run)
   if (only == "rg") test_rg();  // the exact shared steps' row-group kernels (not in the full run: it times every kernel)
   printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
   return g_fail != 0;

@@ -16,6 +16,8 @@
 #include "kernels/dsk.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace dsk {
 
@@ -1705,6 +1707,178 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   }
 }
 
+// moe_down, weights through shared memory (DSK_MOE_DOWN=1): k_moe_down_rg's units, rows, MMAs and sums, with a tile's work in ONE warp.
+// A block is 4 warps and owns the 4 tiles (16 output columns each) that k_moe_down_rg's block owns; warp w walks its tile's units alone:
+// the routed experts of the union in ascending order, then the tile's two shared half-units. So no fold and no block barrier: the
+// warp adds each unit's bf16-rounded outputs into its own fp32 sums in shared memory, the same adds in the same order as the fold's
+// (every output starts at 0.f, takes its tile's routed units in expert order for the rows that picked them, then its shared half-unit).
+// A unit's weights (9 steps x 512 B, contiguous) arrive by bulk copies into a ring of NCH stages a warp: lane 0 issues one cp_bulk a
+// stage (a chunk of 3 steps) and one for the stage's scales (the unit's 48-byte code block with chunk 0 in the CS build, the chunk's 96
+// bytes of raw scales otherwise), the stage's mbarrier counts the bytes; the warp drains a unit's three stages into the registers the
+// MMAs use (`b`, the scale words) and refills them with the next unit before computing. NCH 3 = one unit: the ring holds the next unit
+// whole while this one computes. CTL: test controls (1: the routed units in descending order, 2: no bf16 rounding of a unit's output).
+// The 2 % of scale groups that the code build keeps raw, and the shared half-units' 18 bytes of scales, keep their plain loads.
+template <bool CS, int NCH, int CTL>
+struct DownRaSmem {
+  static constexpr int kChunk = 3 * 512, kEx = CS ? kB2 * 4 : 3 * 32, kStage = kChunk + kEx;
+  static_assert(NCH == 3, "k_moe_down_ra: NCH 3 (one unit: three chunks of three steps)");
+  static_assert(kStage % 16 == 0 && kChunk % 16 == 0 && kEx % 16 == 0, "bulk copies move multiples of 16 bytes to 16-byte aligned places");
+  alignas(16) uint8_t ring[4][NCH][kStage];
+  alignas(16) float ys[4][kWRows][16];
+  alignas(8) uint64_t bars[4][NCH];
+  UnionW U;
+};
+// two blocks an SM: each block's static shared memory + 1 KiB the driver reserves must fit half of the SM's 99 KiB
+static_assert(2 * (sizeof(DownRaSmem<true, 3, 0>) + 1024) <= 99 * 1024 && 2 * (sizeof(DownRaSmem<false, 3, 0>) + 1024) <= 99 * 1024,
+              "two k_moe_down_ra blocks must fit an SM's shared memory");
+
+template <bool CS, int NCH, int CTL>
+__global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
+  using S = DownRaSmem<CS, NCH, CTL>;
+  __shared__ S sm;
+  UnionW& U = sm.U;
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int M = a.M;
+  const bool odd = lane & 1, lo = t < 2;
+  const int tile = blockIdx.x * 4 + w;
+  const uint32_t bar0 = (uint32_t)__cvta_generic_to_shared(&sm.bars[w][0]);
+  uint8_t* const stg = &sm.ring[w][0][0];
+  const uint32_t stg0 = (uint32_t)__cvta_generic_to_shared(stg);
+  float (*ys)[16] = sm.ys[w];
+  if (lane == 0)
+    for (int c = 0; c < NCH; ++c) mbar_init(bar0 + 8 * c, 1);
+  for (int i = lane; i < kWRows * 16 / 4; i += 32) reinterpret_cast<float4*>(&ys[0][0])[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+  build_union_w(U, a, M);  // the router finished before moe_up let this grid start; its __syncthreads also publish the barriers and zeros
+  const int nu = U.n + 2;  // this tile's units: the routed experts, then the shared half-units 0 and 1
+  auto expert = [&](int ui) { return U.id[CTL == 1 ? U.n - 1 - ui : ui]; };  // routed unit ui's expert
+  // lane 0: unit ui's three stages requested
+  auto issue = [&](int ui) {
+    const bool sh = ui >= U.n;
+    const uint8_t *wp, *ep = nullptr;
+    if (!sh) {
+      const size_t e = expert(ui);
+      wp = a.w.w2 + e * kW2 + (size_t)tile * (kP2 * 512);
+      ep = CS ? reinterpret_cast<const uint8_t*>(a.w.c2.code + (e * kT2 + tile) * kB2) : a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32);
+    } else {
+      wp = a.w.sh_w2 + (size_t)(2 * tile + (ui - U.n)) * 8 * kInter;
+    }
+#pragma unroll
+    for (int c = 0; c < NCH; ++c) {
+      const uint32_t bar = bar0 + 8 * c, st = stg0 + c * S::kStage;
+      const uint32_t ex = sh ? 0u : CS ? (c == 0 ? (uint32_t)S::kEx : 0u) : (uint32_t)S::kEx;
+      mbar_expect_tx(bar, S::kChunk + ex);
+      cp_bulk(st, wp + c * S::kChunk, S::kChunk, bar);
+      if (ex) cp_bulk(st + S::kChunk, ep + (CS ? 0 : c * S::kEx), ex, bar);
+      mbar_arrive(bar);
+    }
+  };
+  if (lane == 0) issue(0);
+  pdl_wait();  // the activations (hq, hs) come from moe_up; the weights above do not wait for it
+  pdl_launch_dependents();
+  for (int ui = 0; ui < nu; ++ui) {
+    const bool sh = ui >= U.n;
+    // ---- drain: the unit's weights (and scales) from its stages into registers
+    uint4 b[kP2];
+    uint32_t s[kP2] = {}, x = 0, y = 0, fi = 0;
+#pragma unroll
+    for (int c = 0; c < NCH; ++c) mbar_wait(bar0 + 8 * c, (uint32_t)ui & 1u);
+#pragma unroll
+    for (int p = 0; p < kP2; ++p) b[p] = *reinterpret_cast<const uint4*>(stg + (p / 3) * S::kStage + (p % 3) * 512 + lane * 16);
+    if (!sh) {
+      if constexpr (CS) {
+        x = *reinterpret_cast<const uint32_t*>(stg + S::kChunk + 4 * min(lane, kP2 - 1));
+        fi = *reinterpret_cast<const uint32_t*>(stg + S::kChunk + 4 * kP2);
+      } else {
+#pragma unroll
+        for (int p = 0; p < kP2; ++p) s[p] = *reinterpret_cast<const uint32_t*>(stg + (p / 3) * S::kStage + S::kChunk + (p % 3) * 32 + g * 4);
+      }
+    }
+    // every lane's reads of the stages are in registers: fence them against the async proxy, then lane 0 refills the stages
+    fence_proxy_async_smem();
+    __syncwarp();
+    if (lane == 0 && ui + 1 < nu) issue(ui + 1);
+    // ---- the scales that keep their plain loads
+    const int u = sh ? 0 : (CTL == 1 ? U.n - 1 - ui : ui);
+    const size_t e = sh ? 0 : (size_t)U.id[u];
+    const uint8_t* srb = sh ? nullptr : a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32);  // the tile's raw scales
+    if (sh) {
+      const uint16_t* sr = reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2);
+      if constexpr (CS) {
+        x = __ldg(sr + min(lane, kP2 - 1));
+      } else {
+#pragma unroll
+        for (int p = 0; p < kP2; ++p) s[p] = __ldg(sr + p);
+      }
+    } else if constexpr (CS) {
+      uint32_t f = fi;  // code_load_down's raw-group load: group lane / 8 of the flagged ones, word lane % 8
+      if (f) {
+        const int r = lane >> 3;
+        if (r > 0) f &= f - 1;
+        if (r > 1) f &= f - 1;
+        if (r > 2) f &= f - 1;
+        if (f) y = ldg_stream32(srb + (__ffs(f) - 1) * 32 + (lane & 7) * 4);
+      }
+    }
+    // ---- compute: k_moe_down_rg's comp, the outputs added into the tile's sums
+    const int o0 = sh ? 0 : U.off[u], cnt = sh ? M : U.off[u + 1] - o0;
+    const int col = sh ? 8 * (ui - U.n) + 2 * t : 2 * t;  // the shared expert: one 8-column half per unit
+#pragma unroll 1
+    for (int s0 = 0; s0 < cnt; s0 += kMaxRows) {
+      float c[2][4] = {};
+      const int sa = s0 + g, sb = sa + 8;
+      const bool live = sa < cnt, live2 = sb < cnt, slive = odd ? live2 : live;
+      const int pa = live ? (sh ? kWPicks + sa : U.pk[o0 + sa]) : 0, pb = live2 ? (sh ? kWPicks + sb : U.pk[o0 + sb]) : 0;
+      const int ko = sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t;
+      const uint8_t* arow = a.hq + (size_t)pa * kInter + ko;
+      const uint8_t* arow2 = a.hq + (size_t)pb * kInter + ko;
+      const uint8_t* srowm = a.hs + (size_t)(odd ? pb : pa) * kJB;
+      if (!sh) {
+        auto step = [&](int p, uint32_t sc) {
+          uint2 av[2], av2[2];
+          uint32_t sfa[2];
+          act_frag2(av, av2, sfa, arow, arow2, srowm, p, live, live2, slive);
+          mma4h(c[0], av[0], av2[0], b[p].x, sfa[0], sc & 0xFFu);
+          mma4h(c[0], av[1], av2[1], b[p].y, sfa[1], (sc >> 8) & 0xFFu);
+          mma4h(c[1], av[0], av2[0], b[p].z, sfa[0], (sc >> 16) & 0xFFu);
+          mma4h(c[1], av[1], av2[1], b[p].w, sfa[1], sc >> 24);
+        };
+        if constexpr (CS) {
+          code_steps_down(fi, x, y, g, a.w.c2.base4, srb, step);
+        } else {
+#pragma unroll
+          for (int p = 0; p < kP2; ++p) step(p, s[p]);
+        }
+      } else {
+#pragma unroll
+        for (int p = 0; p < kP2; ++p) {
+          uint2 av[2], av2[2];
+          uint32_t sfa[2];
+          act_frag2(av, av2, sfa, arow, arow2, srowm, p, live, live2, slive);
+          mma8h(c[0], av, av2, sfa, b[p], CS ? __shfl_sync(~0u, x, p) : s[p], lo);
+        }
+      }
+      const int ma = sh ? sa : pa / kTopK, mb = sh ? sb : pb / kTopK;  // the slots' rows
+      auto add2 = [&](int m, int cc, float v0, float v1) {
+        float2* q = reinterpret_cast<float2*>(&ys[m][cc]);
+        float2 o = *q;
+        o.x += CTL == 2 ? v0 : __bfloat162float(__float2bfloat16_rn(v0));
+        o.y += CTL == 2 ? v1 : __bfloat162float(__float2bfloat16_rn(v1));
+        *q = o;
+      };
+      if (live) {
+        add2(ma, col, c[0][0], c[0][1]);
+        if (!sh) add2(ma, col + 8, c[1][0], c[1][1]);
+      }
+      if (live2) {
+        add2(mb, col, c[0][2], c[0][3]);
+        if (!sh) add2(mb, col + 8, c[1][2], c[1][3]);
+      }
+    }
+    __syncwarp();  // this unit's sums are visible to every lane before the next unit (other lanes' cells) adds to them
+  }
+  for (int i = lane; i < M * 16; i += 32) a.y[(size_t)(i >> 4) * kDim + 16 * tile + (i & 15)] = ys[i >> 4][i & 15];
+}
+
 // natural [N][K/2] packed e2m1 + [N][K/32] scales -> [N/16][K/64][32 lanes][16 B] + [N/16][K/64][8][4 B]
 __global__ void k_tile_fp4(const uint8_t* __restrict__ w, const uint8_t* __restrict__ s, uint8_t* __restrict__ wt,
                            uint8_t* __restrict__ st, int N, int K) {
@@ -1955,6 +2129,36 @@ void moe_rows_shared(void* ws, const uint8_t** hq, const uint8_t** hs) {
   *hs = b + (size_t)(kWPicks + kWRows) * kInter + (size_t)kWPicks * kJB;
 }
 
+static int g_down_async = -1;  // -1: not read yet
+int moe_down_async() {
+  if (g_down_async < 0) {
+    const char* e = getenv("DSK_MOE_DOWN");
+    if (!e || !e[0]) g_down_async = 0;
+    else if (!strcmp(e, "0")) g_down_async = 0;
+    else if (!strcmp(e, "1")) g_down_async = 1;
+    else die("DSK_MOE_DOWN=%s: 0 (k_moe_down_rg) or 1 (k_moe_down_ra)", e);
+  }
+  return g_down_async;
+}
+void set_moe_down_async(int v) {
+  if (v < 0 || v > 3) die("set_moe_down_async(%d): 0..3", v);
+  g_down_async = v;
+}
+int moe_down_ra_blocks_per_sm(bool cs, int* regs, size_t* smem_bytes) {
+  int occ = 0;
+  cudaFuncAttributes fa{};
+  if (cs) {
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_moe_down_ra<true, 3, 0>, 128, 0));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, k_moe_down_ra<true, 3, 0>));
+  } else {
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_moe_down_ra<false, 3, 0>, 128, 0));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, k_moe_down_ra<false, 3, 0>));
+  }
+  *regs = fa.numRegs;
+  *smem_bytes = fa.sharedSizeBytes;
+  return occ;
+}
+
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq, int phases) {
   if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
@@ -1982,8 +2186,21 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   }
   if (phases & 4) {  // alone (after the shared launch's join) it follows an event, not the up kernel: no PDL
     const bool pdl = (phases & 1) != 0;
-    if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
-    else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
+    const int ra = moe_down_async();  // 1 k_moe_down_ra; 2 and 3 its test controls (CTL 1, 2)
+    if (ra == 0) {
+      if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
+      else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
+    } else {
+      const dim3 grid(kDim / 16 / 4), block(128);
+      switch (3 * csd + (ra - 1)) {
+        case 0: launch_pdl(k_moe_down_ra<false, 3, 0>, grid, block, 0, st, pdl, p); break;
+        case 1: launch_pdl(k_moe_down_ra<false, 3, 1>, grid, block, 0, st, pdl, p); break;
+        case 2: launch_pdl(k_moe_down_ra<false, 3, 2>, grid, block, 0, st, pdl, p); break;
+        case 3: launch_pdl(k_moe_down_ra<true, 3, 0>, grid, block, 0, st, pdl, p); break;
+        case 4: launch_pdl(k_moe_down_ra<true, 3, 1>, grid, block, 0, st, pdl, p); break;
+        default: launch_pdl(k_moe_down_ra<true, 3, 2>, grid, block, 0, st, pdl, p); break;
+      }
+    }
   }
 }
 

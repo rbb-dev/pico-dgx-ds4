@@ -293,6 +293,16 @@ others then got other bits now and then. `tools/sass_pdl_check.py` checks every 
   check ran one request beside two others, which makes only steps of 3 to 8 rows; the 16-session check (16 texts alone and
   together, three repeats) is the one that sees the wide steps.
 
+**Exact shared steps: the MoE's down projection streams its weights.** With `DSGB10_WIDE_EXACT` bits 8 and 64, the exact MoE's
+down kernel (`k_moe_down_rg`) took 1,004 us a layer at 64 rows against the plain body's 854. `DSK_MOE_DOWN=1` runs
+`k_moe_down_ra`: a tile's work in one warp (no fold, no block barrier) and a unit's weights brought into shared memory by bulk
+asynchronous copies, a ring of three stages a warp, two blocks an SM; the same units, MMAs and sums in the same order, the same
+bits. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
+- Setting: `DSK_MOE_DOWN=1` (default 0; any other value stops at its first use).
+- Measured on four GB10 under the served settings, 16 users, with `DSGB10_WIDE_EXACT_SH=1` and `DSGB10_WIDE_EXACT_RS=1`: a 64-row
+  step 147.94 ms against the plain body's 148.50 / 148.86 (the exact set alone: 156.73); every text equal alone and together,
+  three repeats; 357 to 358 tok/s, the plain body 351 to 362. Exact shared steps now cost nothing.
+
 **Long copy steps: a request alone verifies 31 or 63 copy drafts in one step.** When a reply repeats text the conversation already
 holds, the tokens that followed there are the drafts. Our copy drafting offered at most 7 of them in a step of one session; with
 `DSGB10_COPY_ROWS=32|64` the step graph of one session also holds exact bodies of 32 and 64 rows (the row-group kernels of the exact

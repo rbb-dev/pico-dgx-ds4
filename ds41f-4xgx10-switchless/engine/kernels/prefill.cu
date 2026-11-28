@@ -975,28 +975,10 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
 
 // ---- The up kernel, producer/consumer (k_moe_up_ws).
 // mbarriers in shared memory, CTA scope: a stage's 'full' completes when the producer's copies into it have
-// landed, its 'empty' when every consumer warp has finished reading it.
-__device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
-  asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
-}
-__device__ __forceinline__ void mbar_arrive(uint32_t bar) {
-  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared.b64 st, [%0];\n}" ::"r"(bar) : "memory");
-}
+// landed, its 'empty' when every consumer warp has finished reading it. mbar_init, mbar_arrive and mbar_wait are in common.cuh.
 // One arrive on bar once every cp.async this thread issued before has landed (the barrier's count includes it).
 __device__ __forceinline__ void mbar_arrive_cp_async(uint32_t bar) {
   asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar) : "memory");
-}
-// try_wait sleeps in the barrier until the phase completes; the suspend-time hint bounds a sleep at 10 ms (0x989680 ns).
-// A spinning loop would take issue slots from the computing warps.
-__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
-  uint32_t done;
-  do {
-    asm volatile(
-        "{\n .reg .pred p;\n mbarrier.try_wait.parity.shared.b64 p, [%1], %2, %3;\n selp.u32 %0, 1, 0, p;\n}"
-        : "=r"(done)
-        : "r"(bar), "r"(parity), "r"(0x989680u)
-        : "memory");
-  } while (!done);
 }
 // mma_e4m3_e2m1 with whole scale words: the byte selectors (PTX {byte-id, thread-id}) pick each operand's scale
 // byte, so that no shift and mask builds it before the MMA (the same byte reaches the same MMA: the same result).

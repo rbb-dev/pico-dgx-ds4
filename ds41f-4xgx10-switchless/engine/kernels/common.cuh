@@ -143,6 +143,48 @@ __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commi
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 
+// mbarriers in shared memory, CTA scope (k_moe_up_ws, the bulk-copy pilot): a stage's 'full' completes when the copies into it
+// have landed. bar is the barrier's shared-window address (__cvta_generic_to_shared), 8-byte aligned.
+__device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
+  asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive(uint32_t bar) {
+  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared.b64 st, [%0];\n}" ::"r"(bar) : "memory");
+}
+// try_wait sleeps in the barrier until the phase completes; the suspend-time hint bounds a sleep at 10 ms (0x989680 ns).
+// A spinning loop would take issue slots from the computing warps.
+__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+  uint32_t done;
+  do {
+    asm volatile(
+        "{\n .reg .pred p;\n mbarrier.try_wait.parity.shared.b64 p, [%1], %2, %3;\n selp.u32 %0, 1, 0, p;\n}"
+        : "=r"(done)
+        : "r"(bar), "r"(parity), "r"(0x989680u)
+        : "memory");
+  } while (!done);
+}
+// Adds `bytes` to the barrier's expected transaction count (PTX ISA 8.0, sm_90: .relaxed.cta with the .shared::cta space).
+// The phase completes when its arrivals are in AND that many bytes have landed through cp_bulk.
+__device__ __forceinline__ void mbar_expect_tx(uint32_t bar, uint32_t bytes) {
+  asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
+}
+// One bulk copy global -> this CTA's shared memory, completed on bar (PTX ISA 8.6, sm_90: the .shared::cta destination;
+// the .shared::cluster form is the older one, and has the slower code on sm_120 per NVIDIA/cccl#6302). dst and src are
+// 16-byte aligned and bytes is a multiple of 16 (the ISA's rule; the instruction does not check it). The copy reads the
+// source through L2 and writes shared memory in the async proxy; its bytes are visible to the threads that waited on bar.
+// A stage's earlier readers must be done with it (a __syncwarp after their reads) before the next copy into it.
+__device__ __forceinline__ void cp_bulk(uint32_t dst, const void* src, uint32_t bytes, uint32_t bar) {
+  asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(dst), "l"(src),
+               "r"(bytes), "r"(bar)
+               : "memory");
+}
+
+// Orders this thread's generic-proxy accesses to this CTA's shared memory (its ld.shared reads) before the async-proxy accesses it or
+// another thread then requests (a cp_bulk into the same bytes). PTX ISA: `fence.proxy.async` is the bi-directional proxy fence between
+// the generic and the async proxy (PTX ISA 8.0, sm_90; the .shared::cta form limits it to this CTA's shared memory); it acts inside one
+// thread and composes with the synchronisation around it: every reader fences, a __syncwarp, then one lane issues the copy.
+__device__ __forceinline__ void fence_proxy_async_smem() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+
 // Programmatic dependent launch: let the next kernel in the stream start launching, and wait for
 // the previous one (its memory included) before touching anything it produced. Both are no-ops for
 // a kernel launched without the PDL attribute.

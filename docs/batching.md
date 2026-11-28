@@ -280,6 +280,10 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
   `ld.global.ca` (`__ldca`), never `ld.global.nc` (`__ldg`): ptxas may schedule an `.nc` load above `griddepcontrol.wait`, and with
   `__ldg` it did, for the first step's scales, which were then now and then the previous call's. `tools/sass_pdl_check.py` checks
   every kernel of a build for that (below).
+- `DSK_MOE_DOWN=0|1` (unset: 0): with bits 8 and 64, `moe_rows`' down kernel is `k_moe_down_ra` in place of `k_moe_down_rg`:
+  the same units, rows, MMAs and sums (the same bits), with a tile's work in one warp (no fold, no block barrier: each warp adds its
+  units' bf16-rounded outputs into its own fp32 sums in shared memory in the fold's order) and a unit's weights brought into shared
+  memory by bulk asynchronous copies (`cp.async.bulk`, a ring of three stages a warp, an mbarrier a stage), two blocks an SM.
 
 Test-only settings: `DSGB10_R16_EXACT=bits` (0 to 63) runs the families of a 9 to 16-row step in two groups of 8 rows (bit 32 the
 head); `DSGB10_TF_SESSROWS=1` lets the tool's teacher-forced batch mode (`--batch-tf --batch-rows`) put up to 64 rows of one
@@ -294,4 +298,7 @@ log-probabilities' bits compared, three repeats (the cluster's `batch_matrix.py`
 only steps of 3 to 8 rows and cannot see the wide steps.
 
 Speed, the exact set alone (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2`), 16 users: a 64-row step
-156.73 ms against the plain body's 148.50 / 148.86, 4.7 % of the throughput; with `DSGB10_WIDE_EXACT_SH=1` 153.97 ms.
+156.73 ms against the plain body's 148.50 / 148.86, 4.7 % of the throughput; with `DSGB10_WIDE_EXACT_SH=1` 153.97 ms. With
+`DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1` and `DSK_MOE_DOWN=1` every text is equal alone and together (48 of 48, three
+repeats), and a 64-row step takes 147.94 ms, the plain body's time or less in every band of 17 to 63 rows; 357 to 358 tok/s (the
+plain body 351 to 362).
