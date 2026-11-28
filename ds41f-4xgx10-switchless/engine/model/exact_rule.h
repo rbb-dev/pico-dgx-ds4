@@ -8,6 +8,7 @@
 //                                       64 runs the selected families through the row-group kernels (one read of the weights);
 //                                       95 = all of them. Bit 32 is not a family.
 //   DSGB10_WIDE_EXACT_MT    1 | 2       wo_b's row-group kernel's tiles of 8 weight rows per warp (the same bits)
+//   DSGB10_WIDE_EXACT_RS    0 | 1       the exact wide FP8 sites run the activation tile and the slice-serial kernel (the same bits)
 //   DSGB10_WIDE_EXACT_GQ    0 | 2 | 4 (+16)   moe_rows' groups of 16 row slots a pass; + 16: the raw scales are read
 //   DSGB10_WIDE_EXACT_SH    0 | 1       with the row-group MoE (bits 8 and 64): the shared expert's tasks on the side stream, beside the gate and the
 //                                       router (1), or inside the routed up kernel (0); unset follows DSGB10_WIDE_SH
@@ -52,6 +53,11 @@ inline int wide_mt(const char* e) {
   int v;
   return parse_uint(e, &v) && (v == 1 || v == 2) ? v : -1;
 }
+inline int wide_rs(const char* e) {
+  if (!e || !*e) return 0;
+  int v;
+  return parse_uint(e, &v) && v <= 1 ? v : -1;
+}
 inline int wide_gq(const char* e) {
   if (!e || !*e) return 0;
   int v;
@@ -86,6 +92,8 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
   return env_error(norm, wide, mt, gq, r16, nullptr, msg, n);
 }
 inline int env_error(char* msg, size_t n) {
+  if (wide_rs(std::getenv("DSGB10_WIDE_EXACT_RS")) < 0)
+    return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_RS=%s: 0 or 1", std::getenv("DSGB10_WIDE_EXACT_RS")), 1;
   return env_error(std::getenv("DSGB10_NORM_EXACT"), std::getenv("DSGB10_WIDE_EXACT"), std::getenv("DSGB10_WIDE_EXACT_MT"),
                    std::getenv("DSGB10_WIDE_EXACT_GQ"), std::getenv("DSGB10_R16_EXACT"), std::getenv("DSGB10_WIDE_EXACT_SH"), msg, n);
 }

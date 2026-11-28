@@ -34,6 +34,13 @@ target_compile_definitions(alloc_audit_test PRIVATE ENGINE_SRC_DIR=\"${CMAKE_CUR
 # tools/store_trace_check.py `same` on a real failed-give-back trace (a rank's rolled-back attempt is its own; a real difference fails)
 add_executable(store_trace_check_test tools/store_trace_check_test.cpp)
 target_compile_definitions(store_trace_check_test PRIVATE ENGINE_SRC_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\")
+# tools/sass_pdl_check.py: no kernel reads its PDL predecessor's output before griddepcontrol.wait (ptxas may move an .nc load
+# there). sass_pdl_check_test runs it on SASS excerpts (host only, python3); `sass_pdl_check` runs it on the built kernels
+# (needs cuobjdump) and fails when one reads early.
+add_executable(sass_pdl_check_test tools/sass_pdl_check_test.cpp)
+target_compile_definitions(sass_pdl_check_test PRIVATE ENGINE_SRC_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\")
+add_custom_target(sass_pdl_check COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass_pdl_check.py $<TARGET_FILE:dsk_kernels>
+                  DEPENDS dsk_kernels COMMENT "sass_pdl_check: PDL kernels read their predecessor's output only after the wait")
 # Copy drafting replayed offline on recorded token streams (tools/copy_replay.cpp): the engine's own host matcher and gate
 # functions (model/copy.h) on conversations' ids; host only, no GPU. With no arguments it runs its self-test.
 add_executable(copy_replay tools/copy_replay.cpp)

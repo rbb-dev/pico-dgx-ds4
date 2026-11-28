@@ -39,6 +39,10 @@ struct GemvCfg {
   // ring: steps of 512 bytes each warp keeps in flight (4, 8, 12 or 16; 0: the deepest that fits;
   // -1: the one-tile-per-CTA kernel), ctas: its grid (0: one CTA per SM)
   int ring = -1, ctas = 0;
+  // gemv_fp8_rows (17..64 rows): 0 = the row-group kernel; 4, 8 or 16 = the activation tile and the slice-serial kernel with
+  // this many warps a block (DSGB10_WIDE_EXACT_RS): the same bits, no split-K reduction. Not usable (wk > K / 64, K > 8192,
+  // N % 8): the row-group kernel.
+  int rs = 0;
 };
 
 // EXPERIMENT: DSK_CARVEOUT=<percent> gives every launch a shared-memory carveout preference (off by
@@ -226,6 +230,15 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 // mt 1); gemv_woa_rows = gemv_woa (mt 1).
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
+// The activation tile of the slice-serial kernel (gemv_fp8.cu): xq [M][K] and xs [M][K / 32] in the MMA's operand order for
+// G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes. Dead rows: zeros and the scale 127.
+// gemv_fp8_rs: the row-group kernel's outputs (M 17..64) from the tile, bit for bit; cfg.rs = warps a block, cfg.wk the slices.
+// ctl (tests only, tiled weights, wk <= 16): 1 moves each interior slice end one step, 2 sums the slices in reverse.
+inline size_t atile_bytes(int K, int G) { return (size_t)(K / 64) * G * 1024; }
+inline size_t atile_scale_bytes(int K) { return (size_t)(K / 64) * 128; }
+void atile_fp8(const uint8_t* xq, const uint8_t* xs, int M, int K, uint8_t* at, uint8_t* sc, bool pdl, cudaStream_t st);
+void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg, cudaStream_t st,
+                 int ctl = 0);
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st);
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q = nullptr, uint8_t* qs = nullptr);

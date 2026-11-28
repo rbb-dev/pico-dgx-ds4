@@ -95,6 +95,10 @@ int main() {
   check(env_error("1", "95", "2", "1", "64", msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_EXACT_GQ=1"), "H4 gq", 0, 0);
   check(env_error("1", "95", "2", "4", "64", msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_R16_EXACT=64"), "H4 r16", 0, 0);
 
+  // H3b DSGB10_WIDE_EXACT_RS: 0 and 1 only, default 0; env_error(msg, n) names it
+  check(wide_rs(nullptr) == 0 && wide_rs("") == 0 && wide_rs("0") == 0 && wide_rs("1") == 1, "H3b rs values");
+  for (const char* bad : {"2", "-1", "x", "10", "01 "}) check(wide_rs(bad) == -1, bad);
+
   // H5
   check(norm_exact(nullptr) == 0 && wide_exact(nullptr) == 0 && wide_gq(nullptr) == 0 && r16_exact(nullptr) == 0 && wide_mt(nullptr) == 1,
         "H5 the defaults are the present behaviour");

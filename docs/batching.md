@@ -271,12 +271,27 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
   launch needs no union and does not wait for the router. The main stream's `k_moe_up_rg` then runs the routed tasks only; the
   stream joins before `k_moe_down_rg`. The same kernel code on the same slots: every output has the same bits. `0` keeps the
   shared tasks inside the one up launch, after the router. It prints one line at its first use.
+- `DSGB10_WIDE_EXACT_RS=0|1` (unset: 0): with bit 64, the four exact wide FP8 GEMVs (wq_a + wkv, wq_b with the indexer's, wo_b,
+  the Engram's) first write the step's activations once as a tile in the tensor cores' operand order (`k_atile_fp8`: a lane's
+  16-byte load is the MMA's four operand registers; rows past the step's zeros with scale 127), then run the slice-serial kernel
+  (`k_gemv_fp8_rs`): one warp walks every K slice of its 8 weight rows in order and adds the slices' sums in the order
+  `k_gemv_fp8_rg` adds them, with no split-K reduction through shared memory. The same loads and MMAs in the same order: the same
+  bits. A block is 4 warps for wq_a + wkv and 16 for the others. The GEMV follows its tile kernel by PDL, so it reads the tile with
+  `ld.global.ca` (`__ldca`), never `ld.global.nc` (`__ldg`): ptxas may schedule an `.nc` load above `griddepcontrol.wait`, and with
+  `__ldg` it did, for the first step's scales, which were then now and then the previous call's. `tools/sass_pdl_check.py` checks
+  every kernel of a build for that (below).
 
 Test-only settings: `DSGB10_R16_EXACT=bits` (0 to 63) runs the families of a 9 to 16-row step in two groups of 8 rows (bit 32 the
 head); `DSGB10_TF_SESSROWS=1` lets the tool's teacher-forced batch mode (`--batch-tf --batch-rows`) put up to 64 rows of one
 session in a step.
 
 Tests (GPU rows): `kernels/tests/test_kernels.cu rg` (every row-group kernel against calls of 8 rows, bit for
-bit, at 9, 16, 17, 32, 48 and 64 rows; its control is a path that must differ); `model/tests/exact_rule_test` (host: the ranges and
-the refusals); the GPU rows run on the four Sparks and pass. Speed, with the draft gate's cost fits of the plain bodies: 16 users
-8.5 % slower, 32 users 7.3 %, 2 to 5 users 1.0 to 1.7 %.
+bit, at 9, 16, 17, 32, 48 and 64 rows, the slice-serial one at 17 to 64; its control is a path that must differ);
+`model/tests/exact_rule_test` (host: the ranges and the refusals); `tools/sass_pdl_check.py` on the built kernels (target
+`sass_pdl_check`, needs cuobjdump: no PDL kernel reads its predecessor's output before its wait) and its host test on SASS excerpts
+(`sass_pdl_check_test`). Through the service, the proof is 16 sessions: 16 texts each alone, then all 16 together, the
+log-probabilities' bits compared, three repeats (the cluster's `batch_matrix.py`). A check of one request beside two others runs
+only steps of 3 to 8 rows and cannot see the wide steps.
+
+Speed, the exact set alone (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2`), 16 users: a 64-row step
+156.73 ms against the plain body's 148.50 / 148.86, 4.7 % of the throughput; with `DSGB10_WIDE_EXACT_SH=1` 153.97 ms.

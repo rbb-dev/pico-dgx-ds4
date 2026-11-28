@@ -1,0 +1,7 @@
+Function : _ZN3dsk_13k_moe_down_raILb1ELi3ELi0EEEvNS0_6ParamsE   (hand-made: the up kernel's output read before the wait: must fail)
+        /*0000*/                   LDC.64 R2, c[0x0][0x438] ;
+        /*0010*/                   LDCU.64 UR4, c[0x0][0x358] ;
+        /*0020*/                   LDG.E.64.CONSTANT R4, desc[UR4][R2.64] ;
+        /*0030*/                   PREEXIT ;
+        /*0040*/                   ACQBULK ;
+        /*0050*/                   EXIT ;

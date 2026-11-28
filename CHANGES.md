@@ -280,6 +280,19 @@ changes nothing when `DSGB10_WIDE_EXACT` is off. [`docs/batching.md`](docs/batch
 - Setting: `DSGB10_WIDE_EXACT_SH=1` (unset: follows `DSGB10_WIDE_SH`; `0` is the step without it; a value outside 0 and 1 stops the start).
 - Measured: the plain body's side stream, turned off, costs a 64-row step 2.2 ms (150.87 against 148.7 ms); this is that work.
 
+**Exact shared steps: the FP8 GEMVs on an MMA-ready tile.** With `DSGB10_WIDE_EXACT` bit 64, the four exact wide FP8 GEMVs (wq_a +
+wkv, wq_b, wo_b, the Engram's) split K across warps and added the slices through shared memory. `DSGB10_WIDE_EXACT_RS=1` first
+writes the step's activations once in the tensor cores' operand order, then one warp walks every slice of its 8 weight rows in
+order: no reduction, the same sums in the same order, the same bits. The GEMV follows its tile kernel by PDL and reads the tile
+with `ld.global.ca`: with `ld.global.nc` ptxas scheduled the first scale load above `griddepcontrol.wait`, and a request beside 15
+others then got other bits now and then. `tools/sass_pdl_check.py` checks every kernel of a build for such a read.
+[`docs/batching.md`](docs/batching.md#exact-shared-steps)
+- Setting: `DSGB10_WIDE_EXACT_RS=1` (default 0; a value outside 0 and 1 stops the start).
+- Measured with `DSGB10_WIDE_EXACT_SH=1` and the down kernel of the next entry: a 64-row step 149.38 ms without it, 147.94 with
+  it; 16 sessions alone and together, three repeats, every log-probability equal. A correction to the entries above: their service
+  check ran one request beside two others, which makes only steps of 3 to 8 rows; the 16-session check (16 texts alone and
+  together, three repeats) is the one that sees the wide steps.
+
 **Long copy steps: a request alone verifies 31 or 63 copy drafts in one step.** When a reply repeats text the conversation already
 holds, the tokens that followed there are the drafts. Our copy drafting offered at most 7 of them in a step of one session; with
 `DSGB10_COPY_ROWS=32|64` the step graph of one session also holds exact bodies of 32 and 64 rows (the row-group kernels of the exact
