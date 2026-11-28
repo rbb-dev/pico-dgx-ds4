@@ -303,6 +303,19 @@ bits. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
   step 147.94 ms against the plain body's 148.50 / 148.86 (the exact set alone: 156.73); every text equal alone and together,
   three repeats; 357 to 358 tok/s, the plain body 351 to 362. Exact shared steps now cost nothing.
 
+**Exact shared steps: the MoE's up kernel feeds its MMAs with fewer instructions.** `k_moe_up_rg` unpacked each 32-bit word of
+e2m1 weights as two 16-bit halves, a mask and a shift first, and gave each MMA its scale byte by a shift and a mask: about 27
+instructions around each MMA, and half of the kernel's stall samples sat on the first of them, waiting for the weights. It now
+expands the word at once (`e2m1x8_split`, in common.cuh: two masked shifts and two byte permutes), hands the scale words to the
+MMA whole with the byte selector (`mma_e4m3_e2m1_sel`, moved from prefill.cu to common.cuh), and reads a step's two activation
+scale bytes as one 16-bit word. The operand registers are the same, so every output has the same bits.
+- Setting: `DSK_MOE_UPF` (unset: 3; `0` to `2` are the steps before, kept for the tests; another value stops the start).
+- Measured on four GB10 under the served settings, 16 users: 837 to 609 instructions a loop turn (ncu, the served variant at 64
+  rows); alone the kernel takes the same time (it waits for its weights); in serving the 64-row step 147.94 to 144.84 and
+  145.46 ms in two runs (two runs of the same code differ by 0.63 ms); every text equal alone and together (48 of 48).
+- Test: `test_kernels upx` (the new expansion against the old on every 32-bit word, with a control that must differ) and
+  `test_kernels rg` (each form against form 0 and against the 8-row calls, bit for bit; `TIME-U` lines).
+
 **Long copy steps: a request alone verifies 31 or 63 copy drafts in one step.** When a reply repeats text the conversation already
 holds, the tokens that followed there are the drafts. Our copy drafting offered at most 7 of them in a step of one session; with
 `DSGB10_COPY_ROWS=32|64` the step graph of one session also holds exact bodies of 32 and 64 rows (the row-group kernels of the exact

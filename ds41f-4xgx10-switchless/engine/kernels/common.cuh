@@ -31,6 +31,17 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t 
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
+// mma_e4m3_e2m1 with whole scale words: the byte selectors (PTX {byte-id, thread-id}) pick each operand's scale
+// byte, so that no shift and mask builds it before the MMA (the same byte reaches the same MMA: the same result).
+__device__ __forceinline__ void mma_e4m3_e2m1_sel(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint16_t ba, uint32_t sfb,
+                                                  uint16_t bb) {
+  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(ba), "h"((uint16_t)0), "r"(sfb), "h"(bb),
+        "h"((uint16_t)0));
+}
 
 // D += A(16x16, bf16) * B(16x8, bf16). a0 = A[g][2t,2t+1], a1 = A[g+8][..], a2 = A[g][2t+8,2t+9],
 // a3 = A[g+8][..]; b0 = B[col g][2t,2t+1], b1 = B[col g][2t+8,2t+9].
@@ -56,6 +67,14 @@ __device__ __forceinline__ uint32_t e2m1x4_lo(uint32_t w) {
 __device__ __forceinline__ uint32_t e2m1x4_hi(uint32_t w) {
   const uint32_t p = __byte_perm(w, 0, 0x3322);
   return ((p << 2) & 0x003C003Cu) | ((p >> 2) & 0x3C003C00u);
+}
+// Both expansions of a 32-bit word at once: lo = e2m1x4_lo(w), hi = e2m1x4_hi(w), bit for bit. One masked shift puts the low
+// nibble of every byte in bits 5:2 (t: nibbles 0, 2, 4, 6), another the high nibble (u: 1, 3, 5, 7); two byte permutes
+// interleave them. Six instructions in place of the two expansions' twelve (with the mask and shift that split the word).
+__device__ __forceinline__ void e2m1x8_split(uint32_t w, uint32_t& lo, uint32_t& hi) {
+  const uint32_t t = (w << 2) & 0x3C3C3C3Cu, u = (w >> 2) & 0x3C3C3C3Cu;
+  lo = __byte_perm(t, u, 0x5140);
+  hi = __byte_perm(t, u, 0x7362);
 }
 
 // ue8m0 byte -> 2^(e-127) as fp32 (e >= 1).

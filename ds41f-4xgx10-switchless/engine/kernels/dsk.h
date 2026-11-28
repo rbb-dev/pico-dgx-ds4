@@ -352,6 +352,10 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
 // 3: each expert's output added without its bf16 rounding).
 int moe_down_async();
 void set_moe_down_async(int v);
+// DSK_MOE_UPF=0..3 (unset: 3, the served form): how the exact MoE's up kernel (k_moe_up_rg) brings a routed task's operands
+// to its MMAs (moe.cu); the same bits in every form. set_moe_up_form: the kernel test's way to time each form in one run.
+int moe_up_form();
+void set_moe_up_form(int v);
 // k_moe_down_ra (code scales: cs): the blocks of it that fit an SM, its registers a thread and its static shared bytes a block.
 int moe_down_ra_blocks_per_sm(bool cs, int* regs, size_t* smem_bytes);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the

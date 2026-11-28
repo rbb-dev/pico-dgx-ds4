@@ -193,6 +193,20 @@ __device__ __forceinline__ void act_frag2(uint2 (&a)[2], uint2 (&a2)[2], uint32_
     sfa[h] = slive ? __ldg(srowm + 2 * p + h) : 127u;
   }
 }
+// act_frag2 with the step's two scale bytes read as one 16-bit word (srowm + 2p is even: kKB1 and 2p are) in place of two
+// byte loads: sfa[0] = sfa[1] = that word (byte 0: block 2p's scale, byte 1: 2p + 1's; 127 in both for a dead row), the
+// MMA's byte selector picking each block's byte.
+__device__ __forceinline__ void act_frag2w(uint2 (&a)[2], uint2 (&a2)[2], uint32_t (&sfa)[2], const uint8_t* arow,
+                                           const uint8_t* arow2, const uint8_t* srowm, int p, bool live, bool live2,
+                                           bool slive) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
+    a2[h] = live2 ? __ldg(reinterpret_cast<const uint2*>(arow2 + (2 * p + h) * 32)) : make_uint2(0, 0);
+  }
+  const uint32_t sw = slive ? (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(srowm + 2 * p)) : 0x7F7Fu;
+  sfa[0] = sfa[1] = sw;
+}
 __device__ __forceinline__ void mma4h(float c[4], uint2 a, uint2 a2, uint32_t word, uint32_t sfa, uint32_t sfb) {
   mma_e4m3_e2m1(c, a.x, a2.x, a.y, a2.y, e2m1x4_expand(word & 0xFFFFu), e2m1x4_expand(word >> 16), sfa, sfb);
 }
@@ -1286,7 +1300,12 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
 // moe_up: k_moe_up_r16<2, 4, 2>'s tasks (expert, 32 intermediate rows), weight loads and MMAs. GQ: the groups of 16
 // row slots whose sums a pass over the task's weights keeps in registers (an expert picked by more rows takes another
 // pass over its weights, from L2).
-template <int GQ, bool CS>
+// F, how a routed task's operands reach its MMAs (DSK_MOE_UPF; every form gives the same operand registers, so the same
+// bits): 0 a weight word expanded as two halves (mma4h) and each scale byte shifted and masked out; 1 the word expanded at
+// once (e2m1x8_split); 2 and the weight scale word handed whole to the MMA, its byte picked by the selector; 3 and the
+// activation's two scale bytes of a step read as one 16-bit word, picked the same way (served: form 3; the others for the tests).
+// The shared tasks (FP8) keep their form.
+template <int GQ, bool CS, int F = 0>
 __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   constexpr int NT = 2, WN = 2, WK = 4, KU = 2, RB = kMaxRows;
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
@@ -1409,16 +1428,45 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
                 if (q >= ng) break;
                 uint2 av[2], av2[2];
                 uint32_t sfa[2];
-                frag(av, av2, sfa, q, p + x, false);
+                if constexpr (F >= 3) {  // sfa[0] = sfa[1] = the step's two scale bytes (byte 0: block 2p, byte 1: 2p + 1)
+                  const int ko = 8 * t;
+                  const bool live = ra[q] >= 0, live2 = rb[q] >= 0, slive = odd ? live2 : live;
+                  const uint8_t* arow = a.xq + (size_t)(live ? ra[q] : 0) * kDim + ko;
+                  const uint8_t* arow2 = a.xq + (size_t)(live2 ? rb[q] : 0) * kDim + ko;
+                  const uint8_t* srowm = a.xs + (size_t)(odd ? (live2 ? rb[q] : 0) : (live ? ra[q] : 0)) * kKB1;
+                  act_frag2w(av, av2, sfa, arow, arow2, srowm, p + x, live, live2, slive);
+                } else {
+                  frag(av, av2, sfa, q, p + x, false);
+                }
 #pragma unroll
                 for (int i = 0; i < NT; ++i) {
                   const uint4 w = b[x][i];
                   uint32_t sc = s[x][i];
                   if constexpr (CS) sc = fl[i] >> (p + x - p0) & 1u ? sc : ((sc >> g) & 0x01010101u) + b4[i];
-                  mma4h(c[q][i][0], av[0], av2[0], w.x, sfa[0], sc & 0xFFu);
-                  mma4h(c[q][i][0], av[1], av2[1], w.y, sfa[1], (sc >> 8) & 0xFFu);
-                  mma4h(c[q][i][1], av[0], av2[0], w.z, sfa[0], (sc >> 16) & 0xFFu);
-                  mma4h(c[q][i][1], av[1], av2[1], w.w, sfa[1], sc >> 24);
+                  if constexpr (F == 0) {
+                    mma4h(c[q][i][0], av[0], av2[0], w.x, sfa[0], sc & 0xFFu);
+                    mma4h(c[q][i][0], av[1], av2[1], w.y, sfa[1], (sc >> 8) & 0xFFu);
+                    mma4h(c[q][i][1], av[0], av2[0], w.z, sfa[0], (sc >> 16) & 0xFFu);
+                    mma4h(c[q][i][1], av[1], av2[1], w.w, sfa[1], sc >> 24);
+                  } else {
+                    uint32_t lx, hx, ly, hy, lz, hz, lw, hw;
+                    e2m1x8_split(w.x, lx, hx);
+                    e2m1x8_split(w.y, ly, hy);
+                    e2m1x8_split(w.z, lz, hz);
+                    e2m1x8_split(w.w, lw, hw);
+                    if constexpr (F == 1) {
+                      mma_e4m3_e2m1(c[q][i][0], av[0].x, av2[0].x, av[0].y, av2[0].y, lx, hx, sfa[0], sc & 0xFFu);
+                      mma_e4m3_e2m1(c[q][i][0], av[1].x, av2[1].x, av[1].y, av2[1].y, ly, hy, sfa[1], (sc >> 8) & 0xFFu);
+                      mma_e4m3_e2m1(c[q][i][1], av[0].x, av2[0].x, av[0].y, av2[0].y, lz, hz, sfa[0], (sc >> 16) & 0xFFu);
+                      mma_e4m3_e2m1(c[q][i][1], av[1].x, av2[1].x, av[1].y, av2[1].y, lw, hw, sfa[1], sc >> 24);
+                    } else {  // the scale bytes by the selectors: activation byte 0 / 1 (F 3) or 0 (F 2), weight byte 0..3
+                      constexpr uint16_t A1 = F >= 3 ? 1 : 0;
+                      mma_e4m3_e2m1_sel(c[q][i][0], av[0].x, av2[0].x, av[0].y, av2[0].y, lx, hx, sfa[0], 0, sc, 0);
+                      mma_e4m3_e2m1_sel(c[q][i][0], av[1].x, av2[1].x, av[1].y, av2[1].y, ly, hy, sfa[1], A1, sc, 1);
+                      mma_e4m3_e2m1_sel(c[q][i][1], av[0].x, av2[0].x, av[0].y, av2[0].y, lz, hz, sfa[0], 0, sc, 2);
+                      mma_e4m3_e2m1_sel(c[q][i][1], av[1].x, av2[1].x, av[1].y, av2[1].y, lw, hw, sfa[1], A1, sc, 3);
+                    }
+                  }
                 }
               }
             }
@@ -2144,6 +2192,20 @@ void set_moe_down_async(int v) {
   if (v < 0 || v > 3) die("set_moe_down_async(%d): 0..3", v);
   g_down_async = v;
 }
+static int g_up_form = -1;  // -1: not read yet
+int moe_up_form() {
+  if (g_up_form < 0) {
+    const char* e = getenv("DSK_MOE_UPF");
+    if (!e || !e[0]) g_up_form = 3;  // the served form
+    else if (e[1] == 0 && e[0] >= '0' && e[0] <= '3') g_up_form = e[0] - '0';
+    else die("DSK_MOE_UPF=%s: 0..3 (k_moe_up_rg's operand form)", e);
+  }
+  return g_up_form;
+}
+void set_moe_up_form(int v) {
+  if (v < 0 || v > 3) die("set_moe_up_form(%d): 0..3", v);
+  g_up_form = v;
+}
 int moe_down_ra_blocks_per_sm(bool cs, int* regs, size_t* smem_bytes) {
   int occ = 0;
   cudaFuncAttributes fa{};
@@ -2177,11 +2239,23 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
     const int grid = std::min(res[(gq == 4) + 2 * csu], p.part == 3 ? kJB * (1 + kTopK * M) : max_tasks);
     // the shared expert's own launch has no earlier kernel of its stream to overlap with: no PDL
     const bool pdl = (p.part & 1) != 0;
-    switch ((gq == 4) + 2 * csu) {
+    switch (4 * moe_up_form() + (gq == 4) + 2 * csu) {
       case 0: launch_pdl(k_moe_up_rg<2, false>, dim3(grid), dim3(256), 0, st, pdl, p); break;
       case 1: launch_pdl(k_moe_up_rg<4, false>, dim3(grid), dim3(256), 0, st, pdl, p); break;
       case 2: launch_pdl(k_moe_up_rg<2, true>, dim3(grid), dim3(256), 0, st, pdl, p); break;
-      default: launch_pdl(k_moe_up_rg<4, true>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 3: launch_pdl(k_moe_up_rg<4, true>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 4: launch_pdl(k_moe_up_rg<2, false, 1>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 5: launch_pdl(k_moe_up_rg<4, false, 1>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 6: launch_pdl(k_moe_up_rg<2, true, 1>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 7: launch_pdl(k_moe_up_rg<4, true, 1>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 8: launch_pdl(k_moe_up_rg<2, false, 2>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 9: launch_pdl(k_moe_up_rg<4, false, 2>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 10: launch_pdl(k_moe_up_rg<2, true, 2>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 11: launch_pdl(k_moe_up_rg<4, true, 2>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 12: launch_pdl(k_moe_up_rg<2, false, 3>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 13: launch_pdl(k_moe_up_rg<4, false, 3>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 14: launch_pdl(k_moe_up_rg<2, true, 3>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      default: launch_pdl(k_moe_up_rg<4, true, 3>, dim3(grid), dim3(256), 0, st, pdl, p); break;
     }
   }
   if (phases & 4) {  // alone (after the shared launch's join) it follows an event, not the up kernel: no PDL

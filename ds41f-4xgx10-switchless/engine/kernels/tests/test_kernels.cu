@@ -2737,6 +2737,34 @@ static void test_rg() {
               CUDA_CHECK(cudaStreamDestroy(sm));
               CUDA_CHECK(cudaStreamDestroy(ss));
             }
+        // k_moe_up_rg's operand forms (DSK_MOE_UPF 1..4: the weight word expanded at once, the scale bytes by the MMA's
+        // selectors, the activation scale pair in one load) against form 0 and against the 8-row calls, bit for bit, with both
+        // pools, raw and code scales, gq 0 / 2 / 4, every row count, and k_moe_down_ra as served.
+        dsk::set_moe_down_async(1);
+        const int form0 = dsk::moe_up_form();
+        for (int f = 1; f <= 3; ++f)
+          for (int pi = 0; pi < 2; ++pi)
+            for (int cs = 0; cs < 2; ++cs)
+              for (int gq : {0, 2, 4})
+                for (int m : kRgM) {
+                  if (!rg_on(m)) continue;
+                  for (int ff : {0, f}) {
+                    dsk::set_moe_up_form(ff);
+                    float* yo = ff ? y3 : y2;
+                    CUDA_CHECK(cudaMemset(yo, 0xFF, (size_t)64 * D * 4));
+                    CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+                    dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, yo, 0, gq);
+                  }
+                  char what[96];
+                  snprintf(what, sizeof what, "%s (union %zu) up form %d gq=%d %s %s", rname[routing], nun, f, gq, cs ? "code" : "raw",
+                           pname[pi]);
+                  rg_verdict(what, m, diffd(YR[pi], y3, (size_t)m * D));
+                  const size_t d0 = diffd(y2, y3, (size_t)m * D);
+                  g_fail += d0 != 0;
+                  if (d0) printf("  %-44s M=%2d FAIL %zu outputs differ from form 0\n", what, m, d0);
+                }
+        dsk::set_moe_up_form(form0);
+        dsk::set_moe_down_async(0);
         {
           int mc = 0;
           for (int m : kRgM) mc = rg_on(m) ? m : mc;
@@ -2831,6 +2859,19 @@ static void test_rg() {
                                                      [&](cudaStream_t t) { run_x(4, t); }); }, 10);
         dsk::set_moe_down_async(0);
         CUDA_CHECK(cudaDeviceSynchronize());
+        // the up kernel's operand forms, routed alone and routed + shared in one launch; form 0 again last: the null of the row
+        const int form0 = dsk::moe_up_form();
+        double fu1[5], fu3[5];
+        const int forms[5] = {0, 1, 2, 3, 0};
+        for (int k = 0; k < 5; ++k) {
+          dsk::set_moe_up_form(forms[k]);
+          fu1[k] = time_ms([&] { run_x(1, 0); }, 10);
+          fu3[k] = time_ms([&] { run_x(3, 0); }, 10);
+        }
+        dsk::set_moe_up_form(form0);
+        printf("  TIME-U %-17s M=%2d (union %zu, pool98 code, %s): up routed, form 0 / 1 / 2 / 3 / 0 again: %.3f / %.3f / %.3f / %.3f /"
+               " %.3f | routed+shared %.3f / %.3f / %.3f / %.3f / %.3f\n", rname[routing], m, nun, mode, fu1[0], fu1[1], fu1[2], fu1[3],
+               fu1[4], fu3[0], fu3[1], fu3[2], fu3[3], fu3[4]);
         printf("  TIME-A %-17s M=%2d (union %zu, pool98 code, %s): k_moe_down_ra DOWN ALONE %.3f (%+.1f %% against k_moe_down_rg %.3f; plain down %.3f)"
                " | pair %.3f (%+.1f %%) | pair, shared on a side stream %.3f (%+.1f %%)\n", rname[routing], m, nun, mode, ad, 100 * (ad / xd - 1), xd,
                pd - pb, ap, 100 * (ap / xp - 1), aps, 100 * (aps / xps - 1));
@@ -2845,6 +2886,43 @@ static void test_rg() {
   }
   printf("rg inputs: synthetic:%s\n           from files:%s\n", g_syn_used.empty() ? " none" : g_syn_used.c_str(),
          g_file_used.empty() ? " none" : g_file_used.c_str());
+}
+
+// e2m1x8_split (k_moe_up_rg's forms 1..3) against the two expansions it replaces (e2m1x4_expand of the word's low and high
+// 16 bits, form 0), on EVERY 32-bit word. CTL 1: the low result built with the high permute's selector, which must differ, or
+// the comparison cannot fail.
+template <int CTL>
+__global__ void k_upx(unsigned long long* bad) {
+  unsigned long long n = 0;
+  for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < (1ull << 32); i += (uint64_t)gridDim.x * blockDim.x) {
+    const uint32_t w = (uint32_t)i;
+    uint32_t lo, hi;
+    dsk::e2m1x8_split(w, lo, hi);
+    if constexpr (CTL == 1) {
+      const uint32_t t = (w << 2) & 0x3C3C3C3Cu, u = (w >> 2) & 0x3C3C3C3Cu;
+      lo = __byte_perm(t, u, 0x7362);
+    }
+    n += (lo != dsk::e2m1x4_expand(w & 0xFFFFu)) + (hi != dsk::e2m1x4_expand(w >> 16));
+  }
+  if (n) atomicAdd(bad, n);
+}
+static void test_upx() {
+  printf("e2m1x8_split against e2m1x4_expand (lo and hi halves), every 32-bit word\n");
+  unsigned long long* d = dev_alloc<unsigned long long>(1);
+  unsigned long long h[2];
+  for (int ctl = 0; ctl < 2; ++ctl) {
+    CUDA_CHECK(cudaMemset(d, 0, sizeof *d));
+    if (ctl) k_upx<1><<<1024, 256>>>(d);
+    else k_upx<0><<<1024, 256>>>(d);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpy(&h[ctl], d, sizeof *d, cudaMemcpyDeviceToHost));
+  }
+  const bool ok = h[0] == 0, cok = h[1] > 0;
+  g_fail += !ok + !cok;
+  printf("  %-44s %s %llu of 8589934592 halves differ\n", "e2m1x8_split", ok ? "ok  " : "FAIL", h[0]);
+  printf("  CONTROL %-36s %s %llu halves differ (must be > 0, or the row above cannot fail)\n", "lo from the high selector",
+         cok ? "ok  " : "FAIL", h[1]);
+  cudaFree(d);
 }
 
 // ---- bulk: the pilot of the bulk copy (DESIGN.md 13.4, P0). `test_kernels bulk` (never in the full run).
@@ -3033,6 +3111,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "prefill" || only == "p_moe") test_prefill_moe();
   if (only.empty() || only == "prefill" || only == "p_tune") test_pf_tune_env();
   if (only == "bulk") test_bulk();  // the bulk-copy pilot (not in the full run)
+  if (only.empty() || only == "upx" || only == "rg") test_upx();
   if (only == "rg") test_rg();  // the exact shared steps' row-group kernels (not in the full run: it times every kernel)
   printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
   return g_fail != 0;

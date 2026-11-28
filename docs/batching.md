@@ -284,6 +284,13 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
   the same units, rows, MMAs and sums (the same bits), with a tile's work in one warp (no fold, no block barrier: each warp adds its
   units' bf16-rounded outputs into its own fp32 sums in shared memory in the fold's order) and a unit's weights brought into shared
   memory by bulk asynchronous copies (`cp.async.bulk`, a ring of three stages a warp, an mbarrier a stage), two blocks an SM.
+- `DSK_MOE_UPF=0..3` (unset: 3): how `k_moe_up_rg` brings a routed task's operands to its MMAs. Form 0 expands each 32-bit word
+  of e2m1 weights as two 16-bit halves (`e2m1x4_expand` of `word & 0xFFFF` and `word >> 16`) and shifts and masks each scale
+  byte out; 1 expands the word at once (`e2m1x8_split`: two masked shifts and two byte permutes, six instructions for twelve);
+  2 hands the weight scale word to the MMA whole, its byte picked by the instruction's selector (`mma_e4m3_e2m1_sel`); 3 also
+  reads the activation's two scale bytes of a step as one 16-bit word (two 8-bit loads fetched three times the sectors they
+  needed). Every form gives the MMA the same operand registers: the same bits. Measured (11-29, ncu source counters, the
+  served variant at 64 rows): 837 to 609 instructions a loop turn, the MMAs unchanged.
 
 Test-only settings: `DSGB10_R16_EXACT=bits` (0 to 63) runs the families of a 9 to 16-row step in two groups of 8 rows (bit 32 the
 head); `DSGB10_TF_SESSROWS=1` lets the tool's teacher-forced batch mode (`--batch-tf --batch-rows`) put up to 64 rows of one

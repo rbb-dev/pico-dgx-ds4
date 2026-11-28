@@ -980,17 +980,7 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
 __device__ __forceinline__ void mbar_arrive_cp_async(uint32_t bar) {
   asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar) : "memory");
 }
-// mma_e4m3_e2m1 with whole scale words: the byte selectors (PTX {byte-id, thread-id}) pick each operand's scale
-// byte, so that no shift and mask builds it before the MMA (the same byte reaches the same MMA: the same result).
-__device__ __forceinline__ void mma_e4m3_e2m1_sel(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint16_t ba, uint32_t sfb,
-                                                  uint16_t bb) {
-  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
-      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(ba), "h"((uint16_t)0), "r"(sfb), "h"(bb),
-        "h"((uint16_t)0));
-}
+// mma_e4m3_e2m1_sel (whole scale words, the bytes picked by the MMA's selectors) is in common.cuh.
 // N (4, 8 or 16) bytes global -> shared, zero-filled when !pred, with the L2 policy when H.
 template <bool H, int N>
 __device__ __forceinline__ void cp_async_n(uint32_t dst, const void* src, bool pred, uint64_t pol) {
