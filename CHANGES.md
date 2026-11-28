@@ -267,7 +267,7 @@ kernels: each weight is read once, and each row's outputs are those of a call of
 wo_b's tile. With `DSGB10_OEA` set, a step of one session's rows is then never re-routed. Every default is the behaviour
 without them. Based on pico-dgx-ds4's `0580fe6` by Pico (its kernels and tests; the copy drafting of that commit is not taken).
 [`docs/batching.md`](docs/batching.md#exact-shared-steps)
-- Setting: `DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2` (on every Spark; a value outside its range stops the start).
+- Setting: `DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2` (served: on; `0` turns each off; on every Spark; a value outside its range stops the start).
 - Measured: in the teacher-forced tool every shape of 12 to 64 rows gives each session its hash alone; through the service a request
   beside others gave its tokens alone (200 of 200) and its log probabilities (0 of 200 different), the abliteration included. With
   the draft gate's cost fits of the plain bodies: 16 users 8.5 % slower, 32 users 7.3 %, 2 to 5 users 1.0 to 1.7 %.
@@ -277,7 +277,7 @@ step of 17 to 64 rows ran inside the routed up kernel, after the gate and the ro
 itself on the side stream from `ffn_norm` on, as `DSGB10_WIDE_SH` does for the plain body, and joins it before the down kernel;
 the up kernel then runs the routed experts only. The same kernel code on the same slots, so every output has the same bits. It
 changes nothing when `DSGB10_WIDE_EXACT` is off. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
-- Setting: `DSGB10_WIDE_EXACT_SH=1` (unset: follows `DSGB10_WIDE_SH`; `0` is the step without it; a value outside 0 and 1 stops the start).
+- Setting: `DSGB10_WIDE_EXACT_SH=1` (served: 1; unset: follows `DSGB10_WIDE_SH`; `0` is the step without it; a value outside 0 and 1 stops the start).
 - Measured: the plain body's side stream, turned off, costs a 64-row step 2.2 ms (150.87 against 148.7 ms); this is that work.
 
 **Exact shared steps: the FP8 GEMVs on an MMA-ready tile.** With `DSGB10_WIDE_EXACT` bit 64, the four exact wide FP8 GEMVs (wq_a +
@@ -287,7 +287,7 @@ order: no reduction, the same sums in the same order, the same bits. The GEMV fo
 with `ld.global.ca`: with `ld.global.nc` ptxas scheduled the first scale load above `griddepcontrol.wait`, and a request beside 15
 others then got other bits now and then. `tools/sass_pdl_check.py` checks every kernel of a build for such a read.
 [`docs/batching.md`](docs/batching.md#exact-shared-steps)
-- Setting: `DSGB10_WIDE_EXACT_RS=1` (default 0; a value outside 0 and 1 stops the start).
+- Setting: `DSGB10_WIDE_EXACT_RS=1` (served: on; `0` turns it off, the default of the other modes; a value outside 0 and 1 stops the start).
 - Measured with `DSGB10_WIDE_EXACT_SH=1` and the down kernel of the next entry: a 64-row step 149.38 ms without it, 147.94 with
   it; 16 sessions alone and together, three repeats, every log-probability equal. A correction to the entries above: their service
   check ran one request beside two others, which makes only steps of 3 to 8 rows; the 16-session check (16 texts alone and
@@ -298,7 +298,7 @@ down kernel (`k_moe_down_rg`) took 1,004 us a layer at 64 rows against the plain
 `k_moe_down_ra`: a tile's work in one warp (no fold, no block barrier) and a unit's weights brought into shared memory by bulk
 asynchronous copies, a ring of three stages a warp, two blocks an SM; the same units, MMAs and sums in the same order, the same
 bits. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
-- Setting: `DSK_MOE_DOWN=1` (default 0; any other value stops at its first use).
+- Setting: `DSK_MOE_DOWN=1` (served: on; `0` turns it off, the default of the other modes; any other value stops at its first use).
 - Measured on four GB10 under the served settings, 16 users, with `DSGB10_WIDE_EXACT_SH=1` and `DSGB10_WIDE_EXACT_RS=1`: a 64-row
   step 147.94 ms against the plain body's 148.50 / 148.86 (the exact set alone: 156.73); every text equal alone and together,
   three repeats; 357 to 358 tok/s, the plain body 351 to 362. Exact shared steps now cost nothing.
@@ -466,6 +466,11 @@ and the served flags that change the step graphs there (`--engram-vram on`, `--e
 force. A named flag or a variable already set keeps its value.
 - Setting: `--served` (off unless named).
 - Test: `served_test` (what each mode takes with and without `--served`).
+
+**Exact shared steps served.** The six settings of exact shared steps (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`,
+`DSGB10_WIDE_EXACT_MT=2`, `DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1`, `DSK_MOE_DOWN=1`) are in the served settings: a greedy
+or seeded request gets the same bits alone and beside others, at the plain body's speed (see Weights and kernels).
+- Test: `served_test` (the six among the served variables).
 
 **A quiet serving log.** A serving engine prints its start-up lines, one closing line per request (prompt, reuse, prefill, tokens
 and rate, the stop, the store), errors and rare events; nothing per step. `DSGB10_LOG_DETAIL=1` adds the per-request detail lines,

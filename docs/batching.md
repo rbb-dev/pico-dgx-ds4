@@ -302,3 +302,6 @@ Speed, the exact set alone (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB
 `DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1` and `DSK_MOE_DOWN=1` every text is equal alone and together (48 of 48, three
 repeats), and a 64-row step takes 147.94 ms, the plain body's time or less in every band of 17 to 63 rows; 357 to 358 tok/s (the
 plain body 351 to 362).
+
+The served settings (`server/served.h`) turn all six on, so a serve start is exact; each turns off with `0`, and the other
+modes take them only with `--served`.
