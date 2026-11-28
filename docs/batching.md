@@ -265,6 +265,12 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
   shared expert's activations are then read where `moe_rows` leaves them).
 - `DSGB10_WIDE_EXACT_MT=1|2`: wo_b's row-group kernel takes 1 or 2 tiles of 8 weight rows a warp; the same bits. `DSGB10_WIDE_EXACT_GQ`
   (0, 2, 4, plus 16) sets how many groups of 16 row slots `moe_rows` keeps in registers a pass (0: by the step's rows).
+- `DSGB10_WIDE_EXACT_SH=0|1` (unset: `DSGB10_WIDE_SH`'s value): with bits 8 and 64, `moe_rows`' shared-expert tasks (tasks 0 to 17 of
+  `k_moe_up_rg`) are their own launch on the side stream `sb` from `ffn_norm` on, beside the gate and the router, as
+  `DSGB10_WIDE_SH` places the plain body's shared expert. The shared tasks read no route (every row, slot `kWPicks + row`), so that
+  launch needs no union and does not wait for the router. The main stream's `k_moe_up_rg` then runs the routed tasks only; the
+  stream joins before `k_moe_down_rg`. The same kernel code on the same slots: every output has the same bits. `0` keeps the
+  shared tasks inside the one up launch, after the router. It prints one line at its first use.
 
 Test-only settings: `DSGB10_R16_EXACT=bits` (0 to 63) runs the families of a 9 to 16-row step in two groups of 8 rows (bit 32 the
 head); `DSGB10_TF_SESSROWS=1` lets the tool's teacher-forced batch mode (`--batch-tf --batch-rows`) put up to 64 rows of one

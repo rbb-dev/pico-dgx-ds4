@@ -154,6 +154,18 @@ int wide_gq() {
   static const int v = std::max(0, exact::wide_gq(getenv("DSGB10_WIDE_EXACT_GQ")));
   return v;
 }
+// DSGB10_WIDE_EXACT_SH (0, 1; unset follows DSGB10_WIDE_SH): with the row-group MoE (bits 8 and 64) the shared expert's tasks of
+// moe_rows run as their own launch on the side stream sb, from ffn_norm on beside the gate and the router, joined before the
+// down kernel; the routed launch then runs the routed tasks only. The same kernel code on the same slots: every output has the
+// same bits.
+bool wide_exact_sh() {
+  static const bool u = [] {
+    const int v = std::max(0, exact::wide_exact_sh(getenv("DSGB10_WIDE_EXACT_SH"), wide_sh()));
+    if (v) std::fprintf(stderr, "exact shared steps: the shared expert beside the gate and the router (DSGB10_WIDE_EXACT_SH)\n");
+    return v != 0;
+  }();
+  return u;
+}
 // DSGB10_WIDE_EXACT_MT (1, 2): wo_b's row-group kernel's tiles of 8 weight rows per warp (the same bits; 2 halves the
 // activation reads per output: 64 rows of wo_b's input no longer fit L1).
 int wide_mt() {
@@ -1171,11 +1183,17 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const int wx = wide ? wide_exact() : 0;                       // exact: the families of a wide step on the decode kernels' sums
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;  // exact (test): the families of a 9..16-row step in groups of 8
   const int* osess = exact_any() ? in_d->sess : nullptr;        // exact: no re-routing of one session's rows
-  // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide MoE (moe_prefill) runs; not
-  // with DSGB10_WIDE_EXACT's decode MoE (bit 8), which computes the shared expert itself
-  const bool wsh = wide && !(wx & 8) && wide_sh();
+  // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide MoE (moe_prefill) runs; with
+  // DSGB10_WIDE_EXACT's decode MoE (bit 8) it computes the shared expert itself, unless the row-group MoE's (bits 8 and 64) shared
+  // tasks run on sb (DSGB10_WIDE_EXACT_SH)
+  const bool xsh = wide && (wx & 72) == 72 && wide_exact_sh();  // the row-group MoE's shared tasks on the side stream
+  const bool wsh = (wide && !(wx & 8) && wide_sh()) || xsh;
   auto shared_side = [&] {
     fork(sb);
+    if (xsh) {  // moe_rows' shared tasks: no route read, so no wait for the router
+      dsk::moe_rows(yq, ys, R, nullptr, nullptr, w.moe, moe_pws, ymoe, sb, wide_gq(), 2);
+      return;
+    }
     dsk::MoePCfg sh;
     sh.phases = 2;
     dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, sb, sh);
@@ -1218,7 +1236,13 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess, &in_d->rows);
     else
       dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
-    dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    if (xsh) {  // the routed tasks here, the shared expert's join, then the down
+      dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq(), 1);
+      join(sb);
+      dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq(), 4);
+    } else {
+      dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    }
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     if (ab.on && ab.s[L][1] != 0.f)
       die("DSGB10_WIDE_EXACT / DSGB10_R16_EXACT bit 8 without the row-group MoE (bit 64 with bit 8) keeps only the last group's "

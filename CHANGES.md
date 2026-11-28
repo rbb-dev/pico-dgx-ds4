@@ -272,6 +272,14 @@ without them. Based on pico-dgx-ds4's `0580fe6` by Pico (its kernels and tests; 
   beside others gave its tokens alone (200 of 200) and its log probabilities (0 of 200 different), the abliteration included. With
   the draft gate's cost fits of the plain bodies: 16 users 8.5 % slower, 32 users 7.3 %, 2 to 5 users 1.0 to 1.7 %.
 
+**Exact shared steps: the shared expert beside the router.** With `DSGB10_WIDE_EXACT` bits 8 and 64, the shared expert's work of a
+step of 17 to 64 rows ran inside the routed up kernel, after the gate and the router. `DSGB10_WIDE_EXACT_SH=1` launches it by
+itself on the side stream from `ffn_norm` on, as `DSGB10_WIDE_SH` does for the plain body, and joins it before the down kernel;
+the up kernel then runs the routed experts only. The same kernel code on the same slots, so every output has the same bits. It
+changes nothing when `DSGB10_WIDE_EXACT` is off. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
+- Setting: `DSGB10_WIDE_EXACT_SH=1` (unset: follows `DSGB10_WIDE_SH`; `0` is the step without it; a value outside 0 and 1 stops the start).
+- Measured: the plain body's side stream, turned off, costs a 64-row step 2.2 ms (150.87 against 148.7 ms); this is that work.
+
 **Long copy steps: a request alone verifies 31 or 63 copy drafts in one step.** When a reply repeats text the conversation already
 holds, the tokens that followed there are the drafts. Our copy drafting offered at most 7 of them in a step of one session; with
 `DSGB10_COPY_ROWS=32|64` the step graph of one session also holds exact bodies of 32 and 64 rows (the row-group kernels of the exact

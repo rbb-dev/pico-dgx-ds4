@@ -59,6 +59,8 @@ struct Params {
   const int* oea_sess = nullptr;
   const int* oea_rows = nullptr;
   int oea_row0 = 0;
+  // moe_rows' up kernel: which tasks this launch runs, 1 the routed experts', 2 the shared expert's (3 both)
+  int part = 3;
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
@@ -1294,11 +1296,12 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
   pdl_wait();
-  build_union_w(U, a, M);
+  if (a.part & 1) build_union_w(U, a, M);  // the shared tasks read no route: their launch has none to wait for
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + U.n);
+  const int ntask = (a.part & 1) ? kJB * (1 + U.n) : kJB;
+  const int first = (a.part & 2) ? 0 : kJB;  // the tasks below kJB are the shared expert's
 #pragma unroll 1
-  for (int task = blockIdx.x; task < ntask; task += (int)gridDim.x) {
+  for (int task = first + blockIdx.x; task < ntask; task += (int)gridDim.x) {
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
     const int o0 = sh ? 0 : U.off[u], cnt = sh ? M : U.off[u + 1] - o0;
@@ -1953,8 +1956,9 @@ void moe_rows_shared(void* ws, const uint8_t** hq, const uint8_t** hs) {
 }
 
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
-              float* y, cudaStream_t st, int gq) {
+              float* y, cudaStream_t st, int gq, int phases) {
   if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
+  if (phases < 1 || phases > 7) die("moe_rows: phases %d", phases);
   uint8_t* hq = static_cast<uint8_t*>(ws);
   Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y};
   const bool raw = gq & 16;  // bit 16: the raw scales even when the weights carry their code
@@ -1963,16 +1967,24 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   const bool csu = !raw && w.c1.code && w.c3.code, csd = !raw && w.c2.code;
   static const int res[4] = {resident_ctas(k_moe_up_rg<2, false>, 256, 0), resident_ctas(k_moe_up_rg<4, false>, 256, 0),
                              resident_ctas(k_moe_up_rg<2, true>, 256, 0), resident_ctas(k_moe_up_rg<4, true>, 256, 0)};
-  const int max_tasks = kJB * (1 + kTopK * M);
-  const int grid = std::min(res[(gq == 4) + 2 * csu], max_tasks);
-  switch ((gq == 4) + 2 * csu) {
-    case 0: launch_pdl(k_moe_up_rg<2, false>, dim3(grid), dim3(256), 0, st, true, p); break;
-    case 1: launch_pdl(k_moe_up_rg<4, false>, dim3(grid), dim3(256), 0, st, true, p); break;
-    case 2: launch_pdl(k_moe_up_rg<2, true>, dim3(grid), dim3(256), 0, st, true, p); break;
-    default: launch_pdl(k_moe_up_rg<4, true>, dim3(grid), dim3(256), 0, st, true, p); break;
+  if (phases & 3) {
+    p.part = phases & 3;
+    const int max_tasks = kJB * ((p.part & 2 ? 1 : 0) + (p.part & 1 ? kTopK * M : 0));  // the part's tasks at most
+    const int grid = std::min(res[(gq == 4) + 2 * csu], p.part == 3 ? kJB * (1 + kTopK * M) : max_tasks);
+    // the shared expert's own launch has no earlier kernel of its stream to overlap with: no PDL
+    const bool pdl = (p.part & 1) != 0;
+    switch ((gq == 4) + 2 * csu) {
+      case 0: launch_pdl(k_moe_up_rg<2, false>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 1: launch_pdl(k_moe_up_rg<4, false>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      case 2: launch_pdl(k_moe_up_rg<2, true>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+      default: launch_pdl(k_moe_up_rg<4, true>, dim3(grid), dim3(256), 0, st, pdl, p); break;
+    }
   }
-  if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
-  else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+  if (phases & 4) {  // alone (after the shared launch's join) it follows an event, not the up kernel: no PDL
+    const bool pdl = (phases & 1) != 0;
+    if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
+    else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
+  }
 }
 
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,

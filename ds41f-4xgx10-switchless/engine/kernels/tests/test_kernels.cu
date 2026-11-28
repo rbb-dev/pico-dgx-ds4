@@ -2115,6 +2115,9 @@ static void rg_verdict(const char* what, int m, size_t d) {
 }
 static const int kRgM[] = {9, 16, 17, 32, 48, 64};
 
+// rg: the exact shared steps' row-group kernels. Proves: each moe_rows output equals the 8-row calls' bit for bit (gq 0, 2, 4, raw and
+// code scales); the shared expert's tasks launched on a second stream and joined before the down (phases 2 | 1 | 4) give the same bits
+// as the single launch at 9..64 rows on every routing, and the same sequence without the shared launch does not (the control).
 static void test_rg() {
   printf("row groups (exact wide): 9..64 rows against 8-row calls, bit for bit; times in ms (median of 20)\n");
   {  // RMSNorm in the fused kernels' order (DSGB10_NORM_EXACT): the 9..64-row launches against the fused kernels' normed rows
@@ -2356,6 +2359,50 @@ static void test_rg() {
             snprintf(what, sizeof what, "%s (union %zu) gq=%d %s", rname[routing], nun, gq, cs ? "code" : "raw");
             rg_verdict(what, m, diffd(y1, y2, (size_t)m * D));
           }
+      // The shared expert's tasks as their own launch on a second stream (DSGB10_WIDE_EXACT_SH): phases 2 on the side stream, the
+      // routed up (phases 1) on the main one, the join, then the down (phases 4), against the 8-row calls and against the single
+      // launch (phases 7). Every output must be equal bit for bit, with the weights of both scale paths and every routing here.
+      // Its control: the same sequence with the shared launch skipped (the workspace holds 0xAB there) must differ.
+      for (int cs = 0; cs < 2; ++cs)
+        for (int m : kRgM) {
+          const dsk::MoeWeights& pw = cs ? poolc : pool;
+          for (int skip = 0; skip < 2; ++skip) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)64 * D * 4));
+            CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+            // the memsets run on the legacy stream, which the non-blocking streams below do not wait for: finish them first, or
+            // the 0xAB fill can land after the shared launch has written its slots
+            CUDA_CHECK(cudaDeviceSynchronize());
+            cudaStream_t sm, ss;
+            cudaEvent_t evf, evj;
+            CUDA_CHECK(cudaStreamCreateWithFlags(&sm, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&evf, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&evj, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventRecord(evf, sm));
+            CUDA_CHECK(cudaStreamWaitEvent(ss, evf, 0));
+            if (!skip) dsk::moe_rows(dq, dqs, m, nullptr, nullptr, pw, wsr, y2, ss, 0, 2);  // the shared tasks, no route read
+            CUDA_CHECK(cudaEventRecord(evj, ss));
+            dsk::moe_rows(dq, dqs, m, didx, dwts, pw, wsr, y2, sm, 0, 1);  // the routed tasks
+            CUDA_CHECK(cudaStreamWaitEvent(sm, evj, 0));
+            dsk::moe_rows(dq, dqs, m, didx, dwts, pw, wsr, y2, sm, 0, 4);  // the down
+            CUDA_CHECK(cudaStreamSynchronize(sm));
+            const size_t d = diffd(y1, y2, (size_t)m * D);
+            char what[80];
+            if (!skip) {
+              snprintf(what, sizeof what, "%s (union %zu) shared on a side stream %s", rname[routing], nun, cs ? "code" : "raw");
+              rg_verdict(what, m, d);
+            } else {  // the control: without the shared launch the sums lack the shared expert, so the outputs must differ
+              g_fail += d == 0;
+              printf("  control: %-34s M=%2d %s (shared launch skipped: %zu outputs differ, they must)\n", rname[routing], m,
+                     d ? "ok  " : "FAIL", d);
+            }
+            CUDA_CHECK(cudaEventDestroy(evf));
+            CUDA_CHECK(cudaEventDestroy(evj));
+            CUDA_CHECK(cudaStreamDestroy(sm));
+            CUDA_CHECK(cudaStreamDestroy(ss));
+          }
+        }
       for (int m : {17, 32, 64}) {
         const double tw = time_ms([&] { dsk::moe_prefill(dq, dqs, m, didx, dwts, kPoolE, pool, wsp, y2, 0); }, 10);
         const double tg = time_ms([&] {

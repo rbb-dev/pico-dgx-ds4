@@ -9,6 +9,8 @@
 //                                       95 = all of them. Bit 32 is not a family.
 //   DSGB10_WIDE_EXACT_MT    1 | 2       wo_b's row-group kernel's tiles of 8 weight rows per warp (the same bits)
 //   DSGB10_WIDE_EXACT_GQ    0 | 2 | 4 (+16)   moe_rows' groups of 16 row slots a pass; + 16: the raw scales are read
+//   DSGB10_WIDE_EXACT_SH    0 | 1       with the row-group MoE (bits 8 and 64): the shared expert's tasks on the side stream, beside the gate and the
+//                                       router (1), or inside the routed up kernel (0); unset follows DSGB10_WIDE_SH
 //   DSGB10_R16_EXACT        0..63       test only: the 9..16-row families run as two groups of 8 rows (bits as WIDE_EXACT, 32 the head)
 #pragma once
 #include <cstdio>
@@ -55,14 +57,20 @@ inline int wide_gq(const char* e) {
   int v;
   return parse_uint(e, &v) && (v & ~16) <= 4 && ((v & 15) == 0 || (v & 15) == 2 || (v & 15) == 4) ? v : -1;
 }
+// follow: DSGB10_WIDE_SH's value, the default of an unset or empty setting.
+inline int wide_exact_sh(const char* e, bool follow) {
+  if (!e || !*e) return follow ? 1 : 0;
+  int v;
+  return parse_uint(e, &v) && v <= 1 && e[1] == 0 ? v : -1;
+}
 inline int r16_exact(const char* e) {
   if (!e || !*e) return 0;
   int v;
   return parse_uint(e, &v) && v <= 63 ? v : -1;
 }
 
-// The first setting of the five whose text is outside its range, as "NAME=text: what it takes" in msg; 0 when all are fine.
-inline int env_error(const char* norm, const char* wide, const char* mt, const char* gq, const char* r16, char* msg,
+// The first setting of the six whose text is outside its range, as "NAME=text: what it takes" in msg; 0 when all are fine.
+inline int env_error(const char* norm, const char* wide, const char* mt, const char* gq, const char* r16, const char* sh, char* msg,
                      size_t n) {
   if (norm_exact(norm) < 0) return std::snprintf(msg, n, "DSGB10_NORM_EXACT=%s: 0 or 1", norm), 1;
   if (wide_exact(wide) < 0)
@@ -70,11 +78,16 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
   if (wide_mt(mt) < 0) return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_MT=%s: 1 or 2", mt), 1;
   if (wide_gq(gq) < 0) return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_GQ=%s: 0, 2 or 4, plus 16 for the raw scales", gq), 1;
   if (r16_exact(r16) < 0) return std::snprintf(msg, n, "DSGB10_R16_EXACT=%s: 0..63", r16), 1;
+  if (wide_exact_sh(sh, false) < 0) return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_SH=%s: 0 or 1", sh), 1;
   return 0;
+}
+inline int env_error(const char* norm, const char* wide, const char* mt, const char* gq, const char* r16, char* msg,
+                     size_t n) {
+  return env_error(norm, wide, mt, gq, r16, nullptr, msg, n);
 }
 inline int env_error(char* msg, size_t n) {
   return env_error(std::getenv("DSGB10_NORM_EXACT"), std::getenv("DSGB10_WIDE_EXACT"), std::getenv("DSGB10_WIDE_EXACT_MT"),
-                   std::getenv("DSGB10_WIDE_EXACT_GQ"), std::getenv("DSGB10_R16_EXACT"), msg, n);
+                   std::getenv("DSGB10_WIDE_EXACT_GQ"), std::getenv("DSGB10_R16_EXACT"), std::getenv("DSGB10_WIDE_EXACT_SH"), msg, n);
 }
 
 }  // namespace model::exact

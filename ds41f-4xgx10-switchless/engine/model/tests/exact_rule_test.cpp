@@ -5,6 +5,8 @@
 //  H3  DSGB10_WIDE_EXACT_MT: 1 and 2 only, default 1; GQ: 0, 2, 4 and each plus 16, default 0; R16_EXACT: 0..63
 //  H4  env_error names the first setting outside its range, with its text, and says 0 for a good set; unset settings are good
 //  H5  the defaults are the present behaviour: every parser of an unset setting returns 0 (MT: 1)
+//  H6  DSGB10_WIDE_EXACT_SH: 0 and 1 are values; unset / empty follow DSGB10_WIDE_SH (the second argument); 2, -1, "01", "on" are refused;
+//      env_error names it with its text, and the five-setting overload still says 0 for a good set
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -96,6 +98,25 @@ int main() {
   // H5
   check(norm_exact(nullptr) == 0 && wide_exact(nullptr) == 0 && wide_gq(nullptr) == 0 && r16_exact(nullptr) == 0 && wide_mt(nullptr) == 1,
         "H5 the defaults are the present behaviour");
+
+  // H6
+  check(wide_exact_sh("1", false) == 1 && wide_exact_sh("0", true) == 0, "H6 0 and 1 are values whatever WIDE_SH says");
+  check(wide_exact_sh(nullptr, true) == 1 && wide_exact_sh("", true) == 1 && wide_exact_sh(nullptr, false) == 0 && wide_exact_sh("", false) == 0,
+        "H6 unset follows DSGB10_WIDE_SH");
+  for (const char* bad : {"2", "-1", "01", "on", " 1", "1 ", "10", "1.0"}) check(wide_exact_sh(bad, true) == -1, bad);
+  check(env_error("1", "95", "2", "4", "0", "1", msg, sizeof msg) == 0, "H6 the served set with the setting is good");
+  check(env_error("1", "95", "2", "4", "0", "2", msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_EXACT_SH=2"), "H6 names it", 0, 0);
+  check(env_error(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, msg, sizeof msg) == 0, "H6 all unset, with the setting, is good");
+  {  // control: a parser with no range (any number is a value) must fail the refusals above
+    auto accept_any = [](const char* e) { return e && *e ? std::atoi(e) : 0; };
+    quiet = true;
+    const int mid = fails, cmid = checks;
+    check(accept_any("2") == -1, "control");
+    const bool failed = fails > mid;
+    fails = mid, checks = cmid;
+    quiet = false;
+    check(failed, "H6 control: a parser with no range is caught by 2");
+  }
 
   // the controls: the wrong rules must fail the checks above
   both("control: no range (accept_all) is caught by 96 and 32", [](int (*f)(const char*), bool) {

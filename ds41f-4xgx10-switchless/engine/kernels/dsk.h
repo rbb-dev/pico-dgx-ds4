@@ -324,12 +324,15 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 // (moe.cu, k_moe_up_rg / k_moe_down_rg): y is, row by row, what moe() gives for any call of 1..16 rows holding that row,
 // bit for bit. idx / wts from router_topk. ws: moe_rows_workspace_bytes() (no initialisation). gq: 0 (2 groups of 16
 // row slots a pass up to 32 rows, 4 above), or 2 / 4; + 16: read the raw scales even when w carries their 1-bit code
-// (c1 / c3, c2; the same bits either way).
+// (c1 / c3, c2; the same bits either way). phases: 1 the routed experts' up tasks, 2 the shared expert's up tasks (they read
+// no route: idx / wts may be null, and the launch may run on another stream, from the normed input on), 4 the down; the sum is
+// what runs (7, the default: all, one after another, as before). A split call (2 on a side stream, 1, a join, then 4) writes the
+// same bytes as 7: the two up parts write different slots of ws, and the down reads both after the join.
 size_t moe_rows_workspace_bytes();
 // The shared expert's activations of the last moe_rows call in ws (quantised h [row][576], its scales [row][18]).
 void moe_rows_shared(void* ws, const uint8_t** hq, const uint8_t** hs);
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
-              float* y, cudaStream_t st, int gq = 0);
+              float* y, cudaStream_t st, int gq = 0, int phases = 7);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
 // gate's logits [M][E] (fp32, E <= 512) themselves, so no top-k launch sits between gate and MoE;
 // idx_out/wts_out [M][6] (optional) receive it.
