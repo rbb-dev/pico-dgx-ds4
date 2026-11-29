@@ -316,6 +316,19 @@ scale bytes as one 16-bit word. The operand registers are the same, so every out
 - Test: `test_kernels upx` (the new expansion against the old on every 32-bit word, with a control that must differ) and
   `test_kernels rg` (each form against form 0 and against the 8-row calls, bit for bit; `TIME-U` lines).
 
+**A request alone: the decode MoE kernels feed their MMAs with fewer instructions.** Every kernel in moe.cu that calls `mma4` or
+`mma4h` (the decode path's `k_moe_up` and `k_moe_down` up to 8 rows, the 16-row ones) now expands each 32-bit word of e2m1 weights
+at once with `e2m1x8_split` instead of as two 16-bit halves. `k_moe_down` also hands its scale words to the MMA whole with the byte
+selector and reads a step's two activation scale bytes as one 16-bit word; in `k_moe_up` that form pushed two more pointers out of
+the 512-thread block's 128 registers (spill stack 192 to 208 bytes), so `k_moe_up` keeps the shift and mask. The operand registers
+are the same, so every output has the same bits.
+- Measured on four GB10 under the served settings: at one row `k_moe_up` 4.56 M to 3.65 M instructions and `k_moe_down` 2.04 M to
+  1.50 M (ncu), the down kernel 70.4 to 66.6 us alone; one user (chat and code, 55 requests), the step by rows in it: 1 row 19.230
+  to 19.094 ms, 2 rows 21.871 to 21.804, 3 rows 24.731 to 24.641, 4 rows 27.511 to 27.409, 5 rows 30.022 to 30.034, 6 rows 33.286
+  to 33.245 (about 0.07 ms a step, near what separates two runs).
+- Test: `TK_ONEROW=1 test_kernels rg`: the single request's MoE timed (`TIME-1`) and its outputs at 1 to 8 rows hashed (`HASH-1`,
+  raw and coded scales) with a control that must differ; `upx` and `rg` as before.
+
 **Long copy steps: a request alone verifies 31 or 63 copy drafts in one step.** When a reply repeats text the conversation already
 holds, the tokens that followed there are the drafts. Our copy drafting offered at most 7 of them in a step of one session; with
 `DSGB10_COPY_ROWS=32|64` the step graph of one session also holds exact bodies of 32 and 64 rows (the row-group kernels of the exact

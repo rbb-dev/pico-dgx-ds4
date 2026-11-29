@@ -2602,6 +2602,76 @@ static void test_rg() {
             }
           }
     }
+    // TK_ONEROW=1: the single request's MoE and nothing else of this test. dsk::moe at ONE row (the engine's variant 0 to 8 rows,
+    // on the code, pool98) for the serving-like row's 6 experts and for 6 spread ones: TIME-1 lines (median of 20; TK_COLD=1: L2
+    // evicted before each call). The first call (serving-like, before any timing) is the one a profiler takes (ncu
+    // --launch-skip 0 --launch-count 1 on k_moe_up or k_moe_down). Then the test returns.
+    if (const char* e1 = getenv("TK_ONEROW"); e1 && e1[0] == '1') {
+      // the engine's MoeCfg for m rows (model.cu): down variant 2 at one row (k_moe_down<4, 1>), with DSK_AMOE's carveout; 4 above
+      auto ecfg = [](int m) {
+        dsk::MoeCfg c{};
+        c.down = m == 1 ? 2 : 4;
+        if (m == 1 && dsk::amoe_on()) c.carveout = 100;
+        return c;
+      };
+      for (int rr = 0; rr < 2; ++rr) {
+        std::vector<int> hi(6);
+        std::vector<float> hw(6);
+        for (int k = 0; k < 6; ++k) hi[k] = rr == 0 ? serving[k] : (k * 37 + 11) % kPoolE, hw[k] = 0.05f + 0.15f * k;
+        CUDA_CHECK(cudaMemcpy(didx, hi.data(), 6 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 6 * 4, cudaMemcpyHostToDevice));
+        dsk::moe(dq, dqs, 1, didx, dwts, poolc98, ws8, y1, ecfg(1), 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const double t = time_ms([&] { dsk::moe(dq, dqs, 1, didx, dwts, poolc98, ws8, y1, ecfg(1), 0); }, 20);
+        printf("  TIME-1 %-16s M= 1 (6 experts + shared, pool98 code, %s): moe one row %.4f ms\n", rr ? "moe spread" : "moe serving-like",
+               g_cold ? "cold" : "warm", t);
+      }
+      // HASH-1: the decode path's outputs at 1..8 rows (the serving-like rows' picks; raw and code scales), FNV-1a over the y bytes.
+      // A build that changes the decode kernels must print the same hashes as the build before it: the rows above time it, these
+      // check its bits (rg's own reference is these kernels, so it cannot).
+      CUDA_CHECK(cudaMemcpy(didx, serving.data(), 384 * 4, cudaMemcpyHostToDevice));
+      {
+        std::vector<float> hw(384);
+        for (int i = 0; i < 384; ++i) hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
+        CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 384 * 4, cudaMemcpyHostToDevice));
+      }
+      for (int cs = 0; cs < 2; ++cs) {
+        printf("  HASH-1 %s:", cs ? "code" : "raw ");
+        for (int m = 1; m <= 8; ++m) {
+          CUDA_CHECK(cudaMemset(y1, 0xFF, (size_t)8 * D * 4));
+          dsk::moe(dq, dqs, m, didx, dwts, cs ? poolc98 : pool98, ws8, y1, ecfg(m), 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+          std::vector<uint8_t> hy((size_t)m * D * 4);
+          CUDA_CHECK(cudaMemcpy(hy.data(), y1, hy.size(), cudaMemcpyDeviceToHost));
+          uint64_t hsh = 1469598103934665603ull;
+          for (uint8_t b : hy) hsh = (hsh ^ b) * 1099511628211ull;
+          printf(" M=%d %016llx", m, (unsigned long long)hsh);
+        }
+        printf("\n");
+      }
+      {  // the control: one routing weight times 1.5 must change the one-row hash, or the hashes above cannot fail (one ulp is not:
+         // the expert outputs are rounded to bf16, so it can vanish)
+        auto hash1 = [&](float w0) {
+          float hw0 = w0;
+          CUDA_CHECK(cudaMemcpy(dwts, &hw0, 4, cudaMemcpyHostToDevice));
+          dsk::moe(dq, dqs, 1, didx, dwts, poolc98, ws8, y1, ecfg(1), 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+          std::vector<uint8_t> hy((size_t)D * 4);
+          CUDA_CHECK(cudaMemcpy(hy.data(), y1, hy.size(), cudaMemcpyDeviceToHost));
+          uint64_t hsh = 1469598103934665603ull;
+          for (uint8_t b : hy) hsh = (hsh ^ b) * 1099511628211ull;
+          return hsh;
+        };
+        const float w0 = 0.05f;  // hw[0] above
+        const uint64_t a = hash1(w0), b = hash1(1.5f * w0);
+        g_fail += a == b;
+        printf("  CONTROL HASH-1 code M=1, one routing weight x 1.5: %s (%016llx against %016llx)\n", a != b ? "ok   differs" : "FAIL same",
+               (unsigned long long)b, (unsigned long long)a);
+        hash1(w0);
+      }
+      CUDA_CHECK(cudaDeviceSynchronize());
+      return;
+    }
     // routing 5: 39 experts (an ODD union: the shared half-units of k_moe_down_ra then straddle the old kernel's rounds); bit rows only
     for (int routing = 0; routing < 6; ++routing) {
       std::vector<int> hi(384);

@@ -147,8 +147,12 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
 // One m16n8k32 step on a packed e2m1 word of a tiled FP4 row: word = 8 values (k = 8t..8t+7 of a
 // block), A = the matching 8 activation bytes. The k order inside the block is permuted the same
 // way for A and B, which the per-block scales make invisible.
+// A word of eight e2m1 weights expanded at once (e2m1x8_split: the same two registers as e2m1x4_expand of its halves, every word
+// checked by test_kernels upx): six instructions where the halves took twelve.
 __device__ __forceinline__ void mma4(float c[4], uint2 a, uint32_t word, uint32_t sfa, uint32_t sfb) {
-  mma_e4m3_e2m1(c, a.x, 0u, a.y, 0u, e2m1x4_expand(word & 0xFFFFu), e2m1x4_expand(word >> 16), sfa, sfb);
+  uint32_t lo, hi;
+  e2m1x8_split(word, lo, hi);
+  mma_e4m3_e2m1(c, a.x, 0u, a.y, 0u, lo, hi, sfa, sfb);
 }
 
 // tile_fp8 layout (8-row tiles, 64-byte steps): trade halves with lane t^2, two MMAs (blocks 2p, 2p+1).
@@ -208,7 +212,26 @@ __device__ __forceinline__ void act_frag2w(uint2 (&a)[2], uint2 (&a2)[2], uint32
   sfa[0] = sfa[1] = sw;
 }
 __device__ __forceinline__ void mma4h(float c[4], uint2 a, uint2 a2, uint32_t word, uint32_t sfa, uint32_t sfb) {
-  mma_e4m3_e2m1(c, a.x, a2.x, a.y, a2.y, e2m1x4_expand(word & 0xFFFFu), e2m1x4_expand(word >> 16), sfa, sfb);
+  uint32_t lo, hi;
+  e2m1x8_split(word, lo, hi);
+  mma_e4m3_e2m1(c, a.x, a2.x, a.y, a2.y, lo, hi, sfa, sfb);
+}
+// mma4 with the scale words handed whole (the MMA's byte selectors pick each byte: no shift and mask before it), and the
+// activation's two scale bytes of a step in one 16-bit load (act_frag_w): k_moe_down's form of k_moe_up_rg's form 3 (in k_moe_up
+// it costs two more spilled pointers under the 512-thread block's 128 registers, so k_moe_up keeps mma4).
+__device__ __forceinline__ void mma4s(float c[4], uint2 a, uint32_t word, uint32_t sfa, uint16_t ba, uint32_t sfb, uint16_t bb) {
+  uint32_t lo, hi;
+  e2m1x8_split(word, lo, hi);
+  mma_e4m3_e2m1_sel(c, a.x, 0u, a.y, 0u, lo, hi, sfa, ba, sfb, bb);
+}
+// act_frag with the step's two scale bytes as one 16-bit word (srow + 2p is even: kKB1 and kJB are): sfa[0] = sfa[1] = that word,
+// 127 in both bytes for an odd lane or a dead row, as act_frag gives each.
+__device__ __forceinline__ void act_frag_w(uint2 (&a)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* srow, int p,
+                                           bool live, bool odd) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
+  const uint32_t w = (odd || !live) ? 0x7F7Fu : (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(srow + 2 * p));
+  sfa[0] = sfa[1] = w;
 }
 __device__ __forceinline__ void mma8h(float c[4], const uint2 (&a)[2], const uint2 (&a2)[2], const uint32_t (&sfa)[2],
                                       uint4 w, uint32_t sc, bool lo) {
@@ -895,11 +918,11 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
                       a.w.s2 + (size_t)U.id[u] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
                         uint2 av[2];
                         uint32_t sfa[2];
-                        act_frag(av, sfa, arow, srow, p, live, odd);
-                        mma4(c[0], av[0], b[p].x, sfa[0], sc & 0xFFu);
-                        mma4(c[0], av[1], b[p].y, sfa[1], (sc >> 8) & 0xFFu);
-                        mma4(c[1], av[0], b[p].z, sfa[0], (sc >> 16) & 0xFFu);
-                        mma4(c[1], av[1], b[p].w, sfa[1], sc >> 24);
+                        act_frag_w(av, sfa, arow, srow, p, live, odd);
+                        mma4s(c[0], av[0], b[p].x, sfa[0], 0, sc, 0);
+                        mma4s(c[0], av[1], b[p].y, sfa[1], 1, sc, 1);
+                        mma4s(c[1], av[0], b[p].z, sfa[0], 0, sc, 2);
+                        mma4s(c[1], av[1], b[p].w, sfa[1], 1, sc, 3);
                       });
     } else {
       const int qq = q - nr;
@@ -956,11 +979,11 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2];
         uint32_t sfa[2];
-        act_frag(av, sfa, arow, srow, p, live, odd);
-        mma4(c[0], av[0], b[p].x, sfa[0], s[p] & 0xFFu);
-        mma4(c[0], av[1], b[p].y, sfa[1], (s[p] >> 8) & 0xFFu);
-        mma4(c[1], av[0], b[p].z, sfa[0], (s[p] >> 16) & 0xFFu);
-        mma4(c[1], av[1], b[p].w, sfa[1], s[p] >> 24);
+        act_frag_w(av, sfa, arow, srow, p, live, odd);
+        mma4s(c[0], av[0], b[p].x, sfa[0], 0, s[p], 0);
+        mma4s(c[0], av[1], b[p].y, sfa[1], 1, s[p], 1);
+        mma4s(c[1], av[0], b[p].z, sfa[0], 0, s[p], 2);
+        mma4s(c[1], av[1], b[p].w, sfa[1], 1, s[p], 3);
       }
     } else {
       const int qq = q - nr;
