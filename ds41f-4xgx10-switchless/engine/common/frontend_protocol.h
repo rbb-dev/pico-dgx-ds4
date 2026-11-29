@@ -186,7 +186,7 @@ struct StatsReq {
 // i64 fields that follow, then the fields in this order; a field < 0, or one not sent, keeps its value. The engine checks
 // each against its flag's range and ignores one out of range; the next Stats frame shows what it runs.
 constexpr uint32_t kConfigVersion = 3;
-constexpr uint32_t kConfigFields = 15;
+constexpr uint32_t kConfigFields = 16;
 struct Config {
   uint32_t version;  // kConfigVersion
   uint32_t n_fields;
@@ -202,13 +202,14 @@ struct Config {
   int64_t engram_mib;    // the Engram row cache's slots in MiB, the display reservation's included (0 off; applied at a run boundary)
   int64_t engram_mib_spark[4];  // reserved: the Engram cache's size of Spark 0-3 (-1 keeps it); not read by this engine
   int64_t test_tenant_groups;   // fault builds only (DSGB10_TEST_FAULTS): the groups of the dummy tenant 15; a normal build never reads it
+  int64_t lossy;                // the expert re-route (lossy, faster with several users): 0 off, 1 on; applied when no request is in flight
 };
 
 // The engine's own counters for the dashboard: version, the number of u64 fields that follow, then the fields in this
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 100;
+constexpr uint32_t kStatsFields = 102;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -312,6 +313,9 @@ struct StatsFrame {
   uint64_t copy_rows_accepted_total;
   uint64_t copy_chance_pm[4];
   uint64_t copy_failing_requests_total;  // requests that ended with 16 or more proposals scored and the first token right in under half of them
+  // the expert re-route (CONFIG lossy): what is in force, and what was asked for (they differ while it waits for no request in flight)
+  uint64_t lossy;       // 1 on, 0 off
+  uint64_t lossy_want;  // 1 on, 0 off
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -348,7 +352,10 @@ static_assert(offsetof(StatsFrame, mem_avail_bytes) + sizeof(StatsFrame::mem_ava
 static_assert(offsetof(StatsFrame, tenant_groups) == 8 + 8 * 54);
 static_assert(offsetof(StatsFrame, tenant_models_groups) == 8 + 8 * 62);
 static_assert(offsetof(StatsFrame, kv_split) == 8 + 8 * 63);
-static_assert(offsetof(StatsFrame, copy_failing_requests_total) + sizeof(StatsFrame::copy_failing_requests_total) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, copy_failing_requests_total) == 8 + 8 * 99);
+static_assert(offsetof(StatsFrame, lossy) == 8 + 8 * 100);
+static_assert(offsetof(StatsFrame, lossy_want) + sizeof(StatsFrame::lossy_want) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
+static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 
 }  // namespace fe

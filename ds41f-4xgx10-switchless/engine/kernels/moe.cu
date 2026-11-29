@@ -54,8 +54,9 @@ struct Params {
   // moe_up's task queue in the workspace: [0] tasks claimed past the first wave, [1] CTAs done; both
   // zero between launches (the last CTA out resets them). Null: CTA b takes tasks b, b + grid, ...
   int* ctr;
-  // night T3 (EXPERIMENT): batch-aware re-routing (common.cuh router_row_oea) for calls of at least oea_min rows
-  int oea_k0 = 0, oea_kp = 0, oea_min = 1 << 30;
+  // night T3 (EXPERIMENT): batch-aware re-routing (common.cuh router_row_oea) for calls of at least min_rows rows: the
+  // setting {k0, kp, min_rows, ..} in device memory (oea_dev), read when the kernel runs; null or k0 0: off
+  const int* oea_cfg = nullptr;
   // exact: the step's row -> session table and row count (device memory, read when the kernel runs); given, the
   // re-routing applies only to a call whose rows are of two or more sessions (rows [oea_row0, ..) of the step)
   const int* oea_sess = nullptr;
@@ -86,7 +87,8 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
   const int tid = threadIdx.x, ne = M * kTopK;
   if (tid < kMaskWords) U.mask[tid] = 0;
   if (tid < RB * kTopK) U.rows[tid] = 0;
-  bool oea = a.logits && a.oea_k0 > 0 && M >= a.oea_min;  // uniform over the CTA
+  const int oea_k0 = a.oea_cfg ? a.oea_cfg[0] : 0, oea_kp = a.oea_cfg ? a.oea_cfg[1] : 0;
+  bool oea = a.logits && oea_k0 > 0 && M >= a.oea_cfg[2];  // uniform over the CTA
   if (oea && a.oea_sess) {  // exact: one session's rows are never re-routed (its text must not depend on its step's width)
     const int n = min(max(*a.oea_rows - a.oea_row0, 1), M);
     oea = a.oea_sess[a.oea_row0 + n - 1] != a.oea_sess[a.oea_row0];
@@ -98,7 +100,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       int id;
       float w;
       router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
-      if ((tid & 31) < a.oea_k0) atomicOr(&U.cmask[id >> 5], 1u << (id & 31));
+      if ((tid & 31) < oea_k0) atomicOr(&U.cmask[id >> 5], 1u << (id & 31));
     }
     __syncthreads();
   }
@@ -106,7 +108,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
     for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
       int id;
       float w;
-      if (oea) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, a.oea_k0, a.oea_kp, id, w);
+      if (oea) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, oea_k0, oea_kp, id, w);
       else router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
       if ((tid & 31) < kTopK) U.sel_id[r * kTopK + (tid & 31)] = id, U.sel_w[r * kTopK + (tid & 31)] = w;
     }
@@ -2310,23 +2312,64 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
   Params p{xq, xs, nullptr, nullptr, M, w, hq, hq + moe_hs_offset(M), y,
            logits, bias, E, route_scale, idx_out, wts_out};
   p.ctr = cfg.dyn ? reinterpret_cast<int*>(hq + kCtrOff) : nullptr;
-  // night T3: DSGB10_OEA=K0,KP,MINROWS (e.g. 4,12,9) turns batch-aware re-routing on (lossy; off by default)
-  static const int* oea = [] {
-    static int v[3] = {0, 0, 1 << 30};
-    if (const char* e = getenv("DSGB10_OEA")) {
-      int k0 = 0, kp = 0, mr = 0;
-      if (sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 16 && mr >= 2) {
-        v[0] = k0, v[1] = kp, v[2] = mr;
-        fprintf(stderr, "moe: DSGB10_OEA re-routing on: keep top %d, prefer the batch's core among top %d, from %d rows\n", k0, kp, mr);
-      } else {
-        die("DSGB10_OEA=%s: K0,KP,MINROWS with 1 <= K0 < 6, 6 <= KP <= 16, MINROWS >= 2", e);
-      }
-    }
-    return v;
-  }();
-  p.oea_k0 = oea[0], p.oea_kp = oea[1], p.oea_min = oea[2];
+  p.oea_cfg = oea_dev();  // the re-route's setting, read when the kernel runs
   p.oea_sess = oea_sess, p.oea_rows = oea_rows, p.oea_row0 = oea_row0;
   run_moe(p, cfg, st);
+}
+
+// ---- The batch-aware re-route's setting (dsk.h oea_init). {k0, kp, min_rows, wide_k0, wide_kp}; k0 0 and wide_k0 0: off.
+namespace {
+constexpr int kOeaN = 5;
+int g_oea_now[kOeaN] = {0, 0, 1 << 30, 0, 0};    // in force (the device copy's value)
+int g_oea_onv[kOeaN] = {4, 12, 9, 4, 12};        // what "on" means
+constexpr int kOeaOff[kOeaN] = {0, 0, 1 << 30, 0, 0};
+int* g_oea_dev = nullptr;
+bool oea_ok(int k0, int kp) { return k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 16; }
+void oea_write(const int* v) {
+#ifndef PICO_OLD_RULES  // the wrong-rule control of the tests: the value the kernels read stays the start's
+  CUDA_CHECK(cudaMemcpy(g_oea_dev, v, sizeof g_oea_now, cudaMemcpyHostToDevice));
+#endif
+  std::copy(v, v + kOeaN, g_oea_now);
+}
+}  // namespace
+
+void oea_init() {
+  if (g_oea_dev) return;
+  CUDA_CHECK(cudaMalloc(&g_oea_dev, sizeof g_oea_now));
+  int start[kOeaN];
+  std::copy(kOeaOff, kOeaOff + kOeaN, start);
+  // night T3: DSGB10_OEA=K0,KP,MINROWS (e.g. 4,12,9) turns batch-aware re-routing on (lossy; off by default)
+  if (const char* e = getenv("DSGB10_OEA")) {
+    int k0 = 0, kp = 0, mr = 0;
+    if (sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && oea_ok(k0, kp) && mr >= 2) {
+      g_oea_onv[0] = start[0] = start[3] = g_oea_onv[3] = k0, g_oea_onv[1] = start[1] = start[4] = g_oea_onv[4] = kp;
+      g_oea_onv[2] = start[2] = mr;
+      fprintf(stderr, "moe: DSGB10_OEA re-routing on: keep top %d, prefer the batch's core among top %d, from %d rows\n", k0, kp, mr);
+    } else {
+      die("DSGB10_OEA=%s: K0,KP,MINROWS with 1 <= K0 < 6, 6 <= KP <= 16, MINROWS >= 2", e);
+    }
+  }
+  // wide64: DSGB10_WIDE_OEA=K0,KP re-routes the wide steps' rows by its own pair (default: DSGB10_OEA's)
+  if (const char* e = getenv("DSGB10_WIDE_OEA")) {
+    int k0 = 0, kp = 0;
+    if (sscanf(e, "%d,%d", &k0, &kp) != 2 || !oea_ok(k0, kp)) die("DSGB10_WIDE_OEA=%s: K0,KP with 1 <= K0 < 6, 6 <= KP <= 16", e);
+    g_oea_onv[3] = start[3] = k0, g_oea_onv[4] = start[4] = kp;
+  }
+  CUDA_CHECK(cudaMemcpy(g_oea_dev, start, sizeof start, cudaMemcpyHostToDevice));
+  std::copy(start, start + kOeaN, g_oea_now);
+}
+
+void oea_set(bool on) {
+  if (!g_oea_dev) die("oea_set: oea_init first");
+  CUDA_CHECK(cudaDeviceSynchronize());  // nothing of a step may still read it (the server calls this with nothing in flight)
+  oea_write(on ? g_oea_onv : kOeaOff);
+}
+
+bool oea_on() { return g_oea_now[0] > 0 || g_oea_now[3] > 0; }
+
+const int* oea_dev() {
+  if (!g_oea_dev) oea_init();  // tools that never call it: before their first capture, at their first MoE call
+  return g_oea_dev;
 }
 
 }  // namespace dsk

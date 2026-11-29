@@ -42,7 +42,7 @@ engine nothing while nobody watches.
   session or restored from the disk tier), `computed` how many of them are done. The front-end takes the
   change in `computed` as the prefill rate. A request that reuses the whole prompt sends none.
 - `STATS_REQ` asks for one `STATS`. The front-end sends it once a second while the dashboard has been requested in
-  the last 10 s, and never otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (100), then `n_fields` u64 in this
+  the last 10 s, and never otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (102), then `n_fields` u64 in this
   order. The chunk pool ([engine.md](engine.md#the-chunk-pool); rank 0's counts, every rank's being the same):
   `pool_numbers`, `pool_free`, `pool_held` (named by a conversation's caches or bookmarks), `pool_shared` (named by
   more than one: shared beginnings), `pool_reserved` (kept for the running responses' horizons, not yet held),
@@ -66,7 +66,7 @@ engine nothing while nobody watches.
   `mem_avail_min_bytes` (the smallest of the four ranks' MemAvailable at the watch's last reading, every 10 s; 0 none yet),
   `mem_avail_low_count` (new lows under the memory `--pool-free-gib` leaves to the host, reported since the start),
   `ids_host_bytes` (the server's token ids held in memory) and `ids_file_sessions` (conversations whose ids are in an ids
-  file under the disk directory); then `mem_avail_bytes[4]` (each rank's MemAvailable at that watch reading, rank order); then the tenants' groups (`tenant_groups[0..7]`, `tenant_models_groups`: [store.md](store.md)), then the split cache and the imager: `kv_split`, `conv_split`, `quarter_slots`, `quarter_numbers`, `ghost_numbers`, `split_pieces_total`, `split_deferred_total`, `revives_total`, `joins_total`, `join_bytes_total`, `join_ns_total`, `join_max_ns`, `lend_busy_total`, `join_short_total`, `split_level`, `split_pressure_pm`, `split_age_now_s`, `split_demote_pps`, `l2_numbers`, `l2_dropped_total`, `clean_numbers`, `image_pending`, `split_rides_total`, `returns_read_total`, `image_waits_total` and `split_reader_waits_total`, then copy drafting's learning (`DSGB10_COPY_ADAPT`; rank 0's counts, every Spark learns the same): `copy_adapt` (1 when the engine learns, else 0 and the rest are 0), `copy_proposals_total`, `copy_scored_total`, `copy_first_right_total`, `copy_rows_verified_total`, `copy_rows_accepted_total`, `copy_chance_pm[4]` (the chance a copied token is right after a match of 8 to 15, 16 to 31, 32 to 63 and 64 or more tokens, in thousandths) and `copy_failing_requests_total` (requests that ended with 16 or more proposals scored and the first copied token right in under half of them) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. A front-end
+  file under the disk directory); then `mem_avail_bytes[4]` (each rank's MemAvailable at that watch reading, rank order); then the tenants' groups (`tenant_groups[0..7]`, `tenant_models_groups`: [store.md](store.md)), then the split cache and the imager: `kv_split`, `conv_split`, `quarter_slots`, `quarter_numbers`, `ghost_numbers`, `split_pieces_total`, `split_deferred_total`, `revives_total`, `joins_total`, `join_bytes_total`, `join_ns_total`, `join_max_ns`, `lend_busy_total`, `join_short_total`, `split_level`, `split_pressure_pm`, `split_age_now_s`, `split_demote_pps`, `l2_numbers`, `l2_dropped_total`, `clean_numbers`, `image_pending`, `split_rides_total`, `returns_read_total`, `image_waits_total` and `split_reader_waits_total`, then copy drafting's learning (`DSGB10_COPY_ADAPT`; rank 0's counts, every Spark learns the same): `copy_adapt` (1 when the engine learns, else 0 and the rest are 0), `copy_proposals_total`, `copy_scored_total`, `copy_first_right_total`, `copy_rows_verified_total`, `copy_rows_accepted_total`, `copy_chance_pm[4]` (the chance a copied token is right after a match of 8 to 15, 16 to 31, 32 to 63 and 64 or more tokens, in thousandths) and `copy_failing_requests_total` (requests that ended with 16 or more proposals scored and the first copied token right in under half of them), then the expert re-route (`CONFIG` `lossy`): `lossy` (1 on, 0 off: what is in force) and `lossy_want` (what was asked for; the two differ while the change waits for no request in flight) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. A front-end
   reads as many fields as it knows and takes missing ones as 0; within a version fields are only ever appended, and a
   front-end reads only its own version. An `il_share` of 0 means an engine without interleaved prefill.
 - `HELLO`'s `keep_positions` (version 4) is what the engine can keep of conversations: its pool and its disk tier, 5
@@ -79,8 +79,11 @@ engine nothing while nobody watches.
   unused this long is dropped), `extend` (0 or 1: whether a conversation may grow past 1,048,576 positions, see
   "Context past 1M"), `engram_mib` (the Engram row cache's size in MiB, the display reservation's included; groups of
   the pool are handed to it or taken back at a run boundary, and a size larger than the pool can lend is cut). A frame
-  of 9 fields, of version 2 (8 fields) or 1 is accepted. The engine's struct has 15 fields: after `engram_mib`, four reserved
-  for a per-Spark Engram size (not read) and one read only by fault builds; the front-end sends 10. A field below 0, or one not sent, keeps its
+  of 9 fields, of version 2 (8 fields) or 1 is accepted. The engine's struct has 16 fields: after `engram_mib`, four reserved
+  for a per-Spark Engram size (not read), one read only by fault builds, and `lossy` (the 16th: 0 or 1, the batch-aware expert
+  re-route, which is lossy: applied when no request is in flight, one command to every rank, the kernels reading it when a
+  step runs, so no step graph changes; [batching.md](batching.md#the-lossy-expert-re-route)); the front-end sends 16, fields 10
+  to 14 as -1. A field below 0, or one not sent, keeps its
   value; the engine checks each against its flag's range and ignores one outside it, applies the rest before its next
   scheduling decision, and the next `STATS` shows what it runs. The settings last until the engine restarts. The
   front-end sends it only for a signed-in dashboard's change ([dashboard.md](dashboard.md)); an engine without it

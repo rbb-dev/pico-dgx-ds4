@@ -192,7 +192,7 @@ pub struct Done {
 
 /// The fields of a STATS frame, in wire order (docs/protocol.md, "The dashboard's frames"); a frame of another version is refused.
 pub const STATS_VERSION: u32 = 2;
-pub const STATS_FIELDS: usize = 100;
+pub const STATS_FIELDS: usize = 102;
 
 /// The engine's own counters for the dashboard: the chunk pool and its conversations (rank 0's; every rank's are the same),
 /// the disk tier, interleaved prefill. Counters count from the engine's start.
@@ -343,6 +343,10 @@ pub struct EngineStats {
     pub copy_rows_accepted_total: u64,
     pub copy_chance_pm: [u64; 4],
     pub copy_failing_requests_total: u64,
+    /// the expert re-route (CONFIG lossy): in force, 1 on, 0 off
+    pub lossy: u64,
+    /// the re-route asked for; differs from `lossy` while it waits for no request in flight
+    pub lossy_want: u64,
 }
 
 impl EngineStats {
@@ -448,6 +452,8 @@ impl EngineStats {
             self.copy_chance_pm[2],
             self.copy_chance_pm[3],
             self.copy_failing_requests_total,
+            self.lossy,
+            self.lossy_want,
         ]
     }
 
@@ -542,6 +548,8 @@ impl EngineStats {
             copy_rows_accepted_total: f(94),
             copy_chance_pm: [f(95), f(96), f(97), f(98)],
             copy_failing_requests_total: f(99),
+            lossy: f(100),
+            lossy_want: f(101),
         }
     }
 }
@@ -549,7 +557,7 @@ impl EngineStats {
 /// Interleaved prefill's settings for rank 0 (docs/protocol.md, CONFIG): a field < 0 keeps the engine's value; the engine
 /// takes each one in its flag's range and ignores the others; its next STATS shows what it runs.
 pub const CONFIG_VERSION: u32 = 3;
-pub const CONFIG_FIELDS: u32 = 10;
+pub const CONFIG_FIELDS: u32 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigFrame {
     pub on: i64,
@@ -568,17 +576,21 @@ pub struct ConfigFrame {
     /// --engram-cache-max-mib, applies it at a run boundary and cuts a size the pool cannot lend; an engine that does not
     /// know the field reads only the fields it has and ignores this one
     pub engram_mib: i64,
+    /// the expert re-route (lossy, faster with several users): 0 off, 1 on; the engine applies it when no request is in
+    /// flight. Sent as the 16th field: fields 10 to 14 (the Engram size of each Spark, a fault build's test field) go as -1, kept
+    pub lossy: i64,
 }
 
 impl Default for ConfigFrame {
     fn default() -> Self {
-        ConfigFrame { on: -1, whole_rows: -1, push_rows: -1, gap_ms: -1, share: -1, burst_max_ms: -1, ssd_gib: -1, keep_days: -1, extend: -1, engram_mib: -1 }
+        ConfigFrame { on: -1, whole_rows: -1, push_rows: -1, gap_ms: -1, share: -1, burst_max_ms: -1, ssd_gib: -1, keep_days: -1, extend: -1, engram_mib: -1, lossy: -1 }
     }
 }
 
 impl ConfigFrame {
     fn fields(&self) -> [i64; CONFIG_FIELDS as usize] {
-        [self.on, self.whole_rows, self.push_rows, self.gap_ms, self.share, self.burst_max_ms, self.ssd_gib, self.keep_days, self.extend, self.engram_mib]
+        [self.on, self.whole_rows, self.push_rows, self.gap_ms, self.share, self.burst_max_ms, self.ssd_gib, self.keep_days, self.extend, self.engram_mib,
+         -1, -1, -1, -1, -1, self.lossy]
     }
 }
 
@@ -891,7 +903,7 @@ impl Frame {
                 }
                 let v = (0..n).map(|_| r.u64().map(|x| x as i64)).collect::<Result<Vec<_>, _>>()?;
                 let f = |i: usize| v.get(i).copied().unwrap_or(-1);
-                Frame::Config(ConfigFrame { on: f(0), whole_rows: f(1), push_rows: f(2), gap_ms: f(3), share: f(4), burst_max_ms: f(5), ssd_gib: f(6), keep_days: f(7), extend: f(8), engram_mib: f(9) })
+                Frame::Config(ConfigFrame { on: f(0), whole_rows: f(1), push_rows: f(2), gap_ms: f(3), share: f(4), burst_max_ms: f(5), ssd_gib: f(6), keep_days: f(7), extend: f(8), engram_mib: f(9), lossy: f(15) })
             }
             T_STATS => {
                 let version = r.u32()?;
@@ -1183,9 +1195,9 @@ mod tests {
                                engram_lookups: 1000, engram_hits: 900, engram_lend_ok_total: 3, engram_lend_failed_total: 1,
                                lent_owed_groups: 2, engram_huge_pct: 97, engram_evictions: 55, ..Default::default() };
         let be = Frame::Stats(en).encode();
-        assert_eq!(STATS_FIELDS, 100);
-        assert_eq!(be.len(), 8 + 8 + 8 * 100);
-        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 100, "n_fields 100");
+        assert_eq!(STATS_FIELDS, 102);
+        assert_eq!(be.len(), 8 + 8 + 8 * 102);
+        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 102, "n_fields 102");
         let at = |i: usize| u64::from_le_bytes(be[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((at(33), at(34), at(35), at(36), at(37)), (4, 12, 2032 << 20, 14, 4096), "ranks, image_numbers, cache bytes, groups, pending");
         assert_eq!((at(38), at(39), at(40), at(41), at(42), at(43), at(44)), (1000, 900, 3, 1, 2, 97, 55), "lookups .. evictions");
@@ -1231,8 +1243,8 @@ mod tests {
         // CONFIG's 10th field is engram_mib; a frame of 9 fields keeps it (-1)
         let ce = ConfigFrame { engram_mib: 4096, extend: 1, ..Default::default() };
         let bc = Frame::Config(ce).encode();
-        assert_eq!((CONFIG_FIELDS, bc.len()), (10, 8 + 8 + 8 * 10));
-        assert_eq!(u32::from_le_bytes(bc[12..16].try_into().unwrap()), 10, "n_fields 10");
+        assert_eq!((CONFIG_FIELDS, bc.len()), (16, 8 + 8 + 8 * 16));
+        assert_eq!(u32::from_le_bytes(bc[12..16].try_into().unwrap()), 16, "n_fields 16");
         assert_eq!(i64::from_le_bytes(bc[16 + 8 * 8..16 + 8 * 9].try_into().unwrap()), 1, "extend stays the 9th");
         assert_eq!(i64::from_le_bytes(bc[16 + 8 * 9..16 + 8 * 10].try_into().unwrap()), 4096, "engram_mib is the 10th");
         assert_eq!(Frame::decode(T_CONFIG, &bc[8..], |_| 0).unwrap(), Frame::Config(ce));
@@ -1253,7 +1265,7 @@ mod tests {
         // CONFIG: version, n, then i64 fields; a field not sent is -1 (kept)
         let c = ConfigFrame { share: 40, gap_ms: 600, ssd_gib: 128, keep_days: 14, extend: 1, ..Default::default() };
         let b = Frame::Config(c).encode();
-        assert_eq!((b.len(), u16::from_le_bytes(b[4..6].try_into().unwrap())), (8 + 8 + 8 * 10, 0x06));
+        assert_eq!((b.len(), u16::from_le_bytes(b[4..6].try_into().unwrap())), (8 + 8 + 8 * 16, 0x06));
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 3, "CONFIG version 3");
         assert_eq!(i64::from_le_bytes(b[16..24].try_into().unwrap()), -1, "on: kept");
         assert_eq!(i64::from_le_bytes(b[16 + 8 * 4..16 + 8 * 5].try_into().unwrap()), 40, "share is the 5th");
@@ -1369,13 +1381,35 @@ mod tests {
     }
 
     #[test]
+    fn the_lossy_reroute_is_configs_16th_field_and_the_stats_last_two() {
+        // CONFIG: fields 10 to 14 go as -1 (kept: the Engram size of each Spark, a fault build's test field), lossy is the 16th
+        let c = ConfigFrame { lossy: 1, ..Default::default() };
+        let b = Frame::Config(c).encode();
+        let at = |i: usize| i64::from_le_bytes(b[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
+        assert_eq!((10..15).map(at).collect::<Vec<_>>(), vec![-1; 5], "fields 10 to 14 kept");
+        assert_eq!(at(15), 1, "lossy is the 16th");
+        assert_eq!(Frame::decode(T_CONFIG, &b[8..], |_| 0).unwrap(), Frame::Config(c));
+        assert_eq!(ConfigFrame::default().lossy, -1, "kept unless set");
+        // STATS: lossy and lossy_want are fields 100 and 101; an engine without them reads 0 (off)
+        let st = EngineStats { lossy: 1, lossy_want: 0, ..Default::default() };
+        let e = Frame::Stats(st).encode();
+        let su = |i: usize| u64::from_le_bytes(e[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
+        assert_eq!((su(100), su(101)), (1, 0));
+        let mut old = e.clone();
+        old.truncate(8 + 8 + 8 * 100);
+        old[12..16].copy_from_slice(&100u32.to_le_bytes());
+        let Frame::Stats(got) = Frame::decode(T_STATS, &old[8..], |_| 0).unwrap() else { panic!() };
+        assert_eq!((got.lossy, got.lossy_want), (0, 0), "a 100-field engine: off");
+    }
+
+    #[test]
     fn the_stats_fields_78_to_89_are_read_in_the_engines_order() {
         // the twelve fields after join_short_total (frontend_protocol.h: the split cache's tiers, then the imager's)
         let st = EngineStats { split_level: 2, split_pressure_pm: 640, split_age_now_s: 90, split_demote_pps: 7, l2_numbers: 33, l2_dropped_total: 4,
                                clean_numbers: 500, image_pending: 6, split_rides_total: 70, returns_read_total: 345, image_waits_total: 0,
                                split_reader_waits_total: 9, ..Default::default() };
         let b = Frame::Stats(st).encode();
-        assert_eq!(b.len(), 8 + 8 + 8 * 100, "100 fields");
+        assert_eq!(b.len(), 8 + 8 + 8 * 102, "102 fields");
         let at = |i: usize| u64::from_le_bytes(b[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((0..12).map(|k| at(77 + k)).collect::<Vec<_>>(), vec![2, 640, 90, 7, 33, 4, 500, 6, 70, 345, 0, 9], "fields 78 to 89 in wire order");
         assert_eq!(Frame::decode(T_STATS, &b[8..], |_| 0).unwrap(), Frame::Stats(st));

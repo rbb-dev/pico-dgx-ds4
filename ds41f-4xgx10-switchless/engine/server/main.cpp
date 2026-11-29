@@ -841,6 +841,7 @@ int main(int argc, char** argv) {
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaFree(nullptr));
+  model::lossy_init();  // the expert re-route's setting, before any step graph (DSGB10_OEA; changed later only between steps)
   model::Options mo;
   mo.max_ctx = a.max_ctx;
   mo.n_layers = a.layers;

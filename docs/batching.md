@@ -321,3 +321,32 @@ again equal alone and together (48 of 48).
 
 The served settings (`server/served.h`) turn all six on, so a serve start is exact; each turns off with `0`, and the other
 modes take them only with `--served`.
+
+## The lossy expert re-route
+
+pico-dgx-ds4's batch-aware re-route (`DSGB10_OEA=K0,KP,MINROWS`, the value pico-dgx-ds4 serves is `4,12,9`; `DSGB10_WIDE_OEA=K0,KP` for the
+wide steps' pair, by default `DSGB10_OEA`'s) is lossy, and these served settings leave it off. In a step of at least MINROWS rows
+that holds two or more sessions, each row keeps its own top K0 experts and takes its other 6 - K0 from the experts the step
+already reads (the union of every row's top K0) among its own top KP: the step reads fewer experts' weights, so it is shorter,
+and a row's reply then depends on which other requests share its steps. A step of one session's rows is never re-routed while
+any exact setting is on (one user is unchanged), and a step of fewer than MINROWS rows never is.
+
+It is set at start by those variables, or switched while the engine serves by the dashboard's LOSSY RE-ROUTE (`CONFIG` `lossy`,
+[protocol.md](protocol.md)): the change waits until no request is in flight or paused between turns, then one command switches
+every rank together (`kStLossy`), so no step and no reply mixes the two, and no restart is needed. The kernels read the setting
+from device memory each time a step runs (`dsk::oea_dev`: `moe_routed` for steps of 9 to 16 rows, `router_topk_oea` for the
+wide steps), so the step graphs captured at start serve both. Off, `router_topk_oea` computes `router_topk`'s selection row by
+row with the same `router_row`, so the bits are those of an engine without it. "On" is the start's value when one was given,
+else `4,12,9`. `STATS` shows what is in force and what was asked for; the dashboard shows "Applies when engine is idle"
+while they differ.
+
+Measured on four GB10, the same binary as served, each from a clean boot (16 users of different prompts and 32 users, the
+median of 3 runs; 16 users with copies of 3 prompts): 16 users 370.9 t/s exact, 420.0 re-routed (+13.2 %); copies 420.2,
+493.9 (+17.5 %); 32 users 347.0, 401.0 (+15.6 %). pico-dgx-ds4 measured its quality eval at 71/72 with it against 71/73 of 75.
+
+Tests: `test_kernels "" oea` (one captured graph of `router_topk_oea` at 17, 32 and 64 rows: off gives `router_topk`'s picks and
+weights bit for bit, on re-routes a step of two sessions (a control: it must differ) and leaves a step of one session as it was,
+off again gives `router_topk`'s); `test_kernels "" rows16moe` (the same for `moe_routed` at 16 rows, against a direct call with
+it on); the wrong-rule build (`-DPICO_OLD_RULES`: the kernels keep the start's value) fails the "must differ" lines. Through the
+service: off, 16 sessions' texts equal alone and together; the switch applied on every rank between requests (each rank prints
+`the expert re-route on`); the speeds above.

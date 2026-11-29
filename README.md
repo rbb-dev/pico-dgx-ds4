@@ -9,7 +9,7 @@
   </picture>
 </p>
 
-<p align="center"><sub>* <b>exact / lossy</b>: the first number is the engine as served here, where every reply is bit-identical alone and beside others (<a href="#exact-replies">Exact replies</a>). The second is the same build with pico-dgx-ds4's expert re-route on (<code>DSGB10_OEA=4,12,9</code>, which pico-dgx-ds4 serves): in a step shared by two or more users each row keeps its own top 4 experts and takes its other 2 from those the step already reads, so the step reads fewer weights, but a reply then depends on who else is being served. One user is the same either way. Both on the same binary, each from a clean boot.</sub></p>
+<p align="center"><sub>* <b>exact / lossy</b>: the first number is the engine as served here, where every reply is bit-identical alone and beside others (<a href="#exact-replies">Exact replies</a>). The second is the same build with pico-dgx-ds4's expert re-route on (<code>DSGB10_OEA=4,12,9</code>, which pico-dgx-ds4 serves): in a step shared by two or more users each row keeps its own top 4 experts and takes its other 2 from those the step already reads, so the step reads fewer weights, but a reply then depends on who else is being served. One user is the same either way. Both on the same binary, each from a clean boot. The dashboard's LOSSY RE-ROUTE switch turns it on and off while the engine serves.</sub></p>
 
 This repository builds on **[pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4)** by Pico (Patrick Moorhead), which builds
 on [dsgx10](https://github.com/blaesus/dsgx10) by Andy Shu: DeepSeek-V4.1-Flash-1017 on four NVIDIA DGX Sparks (GB10), tensor
@@ -85,7 +85,7 @@ page to watch and tune it. Each item links to the section that explains it.
 - **The network, reproducible.** The switch's configuration and each Spark's flow control at boot, with the tests that show
   no drops under load ([`NETWORK.md`](NETWORK.md)).
 
-![The dashboard while 16 users run a coding bench and one longer request: DECODE 337 t/s with 17 of 32 lines decoding, the nine engine tiles, the DECODE, PREFILL and CACHE charts, NODE HEALTH with each Spark's memory, temperatures, fans, GPU clock and rails, the ENGINE SETTINGS and the COOLING AND CLOCK box](assets/dashboard.jpg)
+![The dashboard while 16 users run the coding bench with the lossy re-route switched on: DECODE 523 tok/s with 16 of 32 lines decoding, LOSSY RE-ROUTE on ("Faster, not bit-exact") in the header, the engine tiles with MAX CONTEXT 4M and its "Allow 4M context" box, the DECODE, PREFILL and CACHE charts, NODE HEALTH with each Spark's memory, temperatures, fans, GPU clock and rails, the ENGINE SETTINGS and the COOLING AND CLOCK boxes](assets/dashboard.jpg)
 
 ## At a glance
 
@@ -247,6 +247,7 @@ nothing to read.
 | `DSGB10_COPY_ENTER=N` (not a default) | with `DSGB10_COPY_ROWS`, the match length (8 to 72, default 32) a source needs before the first long step; every long step that was not accepted whole doubles it for the next entry, at most three times |
 | `DSGB10_REUSE_EXACT=1` | a reused prompt's remainder of at most `--small-rows` positions takes the prefill path, so the same request sent again gets its first reply bit for bit (as a step it matched only to numerics). A whole prompt that short, and a resume, keep the step. Set in the served settings; `DSGB10_REUSE_EXACT=0` turns it off |
 | `DSGB10_GATE_SEP=1[,LO,HI]` (not a default) | in steps of 2 to 4 rows (LO..HI), a kernel that does nothing runs between the router gate and the MoE, so the MoE's first kernel does not share the SMs with the gate while it streams. Off unless set; same bits |
+| `DSGB10_OEA=4,12,9` (not a default; lossy) | pico-dgx-ds4's batch-aware expert re-route: in a step of 9 or more rows holding two or more requests each row keeps its top 4 experts and takes its other 2 from those the step already reads (among its top 12), so shared steps read fewer weights and a reply depends on who shares its steps; one request alone is never re-routed. The dashboard's LOSSY RE-ROUTE switch turns it on or off while serving, applied when no request is in flight, no restart. Measured on the served build: 16 users +13.2 %, copies +17.5 %, 32 users +15.6 % ([`docs/batching.md`](docs/batching.md#the-lossy-expert-re-route)) |
 | `DSGB10_DRAFT_MAX=6\|7` (not a default) | the draft pass of a request that decodes alone runs 6 or 7 block rows instead of the model's 5, so a step may verify up to 7 drafts of the draft module; every draft is still verified, so the replies do not change. The rows past the 5 the draft module was trained with have no confidence network: their confidence is the shipped head's logit scaled `A c + B` (`DSGB10_CF_TAIL=A,B`, default 1,0). Unset: the draft pass and the graphs as before; every Spark must have the same setting; the passes over several entries stay at 5 rows |
 | `DSGB10_DRAFT_DYN=L` (not a default) | with `DSGB10_DRAFT_MAX` above 5: the long block runs only after a step that accepted at least L drafts, otherwise the pass of 5 rows; with copy rows on it also does not run while a copy cursor is live at the bonus, so copy rows keep their place. Two bodies in the step graph; unset: one pass of `DSGB10_DRAFT_MAX` rows in every step |
 | `DSGB10_HEAD4_C1=1` | the 4-bit draft head serves one-user drafts only; batches use the FP8 copy |
@@ -486,7 +487,7 @@ every request runs at factor 16 and none of this code path is taken. Reference: 
   chunks are detached first; a running request holding one makes the window wait for it. If any rank lacks the memory
   the open is undone on every rank. A window's graphs and buffers are freed, and the pool re-creates its chunks, when
   something is short of chunks and no request needs the window (also by time with `--window-idle-s`, off by default).
-- **Extend context.** `--extend on|off` (live from the dashboard's EXTEND CONTEXT checkbox) turns growth past 1M on or
+- **Extend context.** `--extend on|off` (live from the dashboard's MAX CONTEXT tile, its "Allow 4M context" box) turns growth past 1M on or
   off; off keeps the 1M window and refuses longer requests.
 
 Measured on four GB10 through the front-end, the dashboard open, the engine as served (`--max-ctx 4194304`): one conversation,
@@ -792,7 +793,10 @@ copy steps of a request alone (`DSGB10_EXACT_SOLO`). This repository leaves the 
 
 Exact shared steps cost nothing measurable: 16 users 357 to 358 t/s against the plain body's 351 to 362 (measured before the up
 kernel's whole-word unpack, which made the exact step shorter still). Each setting turns off with `0` for a comparison (every
-Spark the same).
+Spark the same). Against pico-dgx-ds4's lossy re-route the price is real: with it on, the same build gives 16 users 420.0 t/s
+(370.9 exact), copies 493.9 (420.2), 32 users 401.0 (347.0). It is off as served; the dashboard's LOSSY RE-ROUTE switch turns it on
+for whoever prefers throughput to the same bits, at the next moment no request is in flight
+([`docs/batching.md`](docs/batching.md#the-lossy-expert-re-route)).
 
 ## Interleaved prefill
 
@@ -914,8 +918,10 @@ The image under [What you get](#what-you-get) is this page with 16 users generat
 - **LINES**, one row per line with its phase, rate and progress; **NODE HEALTH**, a table with one row per Spark (memory split
   into weights, work and the store, temperatures, GPU, SSD wear, the two rails, fans); **ENGINE SETTINGS**, the settings that
   change live: SPLIT LONG PROMPTS, TIME FOR OTHERS, MAX PAUSE FOR OTHERS, JUMP THE QUEUE UP TO, NO SPLIT UP TO (interleaved
-  prefill), SSD CACHE SIZE, FORGET UNUSED AFTER, ENGRAM CACHE SIZE and EXTEND CONTEXT. A change applies at once and lasts
-  until the engine restarts; the start flags set it again.
+  prefill), SSD CACHE SIZE, FORGET UNUSED AFTER and ENGRAM CACHE SIZE. In the header, **LOSSY RE-ROUTE** (the expert
+  re-route, [Exact replies](#exact-replies); it applies when no request is in flight and shows "Applies when engine is idle"
+  until then); in the MAX CONTEXT tile, the **Allow 4M context** box (growth past 1M). A change applies at once and lasts until
+  the engine restarts; the start flags set it again.
 
 Every data route takes the front-end's API key (compared in constant time, as `/v1` is); open
 `http://<rank 0 address>:<port>/dashboard`, enter the key from `--api-key-file` (made with `(umask 077; openssl rand -hex 24 > ~/api-key)`),

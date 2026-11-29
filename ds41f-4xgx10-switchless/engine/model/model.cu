@@ -1240,16 +1240,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   if (!wide && gate_sep == 1 && R >= gate_sep_lo && R <= gate_sep_hi) k_gate_sep<<<R, 128, 0, st>>>(gl, nullptr);  // no PDL
   if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);  // bench only
   if ((wx & 72) == 72) {  // exact wide: the decode MoE's sums over the whole step's union, every expert read once
-    static const std::pair<int, int> oea = [] {  // the wide step's re-routing (lossy), as the plain wide body below
-      int k0 = 0, kp = 0, mr = 0;
-      if (const char* e = getenv("DSGB10_WIDE_OEA")) std::sscanf(e, "%d,%d", &k0, &kp);
-      else if (const char* e2 = getenv("DSGB10_OEA")) std::sscanf(e2, "%d,%d,%d", &k0, &kp, &mr);
-      return std::make_pair(k0, kp);
-    }();
-    if (oea.first > 0)
-      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess, &in_d->rows);
-    else
-      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+    // the wide step's re-routing (lossy) when its setting is on (dsk::oea_dev, read when the step runs), as the plain wide body below
+    dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, osess, &in_d->rows);
     if (xsh) {  // the routed tasks here, the shared expert's join, then the down
       dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq(), 1);
       join(sb);
@@ -1272,17 +1264,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
-    // toward the batch's core experts (lossy, as DSGB10_OEA in moe_routed)
-    static const std::pair<int, int> oea = [] {
-      int k0 = 0, kp = 0, mr = 0;
-      if (const char* e = getenv("DSGB10_WIDE_OEA")) std::sscanf(e, "%d,%d", &k0, &kp);
-      else if (const char* e2 = getenv("DSGB10_OEA")) std::sscanf(e2, "%d,%d,%d", &k0, &kp, &mr);
-      return std::make_pair(k0, kp);
-    }();
-    if (oea.first > 0)
-      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess, &in_d->rows);
-    else
-      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+    // toward the batch's core experts (lossy, as DSGB10_OEA in moe_routed); the setting is read when the step runs
+    // (dsk::oea_dev), so it can change between steps
+    dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, osess, &in_d->rows);
     if (wide_sh()) {  // bucketing + routed up, the shared expert's join, then down (+ combine)
       dsk::MoePCfg mc;
       mc.phases = 1 | 4;
@@ -2035,5 +2019,9 @@ bool Model::cert_stats(uint32_t out[8]) const {
 #endif
 int Model::rank() const { return d_->rank; }
 cudaStream_t Model::stream() const { return d_->st; }
+
+void lossy_init() { dsk::oea_init(); }
+void lossy_set(bool on) { dsk::oea_set(on); }
+bool lossy_on() { return dsk::oea_on(); }
 
 }  // namespace model

@@ -205,7 +205,7 @@ The checkpoint's rotary scaling is YaRN with a factor of 16, which holds 1,048,5
 served) the engine serves up to 4,194,304 positions by choosing the factor per request: 16 up to 1,048,576 tokens, 32 up to
 2,097,152, 64 up to 4,194,304. With `--max-ctx` at or below 1,048,576 every request is factor 16 and none of the paths below is
 taken. The setting `extend` turns the growth past 1,048,576 on and off while the engine serves (the start flag `--extend
-on|off`, on by default; the dashboard's EXTEND CONTEXT; `CONFIG` / `STATS`, [protocol.md](protocol.md#context-past-1m)): off,
+on|off`, on by default; the dashboard's MAX CONTEXT tile, its "Allow 4M context" box; `CONFIG` / `STATS`, [protocol.md](protocol.md#context-past-1m)): off,
 the window is 1,048,576 (a longer prompt is refused, an output that reaches it ends with reason `context`).
 
 **How the factor is chosen.** A request starts at the smallest factor whose window holds its prompt (`factor_for` in

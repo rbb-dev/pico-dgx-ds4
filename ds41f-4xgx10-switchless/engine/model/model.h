@@ -694,4 +694,12 @@ class Model {
   std::unique_ptr<Impl> d_;
 };
 
+// The batch-aware expert re-route (lossy: a shared step's rows take some experts the batch already reads; DSGB10_OEA and
+// DSGB10_WIDE_OEA at start; kernels/dsk.h oea_*). The kernels read it when a step runs, so it changes without new step graphs.
+// lossy_init: every rank, after the CUDA context and before the first step graph. lossy_set: on or off, only between steps
+// with nothing in flight (the server's kStLossy, every rank alike). lossy_on: what is in force.
+void lossy_init();
+void lossy_set(bool on);
+bool lossy_on();
+
 }  // namespace model

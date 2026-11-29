@@ -726,6 +726,7 @@ class Server {
         owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t_run), false);  // a run with no long prompt queued settles the debt too
       } else {
         resize_idle();
+        lossy_idle();
         flush_idle();
         checkpoint();
         windows_idle();
@@ -1085,6 +1086,19 @@ class Server {
     state({{kStDiskSize, -1, (int32_t)(g << 14), 0}});  // in 64 KiB grains, every rank alike
     forget_evicted();
     published_ = 0;
+  }
+
+  // The expert re-route the dashboard asked for (CONFIG lossy), when no request is in flight or paused between turns, as
+  // resize_idle: one command, every rank alike (model::lossy_set); no step runs while it changes, so no step mixes the two.
+  void lossy_idle() {
+    if (lossy_want_ == model::lossy_on() || !flying_.empty() || !rot_.empty() || !pfq_.empty()) return;
+    Cmd c{};  // not state(): no digest line (the store does not change)
+    c.op = kCmdState;
+    c.n_ops = 1;
+    c.ops[0] = StateOp{kStLossy, -1, lossy_want_ ? 1 : 0, 0};
+    issue(c);
+    std::printf("serve: the expert re-route is %s on every rank\n", model::lossy_on() ? "on (lossy)" : "off");
+    published_ = 0;  // the next STATS shows it
   }
 
   // While nothing runs: conversations idle for --ssd-flush-s get their pieces without an image written (once per use),
@@ -1946,6 +1960,10 @@ class Server {
         (size_t)c.ssd_gib << 30 != m_.state_disk_capacity()) {
       ssd_pending_ = c.ssd_gib;
       std::printf("serve: the disk tier goes to %lld GiB when no request is in flight\n", (long long)c.ssd_gib);
+    }
+    if ((c.lossy == 0 || c.lossy == 1) && (c.lossy == 1) != lossy_want_) {  // the expert re-route: when nothing runs (lossy_idle)
+      lossy_want_ = c.lossy == 1;
+      std::printf("serve: the expert re-route goes %s when no request is in flight\n", lossy_want_ ? "on (lossy)" : "off");
     }
     if ((c.extend == 0 || c.extend == 1) && (c.extend == 1) != extend_) {
       extend_ = c.extend == 1;
@@ -3454,6 +3472,7 @@ class Server {
     sf.il_reading = reading, sf.il_queued = (uint64_t)pfq_.size() - reading;
     sf.keep_days = (uint64_t)(keep_age_s_ / 86400);
     sf.extend = extend_ ? 1 : 0;
+    sf.lossy = model::lossy_on() ? 1 : 0, sf.lossy_want = lossy_want_ ? 1 : 0;
     sf.ctx_limit = (uint64_t)ctx_limit(), sf.ranks = (uint64_t)model::kRanks;
     if (m_.engram_lend_enabled()) {
       const model::Model::EngramLendInfo li = m_.engram_lend_info();
@@ -4618,6 +4637,7 @@ class Server {
   double keep_age_s_;  // --keep-days, changed live (CONFIG keep_days)
   bool extend_;  // --extend, changed live (CONFIG extend): a prompt is admitted, and a response crosses its window, under the setting of that moment
   int64_t ssd_pending_ = 0;  // a disk tier size the dashboard asked for (GiB), applied when nothing runs (resize_idle)
+  bool lossy_want_ = model::lossy_on();  // the expert re-route the dashboard asked for (CONFIG lossy), applied when nothing runs (lossy_idle)
   double ckpt_at_ = 0;      // when the last checkpoint was written (checkpoint())
   uint64_t ckpt_ver_ = 0;   // the store's version it saw (Model::state_version)
   Io& io_;

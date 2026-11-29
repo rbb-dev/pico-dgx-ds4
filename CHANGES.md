@@ -517,6 +517,27 @@ alone; its shared steps run the plain body, where a reply's wording depends on w
   a 64-row step 147.94 ms against the plain body's 148.50 / 148.86; 357 to 358 tok/s, the plain body 351 to 362.
 - Test: `served_test` (the six among the served variables).
 
+**The lossy expert re-route, switched while serving.** pico-dgx-ds4's batch-aware re-route (`DSGB10_OEA`, lossy: in a shared step
+each row keeps its top 4 experts and takes its other 2 from those the step already reads, so a reply depends on who shares its
+steps) was read once at start and recorded into the step graphs. Its setting now lives in device memory and the kernels read it
+when a step runs (`moe_routed` for 9 to 16 rows, `router_topk_oea` for the wide steps, which both wide bodies now launch: off, it
+computes `router_topk`'s selection row by row with the same `router_row`), so one set of graphs serves both. The dashboard's
+LOSSY RE-ROUTE switch in the header asks for it; the engine applies it when no request is in flight, one command to every rank,
+and shows "Applies when engine is idle" until then. The context past 1M is now the MAX CONTEXT tile's "Allow 4M context" box. Off as
+served.
+[`docs/batching.md`](docs/batching.md#the-lossy-expert-re-route)
+- Setting: `CONFIG` `lossy` (the 16th field; the front-end now sends 16, fields 10 to 14 as -1); `STATS` `lossy` and `lossy_want`
+  (fields 100 and 101); `DSGB10_OEA` / `DSGB10_WIDE_OEA` at start as before.
+- Measured on four GB10 (the same binary as served, clean boots): with it on, 16 users 420.0 t/s against 370.9 exact (+13.2 %),
+  copies 493.9 against 420.2 (+17.5 %), 32 users 401.0 against 347.0 (+15.6 %). The switch's own build, a clean boot each way:
+  off 369.8 / 420.8 / 348.1 t/s (16 users, copies, 32 users; the build before it 370.9 / 420.2 / 347.0: the router that reads the
+  setting costs nothing measurable), on 430.1 / 486.4 / 397.0. The greedy golden under
+  the served settings equals the control (`dbd430935e85c4fa`); switched on and off live: applied within 1 s, every rank's line.
+- Test: `test_kernels "" oea` (one captured graph replayed off, on, off: `router_topk_oea` against `router_topk` at 17, 32 and 64
+  rows, one and two sessions; `moe_routed` at 16 rows on random experts against direct calls), its wrong-rule control built with
+  `-DPICO_OLD_RULES` in the CUDA flags (the kernels keep the start's value) failing the four "must differ" lines; the front-end's
+  protocol and settings tests.
+
 **A quiet serving log.** A serving engine prints its start-up lines, one closing line per request (prompt, reuse, prefill, tokens
 and rate, the stop, the store), errors and rare events; nothing per step. `DSGB10_LOG_DETAIL=1` adds the per-request detail lines,
 the per-step timeline and the spill, checkpoint and split-settled lines; the tools' modes print them without it. pico-dgx-ds4's

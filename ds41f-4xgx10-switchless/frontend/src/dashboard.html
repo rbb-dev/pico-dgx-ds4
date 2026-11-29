@@ -237,6 +237,11 @@ nav.sections button[aria-current="page"] { background: transparent; color: var(-
 @media (max-width: 1099px) { .plots .pbody { min-height: 110px; } }
 @media (max-width: 720px) { .lrow { grid-template-columns: 18px 56px minmax(30px, 1fr) 62px 52px 70px; } .lrow > span:nth-child(n+7) { display: none; } }
 
+/* the header's switches: a checkbox and on / off */
+.htile[data-tile="lossy"] .v { color: var(--t2); gap: 6px; }
+.etile .tsw { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.etile .tsw input { width: 13px; height: 13px; margin: 0; accent-color: #9d8bd0; cursor: pointer; }
+.htile .v input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: #9d8bd0; cursor: pointer; }
 /* the served names in the header */
 .htile[data-tile="served"] .v { color: var(--t2); }
 /* the engine's rates, centre stage in the header, in the charts' colours */
@@ -938,7 +943,7 @@ function healthBox() {
 function etile(name, label, tip) {
   const val = h('span', { class: 'num', text: '-' }), unit = h('span', { class: 'u' }), qual = h('span', { class: 'q' });
   const el = h('div', { class: 'etile', 'data-tile': name, title: tip }, h('span', { class: 'k', text: label }), h('span', { class: 'v' }, val, unit), qual);
-  return { el, qual, set(v, u, q, t) { setText(val, v); setText(unit, u || ''); setText(qual, q || ''); if (t) setTip(el, t); } };
+  return { el, qual, val, unit, set(v, u, q, t) { setText(val, v); setText(unit, u || ''); setText(qual, q || ''); if (t) setTip(el, t); } };
 }
 function rateTiles() {
   const TIP = 'Time to first token (waiting in the queue, then processing the prompt): the median and the slowest of the finished requests the front-end remembers, any prompt length.';
@@ -966,7 +971,17 @@ function rateTiles() {
 const tokFmt = (v) => posFmt(v) + ' tokens';
 function sessionsTiles() {
   const used = etile('kv', 'CONTEXT CACHE', 'The memory pool the conversations live in, on all the engine\'s Sparks together: the chunks taken of the whole pool, and the tokens they hold of the tokens the pool holds. Taken means held by anything: the conversations (kept and running) and their bookmarks, the images of the requests running now, the lines\' own chunks and the split cache\'s pieces.');
-  const cap = etile('capacity', 'MAX CONTEXT', 'The longest context one request may use now: it follows Extend context in the settings.');
+  const cap = etile('capacity', 'MAX CONTEXT', 'The longest context one request may use now. The box lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Unticked: a 1M window; a longer prompt is refused and an output ends at 1M.');
+  // the switch past 1M (CONFIG extend), in the tile whose value it changes; sent at once, what the engine runs comes back in its status
+  const extBox = h('input', { type: 'checkbox', 'aria-label': 'Allow the longer context', disabled: true });
+  const extText = h('span', { text: 'Allow 4M context' });
+  cap.qual.replaceChildren(h('label', { class: 'tsw' }, extBox, extText));
+  extBox.addEventListener('change', async () => {
+    extBox.disabled = true;
+    const r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ extend: extBox.checked }) });
+    extBox.disabled = false;
+    if (!r.ok) setTip(cap.el, (r.body && r.body.error && r.body.error.message) || 'not set: HTTP ' + r.status);
+  });
   const ctx = etile('contexts', 'CONVERSATIONS', 'Conversations whose cache is in the pool (running, or waiting for their next turn, which then starts at once), and those with a piece only on the SSD cache (their next turn reads it back first).');
   const shared = etile('shared', 'SHARED PREFIXES', 'The memory the beginnings that conversations share take, kept once, and how many conversations share one.');
   const els = [used.el, cap.el, ctx.el, shared.el];
@@ -989,8 +1004,12 @@ function sessionsTiles() {
         (poolStart ? `The pool is ${poolStart} GiB, taken when the engine started. ${gib(SPARKS * lent * gbytes)} GiB is lent out now (LENT OUT), so ${gib(SPARKS * pp.total * nb)} GiB is left for conversations; that total falls and rises as loans change. ` : '') +
         `${whole.format(pp.taken)} of the pool's ${whole.format(pp.total)} chunks a Spark are taken (${mib2.format(nb / 2 ** 20)} MiB each): ${gib(SPARKS * pp.taken * nb)} of ${gib(SPARKS * pp.total * nb)} GiB on the ${SPARKS} Sparks together, ${gib(SPARKS * pp.free * nb)} GiB free. ` +
         `They hold ${whole.format(tokTaken)} of the ${whole.format(Number(p.positions))} tokens the pool holds. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. Groups lent out (LENT OUT) are out of the pool. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.`);
-      cap.set(posFmt(Number(ss.usable_window)), 'tokens', 'longest per request',
-        `The longest context one request may use now: ${whole.format(Number(ss.usable_window))} tokens (it follows Extend context in the settings).`);
+      setText(cap.val, posFmt(Number(ss.usable_window)));
+      setText(cap.unit, 'tokens');
+      const en = st.engine || {}, il = st.interleave, win = Number(en.max_context) || Number(ss.usable_window);
+      setText(extText, `Allow ${posFmt(win)} context`);
+      extBox.disabled = !il;
+      if (il && document.activeElement !== extBox) extBox.checked = il.extend === true;
       const m = st.memory, nf = m ? Number(m.ids_file_sessions) : 0, ghosts = Number(sp.ghost_numbers) || 0;
       const lists = !m ? '' : ` Their token lists take ${one.format(Number(m.ids_host_bytes) / 2 ** 20)} MiB in the server on Spark 1` + (nf > 1 ? `; ${whole.format(nf)} conversations' token lists are in files` : nf === 1 ? '; one conversation\'s token list is in a file' : '') + '.';
       ctx.set(whole.format(kept), 'in memory', `${whole.format(Number(cv.on_disk))} saved to SSD`,
@@ -1143,7 +1162,6 @@ function settingsBox() {
     ['ssd_gib', 'SSD CACHE SIZE', 'How much of each Spark\'s SSD the conversations kept on disk may use: grows or shrinks when no request is in flight; growing needs the space on every Spark (its free space less 32 GiB), else it grows as far as that allows. Smaller drops the least recently used conversations\' copies to fit.', [128, 256, 384, 512, 640, 768, 896, 1024].map((v) => [v, FMT.ssd_gib(v)])],
     ['keep_days', 'FORGET UNUSED AFTER', 'A conversation unused this long is dropped (from memory and the SSD).', [1, 3, 7, 14, 30, 60, 90].map((v) => [v, FMT.keep_days(v)])],
     ['engram_mib', 'ENGRAM CACHE SIZE', 'The memory each Spark lends the Engram row cache, in MiB (part of it is memory the display normally holds). The pool lends it memory or takes it back when no step is running; a size the pool cannot lend is cut, and the engine\'s own largest size is the limit. The tile shows the size now and a change under way.', [2032, 4096, 6912].map((v) => [v, FMT.engram_mib(v)])],
-    ['extend', 'EXTEND CONTEXT', 'Lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with. At 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output that reaches it ends.', 'check'],
   ];
   const note = h('span', { class: 'note' });
   const sels = {};
@@ -1160,7 +1178,7 @@ function settingsBox() {
     sels[key] = sel;
     return h('label', { class: check ? 'field check' : 'field', title: tip }, h('span', { class: 'k', text: label }), sel);
   }), note);
-  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, the size of the Engram cache, and whether a conversation may extend past 1M tokens. Changes apply at once and last until the engine restarts; its start flags set them again.', grid);
+  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, and the size of the Engram cache (the lossy re-route is a switch in the header; the context past 1M is the MAX CONTEXT tile\'s box). Changes apply at once and last until the engine restarts; its start flags set them again.', grid);
   function update(st) {
     const il = st && st.interleave;
     for (const [key, sel] of Object.entries(sels)) {
@@ -1174,7 +1192,7 @@ function settingsBox() {
       if (sel.value !== v) sel.value = v;
     }
     if (!il) setText(b.right, 'not reported');
-    else setText(b.right, `${il.reading} long ${il.reading === 1 ? 'prompt' : 'prompts'} being processed · ${il.queued} waiting`);
+    else setText(b.right, `${il.reading} long ${il.reading === 1 ? 'prompt' : 'prompts'} · ${il.queued} waiting`);
   }
   return { el: b.el, update };
 }
@@ -1395,10 +1413,53 @@ function strip(label, tip) {
   const v = h('span', { class: 'v' }), q = h('span', { class: 'q' });
   return { el: h('div', { class: 'htile', 'data-tile': label.toLowerCase().split(' ')[0] }, h('span', { class: 'k', text: label, title: tip || null }), v, q), v, q };
 }
+// A header line as wide as the longest text it can show (the header is monospace: one ch a character), so a changing value never
+// changes the row's layout; a longer, unexpected text (an error) is cut, its whole text in the tip.
+function reserve(el, texts) {
+  const w = Math.max(...texts.map((x) => String(x).length)) + 'ch';
+  Object.assign(el.style, { minWidth: w, maxWidth: w, overflow: 'hidden', textOverflow: 'ellipsis' });
+}
+// A switch in the header: one checkbox, sent at once (POST settings {key: true|false}); what the engine runs comes back in its next
+// status (settings_json). note(il) gives the line under it and whether it is a warning.
+function headSwitch(key, label, tip, note, notes) {
+  const t = strip(label, tip);
+  const box = h('input', { type: 'checkbox', 'aria-label': label, disabled: true });
+  const word = h('span', { class: 'sw', text: '-' });
+  t.v.append(box, word);
+  word.style.display = 'inline-block';
+  reserve(word, ['off', 'on', '-']);
+  reserve(t.q, notes.concat(['Not reported']));
+  box.addEventListener('change', async () => {
+    box.disabled = true;
+    const r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [key]: box.checked }) });
+    box.disabled = false;
+    if (!r.ok) {
+      setText(t.q, (r.body && r.body.error && r.body.error.message) || 'not set: HTTP ' + r.status);
+      setTip(t.q, t.q.textContent);
+      t.q.classList.add('warn');
+    }
+  });
+  function update(il, st) {
+    box.disabled = !il;
+    if (!il) { setText(word, '-'); setText(t.q, 'Not reported'); t.q.classList.remove('warn'); return; }
+    if (document.activeElement !== box) box.checked = il[key] === true;
+    setText(word, il[key] === true ? 'on' : 'off');
+    const [text, warn] = note(il, st || {});
+    setText(t.q, text);
+    setTip(t.q, null);
+    t.q.classList.toggle('warn', !!warn);
+  }
+  return { el: t.el, update };
+}
 function headerTiles() {
+  const lossy = headSwitch('lossy', 'LOSSY RE-ROUTE', 'Faster with several users at once (16 users about 13 % more tokens a second): in a step shared by two or more users each keeps its own top 4 experts and takes its other 2 from those the step already reads, so a reply then depends on who else is being served (no longer the same bits alone and beside others). One user is never re-routed. Applied when no request is in flight.',
+    (il) => il.lossy_pending ? ['Applies when engine is idle', true] : il.lossy ? ['Faster, not bit-exact', false] : ['Bit-exact output', false],
+    ['Applies when engine is idle', 'Faster, not bit-exact', 'Bit-exact output']);
   const eng = strip('ENGINE', 'Whether the front-end is connected to the engine (rank 0), and for how long it has been connected. The engine\'s own start time is not reported to the front-end.');
+  reserve(eng.v, ['Not answering', 'Not connected', 'Serving']);
+  reserve(eng.q, ['connected 23 h 59 min', 'not connected']);  // dur(): at most 11 characters ('23 h 59 min', '59 min 59 s')
   const names = strip('SERVED AS', 'The model names the API serves. A request naming the second one runs on the uncensored model; any other name runs on the standard one.');
-  const el = h('div', { class: 'tiles' }, eng.el, names.el);
+  const el = h('div', { class: 'tiles' }, lossy.el, eng.el, names.el);
   // the engine's two rates, centre stage: token generation (decode) and prompt processing (prefill), tokens a second over the last 3 s
   const rate = (cls, label, tip) => {
     const v = h('span', { class: 'rv num', text: '0' });
@@ -1418,6 +1479,7 @@ function headerTiles() {
     eng.el.classList.toggle('bad', down);
     setText(eng.v, S.fails > 0 ? 'Not answering' : en.connected === false ? 'Not connected' : 'Serving');
     setText(eng.q, none(en.connected_s) ? 'not connected' : 'connected ' + dur(en.connected_s));
+    lossy.update(st.interleave || null, st);
     setText(names.v, st.model_name || '');
     const alias = st.ablit && st.ablit.alias;
     setText(names.q, alias || 'no second name');

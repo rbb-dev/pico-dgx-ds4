@@ -201,6 +201,10 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStJoin: m.state_join(o.h, o.a, o.b); break;
     case kStLast: break;  // apply_ops passed its session as the evict-last list
     case kStMemWatch: mem_watch_run(m.rank()); break;
+    case kStLossy:
+      model::lossy_set(o.a != 0);
+      std::printf("rank %d: the expert re-route %s (lossy; applied between steps)\n", m.rank(), o.a ? "on" : "off");
+      break;
     case kStRide: die("state: a ride is a command of its own");
     default: die("state: unknown operation %d", o.op);
   }
@@ -222,6 +226,11 @@ void apply_ops(model::Model& m, const Cmd& c) {
   // a command of the watch alone runs the watch and touches nothing of the store: no history trim, no pin, no digest line
   if (c.op == kCmdState && memwatch::watch_only(c.n_ops, [&](int i) { return c.ops[i].op; }, kStMemWatch)) {
     for (int i = 0; i < c.n_ops; ++i) apply_state(m, c.ops[i]);
+    return;
+  }
+  // the expert re-route's switch, with nothing in flight: no trim, no pin, no digest line (it changes no stored state)
+  if (c.op == kCmdState && c.n_ops == 1 && c.ops[0].op == kStLossy) {
+    apply_state(m, c.ops[0]);
     return;
   }
   // the imager's ride with nothing in flight: no trim, no pin of its own (the sessions a request is in flight on are `live`), no digest line

@@ -812,6 +812,69 @@ static void test_gemv16p() {
       cudaFree(s2), cudaFree(l1), cudaFree(l2);
 }
 
+// The wide steps' router with the expert re-route's setting read when it runs (dsk::router_topk_oea, dsk::oea_dev): one captured graph
+// gives router_topk's picks with it off (the same bits), the re-routed picks after oea_set(true) for a step of two sessions (a control:
+// they must differ), router_topk's again after oea_set(false); a step of one session's rows keeps router_topk's picks with it on (exact:
+// one session is never re-routed). Random logits, 384 experts, 17 / 32 / 64 rows. The wrong-rule build (-DPICO_OLD_RULES) fails the
+// "must differ" lines.
+static void test_oea_router() {
+  constexpr int E = 384, MX = 64;
+  printf("the expert re-route switched inside a captured graph: router_topk_oea against router_topk\n");
+  std::vector<float> hl((size_t)MX * E), hb(E);
+  uint32_t r = 777;
+  auto rnd = [&]() { r = r * 1664525u + 1013904223u; return (float)(r >> 8) / (float)(1u << 24); };
+  for (auto& v : hl) v = 6.f * rnd() - 3.f;
+  for (auto& v : hb) v = 0.2f * rnd() - 0.1f;
+  float *dl = dev_alloc<float>(hl.size()), *db = dev_alloc<float>(E), *dw0 = dev_alloc<float>(MX * 6), *dw1 = dev_alloc<float>(MX * 6);
+  int *di0 = dev_alloc<int>(MX * 6), *di1 = dev_alloc<int>(MX * 6), *dsess = dev_alloc<int>(MX), *drows = dev_alloc<int>(1);
+  CUDA_CHECK(cudaMemcpy(dl, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+  cudaStream_t s;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  dsk::oea_init();
+  dsk::oea_set(false);
+  for (const int M : {17, 32, 64})
+    for (const int sessions : {2, 1}) {
+      std::vector<int> hs(MX);
+      for (int i = 0; i < MX; ++i) hs[i] = sessions == 1 || i < M / 2 ? 7 : 8;
+      CUDA_CHECK(cudaMemcpy(dsess, hs.data(), MX * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(drows, &M, 4, cudaMemcpyHostToDevice));
+      dsk::router_topk(dl, db, M, E, di0, dw0, 1.5f, s);
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      const auto plain = std::make_pair(host(di0, M * 6), host(dw0, M * 6));
+      cudaGraph_t g;
+      cudaGraphExec_t ge;
+      CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+      dsk::router_topk_oea(dl, db, M, E, di1, dw1, 1.5f, s, dsess, drows);
+      CUDA_CHECK(cudaStreamEndCapture(s, &g));
+      CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+      auto replay = [&]() {
+        CUDA_CHECK(cudaMemset(di1, 0xFF, M * 6 * 4));
+        CUDA_CHECK(cudaGraphLaunch(ge, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        return std::make_pair(host(di1, M * 6), host(dw1, M * 6));
+      };
+      const auto off1 = replay();
+      dsk::oea_set(true);
+      const auto on = replay();
+      dsk::oea_set(false);
+      const auto off2 = replay();
+      const bool ok_off = off1 == plain && off2 == plain;
+      const bool ok_on = sessions == 2 ? on.first != plain.first : on == plain;
+      g_fail += !ok_off + !ok_on;
+      char what[96];
+      snprintf(what, sizeof what, "router M=%d, %d session%s", M, sessions, sessions == 1 ? "" : "s");
+      printf("  %-40s %s off (twice): %s; on: %s\n", what, ok_off && ok_on ? "ok  " : "FAIL",
+             ok_off ? "router_topk's picks and weights" : "DIFFER from router_topk",
+             sessions == 2 ? (on.first != plain.first ? "re-routed (differs, as it must)" : "EQUAL to router_topk (must differ)")
+                           : (on == plain ? "router_topk's (one session: never re-routed)" : "DIFFERS (one session must not be re-routed)"));
+      CUDA_CHECK(cudaGraphExecDestroy(ge));
+      CUDA_CHECK(cudaGraphDestroy(g));
+    }
+  CUDA_CHECK(cudaStreamDestroy(s));
+  cudaFree(dl), cudaFree(db), cudaFree(dw0), cudaFree(dw1), cudaFree(di0), cudaFree(di1), cudaFree(dsess), cudaFree(drows);
+}
+
 static void test_router() {
   Npy w = L("gate_w"), b = L("gate_b"), x = L("gate_x"), lg = L("gate_logits"), ix = L("gate_idx"), wt = L("gate_wts");
   const int E = w.shape[0], K = w.shape[1], M8 = x.shape[0];
@@ -1480,6 +1543,84 @@ static uint8_t* dev_fill16(size_t n, uint32_t seed, int lo = 0, int span = 0) {
   k_fill16<<<1024, 256>>>(p, n, seed, lo, span);
   CUDA_CHECK(cudaGetLastError());
   return p;
+}
+
+// moe_routed (steps of 9 to 16 rows) with the re-route's setting read when it runs: one captured graph at 16 rows (no session table:
+// every call of 9 rows or more is re-routed when on) replayed off (the direct call's selection and outputs, bit for bit), on (the
+// selection must differ; equal to a direct call with it on), off again. Random weights for every expert and the shared one (random
+// bytes are valid in any tiled layout), e4m3 activations without the NaN codes: no reference data needed.
+static void test_oea_moe() {
+  constexpr int E = 128, M = 16, I = 576, D = 5120;
+  printf("the expert re-route switched inside a captured graph: moe_routed at %d rows, %d random experts\n", M, E);
+  const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
+  dsk::MoeWeights mw{};
+  mw.w1 = dev_fill16(E * w13, 11), mw.s1 = dev_fill16(E * s13, 12, 118, 8);
+  mw.w3 = dev_fill16(E * w13, 13), mw.s3 = dev_fill16(E * s13, 14, 118, 8);
+  mw.w2 = dev_fill16(E * w2b, 15), mw.s2 = dev_fill16(E * s2b, 16, 118, 8);
+  mw.sh_w1 = dev_fill16((size_t)I * D, 17, 0x08, 0x70), mw.sh_s1 = dev_fill16((size_t)I * D / 32, 18, 118, 8);  // e4m3 without 0x7F
+  mw.sh_w3 = dev_fill16((size_t)I * D, 19, 0x08, 0x70), mw.sh_s3 = dev_fill16((size_t)I * D / 32, 20, 118, 8);
+  mw.sh_w2 = dev_fill16((size_t)D * I, 21, 0x08, 0x70), mw.sh_s2 = dev_fill16((size_t)D * I / 32, 22, 118, 8);
+  uint8_t *dq = dev_fill16((size_t)M * D, 23, 0x20, 0x40), *dqs = dev_fill16((size_t)M * D / 32, 24, 120, 6);
+  std::vector<float> hl((size_t)M * E), hb(E);
+  uint32_t r = 4321;
+  auto rnd = [&]() { r = r * 1664525u + 1013904223u; return (float)(r >> 8) / (float)(1u << 24); };
+  for (auto& v : hl) v = 6.f * rnd() - 3.f;
+  for (auto& v : hb) v = 0.2f * rnd() - 0.1f;
+  float *dl = dev_alloc<float>(hl.size()), *db = dev_alloc<float>(E), *dw = dev_alloc<float>(M * 6), *y = dev_alloc<float>((size_t)M * D);
+  int* di = dev_alloc<int>(M * 6);
+  const size_t wsb = dsk::moe_workspace_bytes();
+  uint8_t* ws = dev_alloc<uint8_t>(wsb);
+  CUDA_CHECK(cudaMemset(ws, 0, wsb));
+  CUDA_CHECK(cudaMemcpy(dl, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+  cudaStream_t s;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  dsk::oea_init();
+  dsk::oea_set(false);
+  dsk::MoeCfg cfg{};
+  using Pick = std::pair<std::vector<int>, std::vector<float>>;
+  auto pick = [&]() { return Pick(host(di, M * 6), host(y, (size_t)M * D)); };
+  auto same = [](const Pick& a, const Pick& b) {  // outputs compared as bits
+    return a.first == b.first && a.second.size() == b.second.size() && !memcmp(a.second.data(), b.second.data(), a.second.size() * 4);
+  };
+  auto direct = [&]() {
+    CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)M * D * 4));
+    dsk::moe_routed(dq, dqs, M, dl, db, E, 1.5f, mw, ws, y, cfg, s, di, dw);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    return pick();
+  };
+  const Pick plain = direct();  // warm, outside the capture
+  cudaGraph_t g;
+  cudaGraphExec_t ge;
+  CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+  dsk::moe_routed(dq, dqs, M, dl, db, E, 1.5f, mw, ws, y, cfg, s, di, dw);
+  CUDA_CHECK(cudaStreamEndCapture(s, &g));
+  CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+  auto replay = [&]() {
+    CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)M * D * 4));
+    CUDA_CHECK(cudaGraphLaunch(ge, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    return pick();
+  };
+  const Pick off1 = replay();
+  dsk::oea_set(true);
+  const Pick on = replay();
+  const Pick on_direct = direct();
+  dsk::oea_set(false);
+  const Pick off2 = replay();
+  const bool ok_off = same(off1, plain) && same(off2, plain), ok_on = on.first != plain.first && same(on, on_direct);
+  g_fail += !ok_off + !ok_on;
+  printf("  %-40s %s replayed off, before and after on: selection and outputs %s\n", "moe_routed M=16, switched in a graph",
+         ok_off ? "ok  " : "FAIL", ok_off ? "the direct call's, bit for bit" : "DIFFER from the direct call");
+  printf("  %-40s %s replayed on: selection %s the plain one (must differ), outputs and selection %s a direct call with it on\n",
+         "moe_routed M=16, switched in a graph", ok_on ? "ok  " : "FAIL", on.first != plain.first ? "differs from" : "EQUALS",
+         same(on, on_direct) ? "equal to" : "DIFFERENT from");
+  CUDA_CHECK(cudaGraphExecDestroy(ge));
+  CUDA_CHECK(cudaGraphDestroy(g));
+  CUDA_CHECK(cudaStreamDestroy(s));
+  for (const uint8_t* p : {mw.w1, mw.s1, mw.w3, mw.s3, mw.w2, mw.s2, mw.sh_w1, mw.sh_s1, mw.sh_w3, mw.sh_s3, mw.sh_w2, mw.sh_s2})
+    cudaFree(const_cast<uint8_t*>(p));
+  cudaFree(dq), cudaFree(dqs), cudaFree(dl), cudaFree(db), cudaFree(dw), cudaFree(y), cudaFree(di), cudaFree(ws);
 }
 
 // The MoE at 9..16 rows: the reference layer's experts (12) and a synthetic pool of 128 (random MXFP4
@@ -3173,6 +3314,8 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "fp8" || only == "fp8p" || only == "pers") test_gemv_fp8p();
   if (only.empty() || only == "g16p" || only == "pers") test_gemv16p();
   if (only.empty() || only == "router") test_router();
+  if (only.empty() || only == "router" || only == "oea") test_oea_router();
+  if (only.empty() || only == "oea") test_oea_moe();
   if (only.empty() || only == "rows16") test_rows16_gemv();
   if (only.empty() || only == "rows16" || only == "rows16moe") test_rows16_moe();
   if (only.empty() || only == "prefill" || only == "p_fp8") test_prefill_fp8();

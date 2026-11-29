@@ -989,7 +989,8 @@ pub fn status_json(app: &App) -> Value {
     };
     json!({"at_ms": unix_ms(), "model_name": app.cfg.model_name,
            "ablit": {"alias": app.ablit_name()},
-           "engine": {"connected": info.is_some(), "name": info.as_ref().map(|i| i.name.clone()), "uptime_s": t.started.elapsed().as_secs(), "connected_s": t.connected_s()},
+           "engine": {"connected": info.is_some(), "name": info.as_ref().map(|i| i.name.clone()), "uptime_s": t.started.elapsed().as_secs(), "connected_s": t.connected_s(),
+                      "max_context": info.as_ref().map(|i| i.max_context)},
            "health": health, "sessions": kv, "node_health": node_health_json(t),
            "engram": stats.as_ref().map_or(Value::Null, |s| engram_json(s, t.engram_hit_rate())),
            "memory": stats.as_ref().map_or(Value::Null, memory_json),
@@ -1004,7 +1005,8 @@ pub fn settings_json(s: Option<&EngineStats>) -> Value {
                                             "gap_ms": s.il_gap_ms, "share": s.il_share, "burst_max_ms": s.il_burst_max_ms,
                                             "reading": s.il_reading, "queued": s.il_queued,
                                             "ssd_gib": s.disk_cap_bytes >> 30, "ssd_choices": SSD_SIZES_GIB, "keep_days": s.keep_days,
-                                            "extend": s.extend == 1, "engram_mib": engram_mib(s)}),
+                                            "extend": s.extend == 1, "engram_mib": engram_mib(s),
+                                            "lossy": s.lossy_want == 1, "lossy_pending": s.lossy_want != s.lossy}),
         _ => Value::Null,
     }
 }
@@ -1029,8 +1031,9 @@ pub fn parse_settings(v: &Value, max_ctx: i64) -> Result<ConfigFrame, String> {
             "ssd_gib" => c.ssd_gib = int(1, 131071)?,
             "keep_days" => c.keep_days = int(1, 3650)?,
             "extend" => c.extend = x.as_bool().ok_or("extend: true or false")? as i64,
+            "lossy" => c.lossy = x.as_bool().ok_or("lossy: true or false")? as i64,
             "engram_mib" => c.engram_mib = int(0, 131072)?,
-            _ => return Err(format!("{k}: not a setting (on, share, gap_ms, burst_max_ms, whole_rows, push_rows, ssd_gib, keep_days, extend, engram_mib)")),
+            _ => return Err(format!("{k}: not a setting (on, share, gap_ms, burst_max_ms, whole_rows, push_rows, ssd_gib, keep_days, extend, engram_mib, lossy)")),
         }
     }
     if c == ConfigFrame::default() {
@@ -1399,6 +1402,17 @@ mod settings_tests {
         assert_eq!(v["extend"], false, "off in these stats");
         let v = settings_json(Some(&EngineStats { il_share: 40, extend: 1, ..Default::default() }));
         assert_eq!(v["extend"], true);
+        // the expert re-route: the checkbox shows what was asked for; pending while the engine has not applied it (a request in flight)
+        let c = parse_settings(&json!({"lossy": true}), 1 << 20).unwrap();
+        assert_eq!((c.lossy, c.extend), (1, -1), "only the re-route changes");
+        assert_eq!(parse_settings(&json!({"lossy": false}), 1 << 20).unwrap().lossy, 0);
+        assert!(parse_settings(&json!({"lossy": 1}), 1 << 20).is_err(), "true or false only");
+        let v = settings_json(Some(&EngineStats { il_share: 40, lossy: 0, lossy_want: 1, ..Default::default() }));
+        assert_eq!((v["lossy"].clone(), v["lossy_pending"].clone()), (json!(true), json!(true)), "asked for, waiting");
+        let v = settings_json(Some(&EngineStats { il_share: 40, lossy: 1, lossy_want: 1, ..Default::default() }));
+        assert_eq!((v["lossy"].clone(), v["lossy_pending"].clone()), (json!(true), json!(false)), "in force");
+        let v = settings_json(Some(&EngineStats { il_share: 40, ..Default::default() }));
+        assert_eq!((v["lossy"].clone(), v["lossy_pending"].clone()), (json!(false), json!(false)), "off, an engine without the fields");
     }
 }
 
@@ -1828,7 +1842,10 @@ mod tests {
         let gone = |t: &str| assert!(!page.contains(t), "the page still says: {t}");
         gone("refs.sub");  // the model name is SERVED AS, the line count is LINES'
         has("'connected ' + dur(en.connected_s)"); gone("front-end up");
-        has("'MAX CONTEXT'"); has("'longest per request'"); gone("extend on"); gone("'CAPACITY'");
+        has("'MAX CONTEXT'"); gone("'longest per request'"); gone("extend on"); gone("'CAPACITY'");
+        has("'LOSSY RE-ROUTE'"); has("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
+        has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the MAX CONTEXT tile's checkbox, labelled by the start window
+        has("long ${il.reading === 1 ? 'prompt' : 'prompts'} · "); gone("being processed ·");
         has("'CONVERSATIONS'"); has("saved to SSD"); gone("on SSD only");
         gone("'SSD READ-BACKS'"); gone("'RESTORES'");
         has("'hit, 1 min'"); gone("'hit, last minute'"); gone("'MiB/Spark'"); gone("· ${pl(e.groups, 'group')}${going}");
@@ -1838,7 +1855,7 @@ mod tests {
         has("['ns', 'NVMe', 'Free / total', 'TB', SPACE_TIP]");
         has("engram_mib: (v) => whole.format(Number(v)) + ' MiB a Spark'");
         has("JUMP THE QUEUE UP TO");
-        has("${il.reading} long ${il.reading === 1 ? 'prompt' : 'prompts'} being processed · ${il.queued} waiting");
+        has("${il.reading} long ${il.reading === 1 ? 'prompt' : 'prompts'} · ${il.queued} waiting");
         // LENT OUT is a tile of the one top strip; the POOL box and FREE NOW are not on the page
         has("kv.by.kv, store.by.ten"); gone("data-box': 'store'");
         // IN FORCE and CLOCK IN FORCE are hidden unless the Sparks differ or one did not take the choice

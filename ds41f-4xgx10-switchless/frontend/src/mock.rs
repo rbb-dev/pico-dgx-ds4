@@ -206,11 +206,12 @@ struct MockIl {
     keep_days: u64,
     extend: u64,
     engram_mib: u64,
+    lossy: u64,  // the expert re-route: the mock has nothing in flight, so it is in force at once
 }
 
 impl Default for MockIl {
     fn default() -> Self {
-        MockIl { on: 1, whole_rows: 32768, push_rows: 131072, gap_ms: 600, share: 40, burst_max_ms: 1000, ssd_gib: 256, keep_days: 30, extend: 1, engram_mib: 2032 }
+        MockIl { on: 1, whole_rows: 32768, push_rows: 131072, gap_ms: 600, share: 40, burst_max_ms: 1000, ssd_gib: 256, keep_days: 30, extend: 1, engram_mib: 2032, lossy: 0 }
     }
 }
 
@@ -236,6 +237,9 @@ impl MockIl {
         }
         if c.extend == 0 || c.extend == 1 {
             self.extend = c.extend as u64;
+        }
+        if c.lossy == 0 || c.lossy == 1 {
+            self.lossy = c.lossy as u64;
         }
         if c.engram_mib >= 0 {  // the engine clamps to its --engram-cache-max-mib (16,384 by default)
             self.engram_mib = (c.engram_mib as u64).min(16384);
@@ -293,6 +297,8 @@ fn stats(cfg: &MockConfig, sessions: &Sessions, il: &MockIl) -> EngineStats {
         il_queued: 0,
         keep_days: il.keep_days,
         extend: il.extend,
+        lossy: il.lossy,
+        lossy_want: il.lossy,
         // as the engine: the start window with extend on, at most 1,048,576 with it off; four ranks
         ctx_limit: if il.extend == 1 { cfg.max_context as u64 } else { (cfg.max_context as u64).min(1_048_576) },
         ranks: 4,

@@ -265,10 +265,24 @@ void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
                  cudaStream_t st);
 // wide64: the same with batch-aware re-routing (moe_routed's DSGB10_OEA): every row keeps its top k0, its other
-// picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy.
-void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
-                     int kp, cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr);
+// picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy. k0 and kp are the
+// wide pair of the re-route's setting (oea_dev), read when the kernel runs: with the re-route off every row gets
+// router_topk's selection (the same router_row, the same bits), so a step graph holds this call whether it is on or off.
+void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
+                     cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr);
 // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
+
+// The batch-aware expert re-route's setting (lossy; DSGB10_OEA=K0,KP,MINROWS and DSGB10_WIDE_OEA=K0,KP at start), in device
+// memory as {k0, kp, min_rows, wide_k0, wide_kp}: moe_routed (steps of min_rows to 16 rows) and router_topk_oea (wide
+// steps) read it each time they run, so it changes without a new step graph. k0 0 (and wide_k0 0) is off.
+//   oea_init(): every rank, before the first kernel and capture: the start's value (off unless DSGB10_OEA is set) and
+//               the value "on" means (the start's when set, else 4,12,9 with the wide pair the same);
+//   oea_set(on): on or off, written synchronously; only while no step runs (the server applies it with nothing in flight);
+//   oea_on(): what is in force; oea_dev(): the device copy the kernels read.
+void oea_init();
+void oea_set(bool on);
+bool oea_on();
+const int* oea_dev();
 
 // ---- MoE (routed MXFP4 experts + FP8 shared expert), per rank at TP=4: dim 5120, 576 intermediate
 
