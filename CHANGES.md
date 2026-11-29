@@ -329,6 +329,16 @@ are the same, so every output has the same bits.
 - Test: `TK_ONEROW=1 test_kernels rg`: the single request's MoE timed (`TIME-1`) and its outputs at 1 to 8 rows hashed (`HASH-1`,
   raw and coded scales) with a control that must differ; `upx` and `rg` as before.
 
+**Prompts: the prefill MoE kernels expand each weight word at once.** `k_moe_up_ws`, `k_moe_down_g`, `k_moe_up_p` and
+`k_moe_down_p` expanded each 32-bit word of e2m1 weights as two halves (`e2m1x4_lo`, `e2m1x4_hi`: about ten instructions); they
+now use `e2m1x8_split` (six), the form the decode kernels use. The operand registers are the same, so every output has the same bits.
+- Measured on four GB10 under the served settings: a cold prompt read 11,122 / 11,142 -> 11,178 / 11,164 tokens/s at 131,072
+  tokens and 10,742 / 10,763 -> 10,795 / 10,788 at 524,288 (+0.35 %, two runs each, alternated); the greedy golden through the
+  prefill path unchanged.
+- Test: the split against both halves on every half-word (CPU), the golden; `mma_pad_probe` (kernels/tests) asks the e4m3 x e2m1
+  MMA which padding bits of the e2m1 container it reads (on these GPUs bits 1:0 change the product, bits 7:6 do not) and holds
+  the unpack forms' snippets for `cuobjdump -sass`.
+
 **Long copy steps: a request alone verifies 31 or 63 copy drafts in one step.** When a reply repeats text the conversation already
 holds, the tokens that followed there are the drafts. Our copy drafting offered at most 7 of them in a step of one session; with
 `DSGB10_COPY_ROWS=32|64` the step graph of one session also holds exact bodies of 32 and 64 rows (the row-group kernels of the exact

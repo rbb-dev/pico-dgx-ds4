@@ -914,7 +914,8 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const uint32_t word = (&w[u][mat].x)[2 * h + blk];
-            const uint32_t b0 = e2m1x4_lo(word), b1 = e2m1x4_hi(word);
+            uint32_t b0, b1;
+            e2m1x8_split(word, b0, b1);  // the word expanded at once (common.cuh)
             const uint32_t sfb = (sw[u][mat] >> (8 * (2 * h + blk))) & 0xFFu;
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
@@ -1150,7 +1151,8 @@ __global__ void __launch_bounds__(32 * (C + 1), UpWs<C, KU, S>::kMinBlocks) k_mo
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
               const uint32_t word = (&w[u][mat].x)[2 * h + blk];
-              const uint32_t b0 = e2m1x4_lo(word), b1 = e2m1x4_hi(word);
+              uint32_t b0, b1;
+              e2m1x8_split(word, b0, b1);  // the word expanded at once (common.cuh)
 #pragma unroll
               for (int mi = 0; mi < 4; ++mi)
                 if (FULL || mi < mt)
@@ -1336,8 +1338,7 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const uint32_t word = (&w[u][i].x)[2 * h + blk];
-            b0[2 * i + h] = e2m1x4_lo(word);
-            b1[2 * i + h] = e2m1x4_hi(word);
+            e2m1x8_split(word, b0[2 * i + h], b1[2 * i + h]);  // the word expanded at once (common.cuh)
             sfb[2 * i + h] = (sw[u][i] >> (8 * (2 * h + blk))) & 0xFFu;
           }
 #pragma unroll
@@ -1707,8 +1708,7 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const uint32_t word = (&w[j][i].x)[2 * h + blk];
-            b0[2 * i + h] = e2m1x4_lo(word);
-            b1[2 * i + h] = e2m1x4_hi(word);
+            e2m1x8_split(word, b0[2 * i + h], b1[2 * i + h]);  // the word expanded at once (common.cuh)
             sfb[2 * i + h] = (s[j][i] >> (8 * (2 * h + blk))) & 0xFFu;
           }
 #pragma unroll

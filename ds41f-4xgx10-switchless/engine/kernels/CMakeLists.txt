@@ -19,6 +19,9 @@ target_link_libraries(test_kernels dsk_kernels)
 
 add_executable(bench_kernels tests/bench_kernels.cu)
 target_link_libraries(bench_kernels dsk_kernels)
+# whether the e4m3 x e2m1 MMA ignores the e2m1 container's padding bits, and the unpack forms' SASS (not run by the build)
+add_executable(mma_pad_probe tests/mma_pad_probe.cu)
+target_link_libraries(mma_pad_probe dsk_kernels)
 
 # what feeds the expert kernels' tensor cores (memory, MMA or unpack: arms of the up and down kernels beside the unchanged ones);
 # it includes prefill.cu itself, so it links nothing of ours; built on request only
