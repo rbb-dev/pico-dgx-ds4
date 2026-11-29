@@ -162,7 +162,7 @@ __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commi
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 
-// mbarriers in shared memory, CTA scope (k_moe_up_ws, the bulk-copy pilot): a stage's 'full' completes when the copies into it
+// mbarriers in shared memory, CTA scope (k_moe_up_ws, k_moe_down_ra): a stage's 'full' completes when the copies into it
 // have landed. bar is the barrier's shared-window address (__cvta_generic_to_shared), 8-byte aligned.
 __device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
   asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");

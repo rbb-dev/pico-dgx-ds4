@@ -29,8 +29,9 @@ in its first line; operations.md and vision.md are whole pages of their own. The
   reservation, crash checkpoints, the file formats.
 - [interleave.md](interleave.md): long prompts processed in pieces between the decoding users' steps, its settings and
   measurements.
-- [batching.md](batching.md): a request that ends inside a batch, the draft count for several sessions, and copy drafting.
-- [kernel-trims.md](kernel-trims.md): six kernel changes, each bit for bit the reference kernel's, with their measurements
+- [batching.md](batching.md): a request that ends inside a batch, the draft count for several sessions, copy drafting, the
+  wide-step switches, long copy steps and the exact shared steps (a request's bits the same alone and beside others).
+- [kernel-trims.md](kernel-trims.md): seven kernel changes, each bit for bit the reference kernel's, with their measurements
   and the commands to check them.
 - [layout.md](layout.md): the rank files' version 3 (the embedding cut by vocabulary), the vision files, the served checkpoint.
 - [ring.md](ring.md): pico-dgx-ds4's ring settings that the served settings switch on, and the prefill's join clock.

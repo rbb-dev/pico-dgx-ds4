@@ -1,11 +1,11 @@
 # Kernel changes
 
-Six changes to the prefill and decode kernels: the prefill MoE up kernel as producer and consumers, the down kernels, the down
-kernel with a mover warp, decode attention key prefetch, the decode GEMVs' second weight batch, and the certified head for
-sampled rows. None changes an operand, an accumulation order or a rounding, so every output is bit for bit the reference
+Seven changes to the prefill and decode kernels: the prefill MoE up kernel as producer and consumers, the down kernels, the down
+kernel with a mover warp, decode attention key prefetch, the decode GEMVs' second weight batch, the certified head for
+sampled rows, and the MoE kernels' whole-word weight expansion. None changes an operand, an accumulation order or a rounding, so every output is bit for bit the reference
 kernel's, except the certified head, which keeps every token but not every logit (section 5). Each stands alone: the down kernels are section 1, decode attention
 section 2, the up kernel section 3, the decode GEMVs' second weight batch section 4, the certified head for sampled
-rows section 5, the prefill MoE down kernel with a mover warp section 6.
+rows section 5, the prefill MoE down kernel with a mover warp section 6, the whole-word weight expansion section 7.
 
 ## Measured on a GB10 (one Spark, engine stopped, GPU at 2,190 MHz; the reference kernels and these alternated twice)
 
@@ -22,7 +22,9 @@ this repository's.
 
 Instruction counts, reference to these kernels (`cuobjdump -sass` of the built engine): `k_moe_down_p` 3,464-4,016 to 2,872-3,560 per variant
 (`MOV` about 1,170 to about 470), `k_moe_down_g` 3,568-4,288 to 2,936-3,656 (`MOV` about 1,190 to 400-550),
-`attn_kernel` 6,240 to 6,808 (the prefetch's loads), registers 247; `LOCAL = 0` in every changed kernel.
+`attn_kernel` 6,240 to 6,808 (the prefetch's loads), registers 247; `LOCAL = 0` in every changed kernel. These counts are of
+the build before section 7, which shortens `k_moe_down_p` and `k_moe_down_g` again (six instructions a weight word in place of
+twelve).
 
 ## 1. Prefill MoE down and fused down: loop interchange, uniform `mt`
 
@@ -88,7 +90,7 @@ against `k_moe_up_p` in the same process):
 
 | shape: consumer warps C, 64-k steps a stage KU, stages S | without the branch-free full tiles | with them |
 |---|---|---|
-| C4 KU2 S2 (2 CTAs an SM, 154-156 registers) **the default** | -5.1 to -6.0 % | **-7.2 %** (6,679 against 7,200 us) |
+| C4 KU2 S2 (2 CTAs an SM, 154-156 registers; 148-150 since section 7) **the default** | -5.1 to -6.0 % | **-7.2 %** (6,679 against 7,200 us) |
 | C6 KU2 S2 (2 CTAs an SM, 128 registers) | -6.5 to -6.9 % | -4.5 % |
 | C12 KU2 S2 (1 CTA an SM, 128 registers) | -6.8 to -7.2 % | -2.3 % |
 
@@ -207,6 +209,38 @@ before. No operand, accumulation order or rounding changes.
 Measured, without the `down` item of `DSGB10_PF_TUNE`. As a kernel it is 16 % faster at 8,192 rows. In the engine the gain is 0.7 %, because the exchange after the down kernel (the rows are summed and exchanged between the Sparks) takes longer than the kernel's saving, so it sets the pace of each layer.
 
 Exactness. `bench_feed --check`: the output is bit-identical to the previous down kernel's.
+
+## 7. The MoE kernels expand each weight word at once (`e2m1x8_split`)
+
+`engine/kernels/common.cuh`: `e2m1x8_split`, used by `engine/kernels/moe.cu` (the decode `k_moe_up` and `k_moe_down` up to 8
+rows, the 16-row ones, and the exact shared steps' `k_moe_up_rg`, `DSK_MOE_UPF`) and by `engine/kernels/prefill.cu`
+(`k_moe_up_ws`, `k_moe_up_p`, `k_moe_down_p`, `k_moe_down_g`; the mover-warp `k_moe_down_ws` of section 6 keeps its own copy of
+the same expansion).
+
+What it does. The tensor cores' e4m3 x e2m1 MMA takes each 4-bit weight in a byte of its own (bits 5:2); the weights are stored
+two to a byte, so each 32-bit word of eight weights is expanded into two operand registers before its MMAs. The kernels expanded
+it as two 16-bit halves after a mask and a shift that split the word (twelve instructions a word, about ten for the two
+expansions alone); `e2m1x8_split` expands the whole word with two masked shifts and two byte permutes (six). `k_moe_down` and
+the exact up kernel also hand their scale words to the MMA whole, the byte picked by the instruction's selector
+(`mma_e4m3_e2m1_sel`), and read a step's two activation scale bytes as one 16-bit word; `k_moe_up` keeps the shift and mask for
+its scales, because there that form pushed two pointers out of the 512-thread block's 128 registers (spill stack 192 to 208
+bytes). The operand registers are the same, so no operand, accumulation order or rounding changes.
+
+Measured on four GB10 under the served settings:
+
+| kernel | before | after |
+|---|---|---|
+| the exact up kernel `k_moe_up_rg`, 64 rows (ncu, the served variant) | 837 instructions a loop turn; a 64-row serving step 147.94 ms | 609; 144.84 / 145.46 ms in two runs (two runs of one code differ by 0.63 ms) |
+| decode at one row (ncu) | `k_moe_up` 4.56 M, `k_moe_down` 2.04 M instructions; the down kernel 70.4 us | 3.65 M, 1.50 M; 66.6 us |
+| decode, one user, the step by rows (chat and code, 55 requests) | 1 row 19.230 ms, 4 rows 27.511 | 19.094, 27.409: about 0.07 ms a step, near what separates two runs |
+| a cold prompt, 131,072 / 524,288 tokens (two runs each, alternated) | 11,122 / 11,142 and 10,742 / 10,763 t/s | 11,178 / 11,164 and 10,795 / 10,788 t/s (+0.35 %) |
+
+Exactness. `test_kernels "" upx`: the split against the two halves on every 32-bit word, with a control that must differ;
+`test_kernels "" rg`: each up-kernel form against form 0 and against the 8-row calls, bit for bit; `TK_ONEROW=1 test_kernels "" rg`:
+the single request's MoE hashed at 1 to 8 rows, raw and coded scales, with a control; the greedy golden through the prefill
+path. `kernels/tests/mma_pad_probe` asks the MMA which padding bits of the e2m1 byte it reads: on GB10 bits 1:0 change the
+product and bits 7:6 do not, so a cheaper form that leaves a neighbour's bits in 1:0 would not be exact; a three-instruction
+form needs the weights stored in another order at load and is not built.
 
 ## Commands to reproduce (on a Spark, engine stopped)
 

@@ -346,7 +346,7 @@ size_t moe_rows_workspace_bytes();
 void moe_rows_shared(void* ws, const uint8_t** hq, const uint8_t** hs);
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq = 0, int phases = 7);
-// moe_rows' down kernel (phase 4): 0 k_moe_down_rg (the default), 1 k_moe_down_ra (weights through shared memory, one warp per
+// moe_rows' down kernel (phase 4): 0 k_moe_down_rg (the default; served: 1), 1 k_moe_down_ra (weights through shared memory, one warp per
 // 16 output columns, no fold: the same bits). DSK_MOE_DOWN=0|1 (anything else dies); read once, at the first call. The setter is for
 // tests: it also takes 2 and 3, controls that must give DIFFERENT bits (2: a tile's routed experts summed in descending order,
 // 3: each expert's output added without its bf16 rounding).

@@ -58,7 +58,9 @@ With every switch off the batch steps are bit-equal at 2, 3 and 5 sessions to a 
 switches on, the batch steps' verified tokens are the target model's, but a step's rows are grouped differently and this
 engine's batch logits depend on that grouping (as for the row budget and the wide steps): greedy responses of 2-3 sessions
 differed from the run without the switches in 9 of 10 cases and were equal in 10 of 10 at 5 sessions, while the same build
-run twice gave the same responses (all but one 8-token greeting).
+run twice gave the same responses (all but one 8-token greeting). These measurements are of the engine without the exact shared
+steps. With them, as served, a row has the same bits in a step of any size, so the grouping no longer changes a response
+([Exact shared steps](#exact-shared-steps): 16 sessions' texts equal alone and together, 48 of 48).
 
 ## Sampled requests: the Gumbel path and coupled drafts
 
@@ -85,7 +87,8 @@ depends on the coupled drafts, which depend on the noise of the very positions t
 sampler's exact pick from a valid evaluation of the target, but the choice among the valid evaluations (the groupings whose logits
 differ by the batch non-invariance above) is no longer independent of that position's noise. No direction of bias follows from
 the code. A shared step with a session on the path is therefore not validated by comparing its text with another run's; only steps
-with no session on the path are.
+with no session on the path are. (This describes the engine without the exact shared steps; with them, as served, the groupings
+give the same bits and the dependence is gone. The Gumbel path itself is off in the served settings.)
 
 ## Copy drafting
 
@@ -172,7 +175,8 @@ count up to 8 (the rows use the decode kernels, whose per-row arithmetic does no
 position); no test covers it. A batch step keeps the grouping dependence described above: copy rows change how a step's
 rows are grouped, so responses of 2 or 3 sessions can differ from the run without them, and text equality does not validate
 a batch change; the tokens each step emits are the target's under that step's grouping. With every switch off, steps carry
-no copy rows.
+no copy rows. (The batch case is the engine without the exact shared steps; with them, as served, a row's bits do not depend on
+the step's grouping, so copy rows in a shared step change no response either.)
 
 **Cost, as an estimate (not timed).** Per step: one hash, one table load, one tail load, up to 64 backward compares and one
 load of at most 7 tokens, serial in the one thread of the kernel that picks the drafts (`k_spec_next`, and `k_spec_gate_batch_all` for a batch) (about four dependent global loads and a loop of
@@ -247,11 +251,14 @@ Sparks and pass. Speed: rewrites of 1K, 4K and 8K tokens 47 %, 41 % and 37 % sho
 
 A request alone steps 1 to 8 rows at a time. Beside others it rides steps of 9 to 64 rows, where a row's values are added in
 other orders (the RMSNorm launches' thread count, the 16-row kernels, and for 17 to 64 rows the prefill GEMMs and `moe_prefill`),
-so a greedy or seeded request got other bits than it gets alone. Three settings make a row of a shared step compute with the
-arithmetic of the 1 to 8-row kernels. Each defaults to the behaviour without it (the step graphs are then the same ones, node for
-node: every branch is guarded by the setting and the new kernel arguments default to the old call); each is read at start, a
-value outside its range stops the start (`model/exact_rule.h`), and each prints one line when on (`exact shared steps: ...`). Every
-Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
+so a greedy or seeded request got other bits than it gets alone. Six settings (and `DSK_MOE_UPF`, the operand form of the exact
+MoE's up kernel) make a row of a shared step compute with the arithmetic of the 1 to 8-row kernels. The engine's own default for
+each is the behaviour without it (the step graphs are then the same ones, node for node: every branch is guarded by the setting
+and the new kernel arguments default to the old call), but the served settings turn the six on (below). Each is read at start; a
+value outside its range stops the start (`model/exact_rule.h`; `DSK_MOE_DOWN` and `DSK_MOE_UPF` at their first use).
+`DSGB10_NORM_EXACT`, `DSGB10_WIDE_EXACT` and `DSGB10_WIDE_EXACT_SH` print one line when on (`exact shared steps: ...`). Every
+Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico, which serves these kernels only in the copy steps of a
+request alone (`DSGB10_EXACT_SOLO`).
 
 - `DSGB10_NORM_EXACT=1`: the three separate RMSNorm launches of a layer (attention input, query, FFN input) of a step of 9 to 16
   rows, and of 17 to 64 rows when `DSGB10_WIDE_EXACT` is set, use the thread count of the fused kernels of a step of at most 8
@@ -265,13 +272,13 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
   shared expert's activations are then read where `moe_rows` leaves them).
 - `DSGB10_WIDE_EXACT_MT=1|2`: wo_b's row-group kernel takes 1 or 2 tiles of 8 weight rows a warp; the same bits. `DSGB10_WIDE_EXACT_GQ`
   (0, 2, 4, plus 16) sets how many groups of 16 row slots `moe_rows` keeps in registers a pass (0: by the step's rows).
-- `DSGB10_WIDE_EXACT_SH=0|1` (unset: `DSGB10_WIDE_SH`'s value): with bits 8 and 64, `moe_rows`' shared-expert tasks (tasks 0 to 17 of
+- `DSGB10_WIDE_EXACT_SH=0|1` (unset: `DSGB10_WIDE_SH`'s value; served: 1): with bits 8 and 64, `moe_rows`' shared-expert tasks (tasks 0 to 17 of
   `k_moe_up_rg`) are their own launch on the side stream `sb` from `ffn_norm` on, beside the gate and the router, as
   `DSGB10_WIDE_SH` places the plain body's shared expert. The shared tasks read no route (every row, slot `kWPicks + row`), so that
   launch needs no union and does not wait for the router. The main stream's `k_moe_up_rg` then runs the routed tasks only; the
   stream joins before `k_moe_down_rg`. The same kernel code on the same slots: every output has the same bits. `0` keeps the
   shared tasks inside the one up launch, after the router. It prints one line at its first use.
-- `DSGB10_WIDE_EXACT_RS=0|1` (unset: 0): with bit 64, the four exact wide FP8 GEMVs (wq_a + wkv, wq_b with the indexer's, wo_b,
+- `DSGB10_WIDE_EXACT_RS=0|1` (unset: 0; served: 1): with bit 64, the four exact wide FP8 GEMVs (wq_a + wkv, wq_b with the indexer's, wo_b,
   the Engram's) first write the step's activations once as a tile in the tensor cores' operand order (`k_atile_fp8`: a lane's
   16-byte load is the MMA's four operand registers; rows past the step's zeros with scale 127), then run the slice-serial kernel
   (`k_gemv_fp8_rs`): one warp walks every K slice of its 8 weight rows in order and adds the slices' sums in the order
@@ -280,7 +287,7 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico.
   `ld.global.ca` (`__ldca`), never `ld.global.nc` (`__ldg`): ptxas may schedule an `.nc` load above `griddepcontrol.wait`, and with
   `__ldg` it did, for the first step's scales, which were then now and then the previous call's. `tools/sass_pdl_check.py` checks
   every kernel of a build for that (below).
-- `DSK_MOE_DOWN=0|1` (unset: 0): with bits 8 and 64, `moe_rows`' down kernel is `k_moe_down_ra` in place of `k_moe_down_rg`:
+- `DSK_MOE_DOWN=0|1` (unset: 0; served: 1): with bits 8 and 64, `moe_rows`' down kernel is `k_moe_down_ra` in place of `k_moe_down_rg`:
   the same units, rows, MMAs and sums (the same bits), with a tile's work in one warp (no fold, no block barrier: each warp adds its
   units' bf16-rounded outputs into its own fp32 sums in shared memory in the fold's order) and a unit's weights brought into shared
   memory by bulk asynchronous copies (`cp.async.bulk`, a ring of three stages a warp, an mbarrier a stage), two blocks an SM.
@@ -304,11 +311,13 @@ bit, at 9, 16, 17, 32, 48 and 64 rows, the slice-serial one at 17 to 64; its con
 log-probabilities' bits compared, three repeats (the cluster's `batch_matrix.py`). A check of one request beside two others runs
 only steps of 3 to 8 rows and cannot see the wide steps.
 
-Speed, the exact set alone (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2`), 16 users: a 64-row step
-156.73 ms against the plain body's 148.50 / 148.86, 4.7 % of the throughput; with `DSGB10_WIDE_EXACT_SH=1` 153.97 ms. With
-`DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1` and `DSK_MOE_DOWN=1` every text is equal alone and together (48 of 48, three
-repeats), and a 64-row step takes 147.94 ms, the plain body's time or less in every band of 17 to 63 rows; 357 to 358 tok/s (the
-plain body 351 to 362).
+Speed, 16 users: the exact set alone (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`,
+`DSGB10_WIDE_EXACT_MT=2`, before the later pieces) took a 64-row step in 156.73 ms against the plain body's 148.50 / 148.86, 4.7 %
+of the throughput; with `DSGB10_WIDE_EXACT_SH=1` 153.97 ms. With `DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1` and
+`DSK_MOE_DOWN=1` every text is equal alone and together (48 of 48, three repeats), and a 64-row step takes 147.94 ms, the plain
+body's time or less in every band of 17 to 63 rows; 357 to 358 tok/s (the plain body 351 to 362; up kernel form 0). With the up
+kernel's form 3 (`DSK_MOE_UPF`, the default) 144.84 / 145.46 ms (two runs; two runs of one code differ by 0.63 ms), every text
+again equal alone and together (48 of 48).
 
 The served settings (`server/served.h`) turn all six on, so a serve start is exact; each turns off with `0`, and the other
 modes take them only with `--served`.

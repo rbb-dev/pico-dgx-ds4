@@ -87,6 +87,7 @@ with `--no-interleave` or processed alone in the same run. Each line is one test
 | decode with no long prompt (a bench: chat and code at one user, three users) | 80.6, 130.9, 183.6 t/s | | | | 80.7, 130.8, 183.1 t/s (the same build with `--no-interleave`) |
 
 The cost is the long prompt's own time: it shares the device with the decoders, so at the default share it takes
-about 80 % longer with one session decoding. The share setting moves time between the two. Two sessions decoding
-together in one batch after a long prompt differ from their runs alone in their last bits; that is the batch path's, the
-same with interleave off.
+about 80 % longer with one session decoding. The share setting moves time between the two. Without the exact shared steps
+([`batching.md`](batching.md#exact-shared-steps)), two sessions decoding together in one batch after a long prompt differ from
+their runs alone in their last bits; that is the batch path's, the same with interleave off. With them, as served, a session
+has the same bits alone and in a batch.

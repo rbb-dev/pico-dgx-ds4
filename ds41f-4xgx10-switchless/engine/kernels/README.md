@@ -8,9 +8,9 @@ API is `dsk.h` (namespace `dsk`). Shared device code lives in `common.cuh`.
 | file | kernels |
 |---|---|
 | `act_quant.cu` | bf16 → e4m3 per 32, power-of-two ue8m0 scale; bit-exact with the reference `act_quant` |
-| `gemv_fp8.cu` | FP8×FP8 block-scaled GEMV (`mma.sync … kind::mxf8f6f4.block_scale`), multi-matrix launches, an optional RMSNorm prologue, and a CUDA-core variant |
+| `gemv_fp8.cu` | FP8×FP8 block-scaled GEMV (`mma.sync … kind::mxf8f6f4.block_scale`), multi-matrix launches, an optional RMSNorm prologue, and a CUDA-core variant; for the exact shared steps the row-group GEMV and the slice-serial `k_gemv_fp8_rs` on an activation tile in the MMA's operand order (`k_atile_fp8`) |
 | `gemv16.cu` | bf16 GEMV with fp32 out (head, router gate; optional RMSNorm prologue), and wo_a (FP8 widened exactly to bf16 in registers, block-diagonal over 2 groups, act_quant fused into the epilogue) |
-| `moe.cu` | MXFP4 routed experts plus the FP8 shared expert in two kernels; `moe_routed` also runs the top-6 itself; the routed scales from a 1-bit code ([The experts' scale code](#the-experts-scale-code)) |
+| `moe.cu` | MXFP4 routed experts plus the FP8 shared expert in two kernels; `moe_routed` also runs the top-6 itself; the routed scales from a 1-bit code ([The experts' scale code](#the-experts-scale-code)); for the exact shared steps of 17 to 64 rows the row-group MoE `moe_rows` (`k_moe_up_rg`, `k_moe_down_rg`, `k_moe_down_ra`: each weight read once, each row's bits those of an 8-row call) |
 | `norm_router.cu` | RMSNorm (+act_quant) and the router (sqrt∘softplus, bias for selection only, top-6, ÷(sum+1e-20), ×1.5) |
 | `prefill.cu` | prefill GEMMs: block-scaled FP8 GEMM (SwiGLU + act_quant epilogue for the shared expert), bf16 GEMM for the gate and wo_a, the routed experts as grouped GEMMs; see [Prefill GEMMs](#prefill-gemms-m5-prefillcu) |
 | `prefill_attn.cu`, `prefill_index.cu`, `prefill_comp.cu`, `prefill_mhc.cu` | the prefill attention side (`prefill_attn.h`): sparse attention, the indexer, the compressor, mHC; see [Prefill attention side](#prefill-attention-side-m5-prefill_attnh) |
@@ -19,7 +19,9 @@ API is `dsk.h` (namespace `dsk`). Shared device code lives in `common.cuh`.
 
 ```sh
 cmake -S engine -B engine/build && cmake --build engine/build -j
-engine/build/kernels/test_kernels                 # all; or: "" act_quant|fp8|wq_b|moe|woa|head|norm|normgemv|router|rows16|rows16moe
+engine/build/kernels/test_kernels                 # all; or: "" act_quant|fp8|wq_b|moe|woa|head|headrg|norm|normgemv|router|rows16|rows16moe|upx
+engine/build/kernels/test_kernels "" rg           # the exact shared steps' row-group kernels against 8-row calls (timed; not in the full run)
+TK_ONEROW=1 engine/build/kernels/test_kernels "" rg   # the single request's MoE timed (TIME-1) and hashed at 1 to 8 rows (HASH-1)
 engine/build/kernels/test_kernels "" prefill      # prefill GEMMs; or p_fp8|p_16|p_moe
 PF_M="2048 4096" engine/build/kernels/bench_kernels prefill   # prefill GEMMs per chunk size
 engine/build/kernels/bench_kernels                # all per-kernel benches; filters: fp8|<shape>|pair|moe|woa|gate|head|small

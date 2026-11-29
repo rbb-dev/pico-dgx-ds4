@@ -264,13 +264,14 @@ sums a row's values in another order than a step of 1 to 8 rows does, so a greed
 than it gets alone. `DSGB10_NORM_EXACT=1` makes the RMSNorm launches add a row's squares in the fused kernels' order.
 `DSGB10_WIDE_EXACT=95` runs the projections, the gate, the MoE and the Engram's GEMV of a step of 17 to 64 rows through row-group
 kernels: each weight is read once, and each row's outputs are those of a call of at most 16 rows. `DSGB10_WIDE_EXACT_MT=2` sets
-wo_b's tile. With `DSGB10_OEA` set, a step of one session's rows is then never re-routed. Every default is the behaviour
-without them. Based on pico-dgx-ds4's `0580fe6` by Pico (its kernels and tests; the copy drafting of that commit is not taken).
+wo_b's tile. With `DSGB10_OEA` set, a step of one session's rows is then never re-routed. The engine's defaults are the behaviour
+without them; the served settings turn them on (Exact shared steps served, below). Based on pico-dgx-ds4's `0580fe6` by Pico (its kernels and tests; the copy drafting of that commit is not taken).
 [`docs/batching.md`](docs/batching.md#exact-shared-steps)
 - Setting: `DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2` (served: on; `0` turns each off; on every Spark; a value outside its range stops the start).
 - Measured: in the teacher-forced tool every shape of 12 to 64 rows gives each session its hash alone; through the service a request
   beside others gave its tokens alone (200 of 200) and its log probabilities (0 of 200 different), the abliteration included. With
-  the draft gate's cost fits of the plain bodies: 16 users 8.5 % slower, 32 users 7.3 %, 2 to 5 users 1.0 to 1.7 %.
+  the draft gate's cost fits of the plain bodies: 16 users 8.5 % slower, 32 users 7.3 %, 2 to 5 users 1.0 to 1.7 % (the exact set
+  alone; the entries below bring it to the plain body's speed).
 
 **Exact shared steps: the shared expert beside the router.** With `DSGB10_WIDE_EXACT` bits 8 and 64, the shared expert's work of a
 step of 17 to 64 rows ran inside the routed up kernel, after the gate and the router. `DSGB10_WIDE_EXACT_SH=1` launches it by
@@ -278,7 +279,9 @@ itself on the side stream from `ffn_norm` on, as `DSGB10_WIDE_SH` does for the p
 the up kernel then runs the routed experts only. The same kernel code on the same slots, so every output has the same bits. It
 changes nothing when `DSGB10_WIDE_EXACT` is off. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
 - Setting: `DSGB10_WIDE_EXACT_SH=1` (served: 1; unset: follows `DSGB10_WIDE_SH`; `0` is the step without it; a value outside 0 and 1 stops the start).
-- Measured: the plain body's side stream, turned off, costs a 64-row step 2.2 ms (150.87 against 148.7 ms); this is that work.
+- Measured on four GB10 under the served settings with the exact set: a 64-row step 156.73 to 153.97 ms (the engine's own step log);
+  16 sessions alone and together, three repeats, every log-probability equal. For scale, the plain body's side stream, turned off,
+  costs a 64-row step 2.2 ms (150.87 against 148.7 ms).
 
 **Exact shared steps: the FP8 GEMVs on an MMA-ready tile.** With `DSGB10_WIDE_EXACT` bit 64, the four exact wide FP8 GEMVs (wq_a +
 wkv, wq_b, wo_b, the Engram's) split K across warps and added the slices through shared memory. `DSGB10_WIDE_EXACT_RS=1` first
@@ -301,7 +304,8 @@ bits. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
 - Setting: `DSK_MOE_DOWN=1` (served: on; `0` turns it off, the default of the other modes; any other value stops at its first use).
 - Measured on four GB10 under the served settings, 16 users, with `DSGB10_WIDE_EXACT_SH=1` and `DSGB10_WIDE_EXACT_RS=1`: a 64-row
   step 147.94 ms against the plain body's 148.50 / 148.86 (the exact set alone: 156.73); every text equal alone and together,
-  three repeats; 357 to 358 tok/s, the plain body 351 to 362. Exact shared steps now cost nothing.
+  three repeats; 357 to 358 tok/s, the plain body 351 to 362. Exact shared steps now cost nothing (and with the up kernel's form 3,
+  the next entry, a 64-row step takes 144.84 / 145.46 ms).
 
 **Exact shared steps: the MoE's up kernel feeds its MMAs with fewer instructions.** `k_moe_up_rg` unpacked each 32-bit word of
 e2m1 weights as two 16-bit halves, a mask and a shift first, and gave each MMA its scale byte by a shift and a mask: about 27
@@ -330,8 +334,9 @@ are the same, so every output has the same bits.
   raw and coded scales) with a control that must differ; `upx` and `rg` as before.
 
 **Prompts: the prefill MoE kernels expand each weight word at once.** `k_moe_up_ws`, `k_moe_down_g`, `k_moe_up_p` and
-`k_moe_down_p` expanded each 32-bit word of e2m1 weights as two halves (`e2m1x4_lo`, `e2m1x4_hi`: about ten instructions); they
-now use `e2m1x8_split` (six), the form the decode kernels use. The operand registers are the same, so every output has the same bits.
+`k_moe_down_p` expanded each 32-bit word of e2m1 weights as two halves (`e2m1x4_lo`, `e2m1x4_hi`: about ten instructions, twelve
+with the mask and shift that split the word); they now use `e2m1x8_split` (six), the form the decode kernels use. The mover-warp
+down kernel `k_moe_down_ws` (not served) keeps its own copy of the same expansion. The operand registers are the same, so every output has the same bits.
 - Measured on four GB10 under the served settings: a cold prompt read 11,122 / 11,142 -> 11,178 / 11,164 tokens/s at 131,072
   tokens and 10,742 / 10,763 -> 10,795 / 10,788 at 524,288 (+0.35 %, two runs each, alternated); the greedy golden through the
   prefill path unchanged.
@@ -488,7 +493,7 @@ names run in one batch. The file is in this repository: `ds41f-4xgx10-switchless
 
 **The served settings are the defaults.** A `--mode serve` start of the engine with no settings, and a `dsfront serve` with only
 its machine's values, run the configuration the measurements are of: the engine's window, lines, memory, SSD tier, drafters, copy,
-wide-step, ring and prefill switches and the split cache (`engine/server/served.h`), and the front-end's encoding 1017, served
+wide-step, exact-shared-step, ring and prefill switches and the split cache (`engine/server/served.h`), and the front-end's encoding 1017, served
 name, thinking on at effort 75, temperature 1.0, top_p 0.95, an output cap of 1,048,576 tokens and a memory cap of 840 MiB.
 `deploy/pico.env.example` keeps only the files and addresses of one machine. A named setting wins over its default, and each
 switch turns off with its off value (`DSGB10_X=0`, `--no-draft-head4`, `--no-draft-markov8`, `--no-thinking`).
@@ -496,7 +501,7 @@ switch turns off with its off value (`DSGB10_X=0`, `--no-draft-head4`, `--no-dra
 - Test: `served_test` (the served list against the tables; its wrong-rule control is the `-DPICO_OLD_RULES` build) and the front-end's
   `serve_without_settings_is_the_served_configuration`.
 
-**The served settings in a test mode.** `--served` gives a test mode (`bench`, `decode`, `spectf`, ...) every served `DSGB10_*` variable
+**The served settings in a test mode.** `--served` gives a test mode (`bench`, `decode`, `spectf`, ...) every served environment variable
 and the served flags that change the step graphs there (`--engram-vram on`, `--engram-cache-mib 2032`, `--pscan all`, `--draft-head4`,
 `--draft-markov8`); without it a test mode runs none of them, so its timings are not the served engine's. Rank 0 prints the settings in
 force. A named flag or a variable already set keeps its value.
@@ -505,7 +510,11 @@ force. A named flag or a variable already set keeps its value.
 
 **Exact shared steps served.** The six settings of exact shared steps (`DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`,
 `DSGB10_WIDE_EXACT_MT=2`, `DSGB10_WIDE_EXACT_SH=1`, `DSGB10_WIDE_EXACT_RS=1`, `DSK_MOE_DOWN=1`) are in the served settings: a greedy
-or seeded request gets the same bits alone and beside others, at the plain body's speed (see Weights and kernels).
+or seeded request gets the same bits alone and beside others, at the plain body's speed (the entries under Weights and kernels;
+[`docs/batching.md`](docs/batching.md#exact-shared-steps)). pico-dgx-ds4 serves these kernels only in the copy steps of a request
+alone; its shared steps run the plain body, where a reply's wording depends on who shares its steps.
+- Measured on four GB10 under the served settings: 16 sessions alone and together, three repeats, every text equal (48 of 48);
+  a 64-row step 147.94 ms against the plain body's 148.50 / 148.86; 357 to 358 tok/s, the plain body 351 to 362.
 - Test: `served_test` (the six among the served variables).
 
 **A quiet serving log.** A serving engine prints its start-up lines, one closing line per request (prompt, reuse, prefill, tokens

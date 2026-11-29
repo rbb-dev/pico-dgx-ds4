@@ -2,6 +2,15 @@
 
 <p align="center"><b>One memory store, contexts that grow to 4M on their own, images and video inside the engine, a conversation cache on the SSDs, and long prompts that do not stall other users: on the pico-dgx-ds4 engine</b></p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
+    <img src="assets/header-light.svg" width="100%" alt="At a glance: context 4M tokens; KV cache 30.4M tokens; prompts 11,094 t/s; beside a 170K-token prompt the decoders' longest pause 0.60 s. Decode, tokens a second, exact (served) / lossy re-route*: one user chat 83.5, code 146.8; 16 users 370.9 / 420.0*; 16 users with copies 420.2 / 493.9*; 32 users 347.0 / 401.0*">
+  </picture>
+</p>
+
+<p align="center"><sub>* <b>exact / lossy</b>: the first number is the engine as served here, where every reply is bit-identical alone and beside others (<a href="#exact-replies">Exact replies</a>). The second is the same build with pico-dgx-ds4's expert re-route on (<code>DSGB10_OEA=4,12,9</code>, which pico-dgx-ds4 serves): in a step shared by two or more users each row keeps its own top 4 experts and takes its other 2 from those the step already reads, so the step reads fewer weights, but a reply then depends on who else is being served. One user is the same either way. Both on the same binary, each from a clean boot.</sub></p>
+
 This repository builds on **[pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4)** by Pico (Patrick Moorhead), which builds
 on [dsgx10](https://github.com/blaesus/dsgx10) by Andy Shu: DeepSeek-V4.1-Flash-1017 on four NVIDIA DGX Sparks (GB10), tensor
 parallel over four, linked through their ConnectX-7 ports and served through an OpenAI-compatible front-end. The engine, its
@@ -58,6 +67,11 @@ page to watch and tune it. Each item links to the section that explains it.
 - **More tokens per step.** Besides the model's own draft heads, the engine copies text the conversation already contains (an
   agent rewriting a file repeats most of it), and when several users share a step, pico-dgx-ds4's confidence network also
   decides how many of each user's drafted tokens are worth checking. Both are on by default ([Drafting](#drafting)).
+- **The same reply alone and beside others.** A greedy or seeded request gets the same reply bit for bit whether it runs alone
+  or shares its steps with others, is sent again, comes back from the SSDs or a restart, grows into a larger window, or is
+  processed in pieces beside other users. In pico-dgx-ds4's served settings a request beside others runs another step body, so its
+  wording depends on who shares its steps; here the shared steps compute each row as a request alone does, at the plain
+  body's speed, and are served by default ([Exact replies](#exact-replies)).
 - **Runtime abliteration.** A second model name with the `-ablit` suffix, served from the same weights: the published
   abliteration edit is applied at run time, only to the requests that ask for that name
   ([Runtime abliteration](#runtime-abliteration)).
@@ -79,21 +93,24 @@ Measured on four Dell Pro Max GB10 systems on one switch, from a clean boot, GPU
 of [Running it](#running-it), with `tools/bench/bench.py`. One user: the median of
 27 chat and 27 code requests; 16 and 32 users at once, each with a coding prompt of 16 different ones (at 32 users each prompt
 twice), the median of 3 runs; 16 users sending the same 3 prompts repeated. Every request starts
-with a random prefix, so no cache helps. 512 output tokens a request unless a row says otherwise. The bench's spread between
-runs is about 4 to 5 %.
+with a random prefix, so no cache helps. 512 output tokens a request unless a row says otherwise: the 2,048-token rows are
+`tools/gate/bench_maxtok.py` (the same bench with a larger cap) and pico-dgx-ds4's `bench/multistream.py`, whose streams are
+4 identical copies of each of 4 prompts. The bench's spread between runs is about 4 to 5 %.
 
 | | |
 |---|---|
 | **Model** | DeepSeek-V4.1-Flash-1017 with its vision encoder (images and video), tensor parallel over four Sparks, served as `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit` |
-| **One user, chat / code (TG)** | 83.3 / 146.3 t/s (on a second clean boot of the same build) |
-| **16 users at once (TG)** | 354.0 t/s in total (16 different prompts), about 22 per user; 388.9 t/s with 16 copies of 3 prompts |
-| **32 users at once (TG)** | 328.5 t/s in total; with 2,048-token outputs 1 / 16 / 32 streams give 78.2 / 390.3 / 328.6 t/s |
-| **One cold prompt (PP)** | 28K tokens in 2.8 s (10,339 t/s), 228K in 20.6 s (11,041 t/s), 778K in 74.4 s (10,449 t/s) |
-| **Long prompts beside decoders** | a cold prompt of about 170K tokens beside 4 decoders: its first token after 53.7 s, the decoders' longest silence while answering 0.6 s, short prompts' first token 0.6 s median; one of about 785K tokens: 139.9 s |
-| **Agent edit sessions** | 119.6 t/s with thinking high, 121.7 with thinking off; 33 of 36 tasks passed both ways |
+| **One user, chat / code (TG)** | 83.5 / 146.8 t/s |
+| **16 users at once (TG)** | 370.9 t/s in total (16 different prompts), about 23 per user; 420.2 t/s with 16 copies of 3 prompts |
+| **32 users at once (TG)** | 347.0 t/s in total |
+| **2,048-token outputs (TG)** | 16 users with different prompts 366.3 t/s in total; identical requests (4 copies of each of 4 prompts) at 1 / 16 / 32 streams 79.3 / 577.8 / 426.0 t/s, where copies of one prompt write the same text and share their experts' weight reads |
+| **One cold prompt (PP)** | 28K tokens in 2.8 s (10,321 t/s), 228K in 20.5 s (11,094 t/s), 778K in 74.1 s (10,496 t/s) |
+| **Long prompts beside decoders** | a cold prompt of about 170K tokens beside 4 decoders: its first token after 51.1 s, the decoders' longest silence while answering 0.60 s, short prompts' first token 0.62 s median; one of about 785K tokens: 145.5 s |
+| **Exact replies** | a greedy or seeded request gets the same bits alone and beside others: 16 sessions each alone, then together, 48 of 48 texts equal ([Exact replies](#exact-replies)) |
+| **Agent edit sessions** | 120.4 t/s with thinking high, 122.8 with thinking off; 33 of 36 tasks passed both ways |
 | **Context** | 1M, growing to 2M and 4M as a conversation needs it (`--max-ctx 4194304`) |
 | **Lines** | 32 (`--slots 32`), each able to grow to the whole context |
-| **The store** | one pool of equal chunks on every Spark, made once at start from the memory `--pool-free-gib` does not leave to the host ([The memory store](#the-memory-store)) |
+| **The store** | one pool of equal chunks on every Spark, made once at start from the memory `--pool-free-gib` does not leave to the host: as served, 9,280 chunks of 2.78 MiB (25.21 GiB), 30.4M positions of KV cache ([The memory store](#the-memory-store)) |
 
 ## What you need
 
@@ -124,6 +141,7 @@ runs is about 4 to 5 %.
 - [Images and clips](#images-and-clips)
 - [The Engram row cache](#the-engram-row-cache)
 - [Drafting](#drafting)
+- [Exact replies](#exact-replies)
 - [Interleaved prefill](#interleaved-prefill)
 - [Requests that wait for memory](#requests-that-wait-for-memory)
 - [Runtime abliteration](#runtime-abliteration)
@@ -723,8 +741,8 @@ it counts, so the output is the model's own. The guesses come from three places:
   the store's sizing.
 - **Drafting for several users at once.** When several users share a step, the same learned estimate decides how many of
   each user's drafts to check: drafts are added in order of expected accepted tokens per millisecond of added step time, and
-  the rest are dropped (`DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, with the step-time cost `DSGB10_BATCH_TRIM_COST`; off
-  unless set).
+  the rest are dropped (`DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, with the step-time cost `DSGB10_BATCH_TRIM_COST`; in the
+  served settings, `0` turns each off).
 
 Reference: [`docs/batching.md`](docs/batching.md#copy-drafting).
 
@@ -744,9 +762,37 @@ The first row's difference (3.6 %) and the second row's average are inside the 4
 without copy drafting. With greedy decoding one session's output is bit-equal with and without either feature; sampled output
 keeps the model's distribution, since every draft is verified. With several users drafting together, the output depends on
 how positions are grouped into steps (pico-dgx-ds4's [`stack4.md`](ds41f-4xgx10-switchless/docs/stack4.md)
-and [`wide64.md`](ds41f-4xgx10-switchless/docs/wide64.md)), as it does for any batch. Tests, `engine/model/tests`:
+and [`wide64.md`](ds41f-4xgx10-switchless/docs/wide64.md)) unless the steps are exact, as they are in the served settings
+([Exact replies](#exact-replies)). Tests, `engine/model/tests`:
 `copy_match_test` (the matcher against a plain reference), `copy_kernel_test` (device equal to host, bit for bit),
 `spec_batch_test`.
+
+## Exact replies
+
+A greedy request, or a sampled one with a seed, gets the same reply bit for bit however the engine serves it. A seeded draw is
+keyed by the seed and the position, so equal logits give the same tokens; the proofs below are greedy, with every token's
+log-probability compared bit for bit.
+
+pico-dgx-ds4 gives a request that runs alone the same bits every time. A request beside others rides steps of 9 to 64 rows,
+where a row's values are added in other orders than in a step of 1 to 8 rows, and pico-dgx-ds4's served settings add a lossy
+expert re-route (`DSGB10_OEA`) to those steps: a reply's wording then depends on who shares its steps (its CHANGES.md: the same
+build run twice with 16 closed-loop clients gave 33 of 103 replies equal). Its exact row-group kernels (`0580fe6`) serve only the
+copy steps of a request alone (`DSGB10_EXACT_SOLO`). This repository leaves the re-route out and serves exact shared steps:
+
+| | How | Measured, test |
+|---|---|---|
+| A request beside others | Six settings served (`DSGB10_NORM_EXACT`, `DSGB10_WIDE_EXACT=95`, `_MT=2`, `_SH`, `_RS`, `DSK_MOE_DOWN`): every row of a shared step is computed with the arithmetic of the 1 to 8-row kernels. Three new pieces (the shared expert on the side stream, the FP8 GEMVs on an activation tile in the MMA's operand order, the MoE's down projection with bulk copies) and the up kernel's whole-word unpack made the exact body as fast as the plain one | 16 sessions each alone, then all 16 together, three repeats: 48 of 48 texts equal, every log-probability's bits compared; a 64-row step 144.84 / 145.46 ms against the plain body's 148.50 / 148.86 ([`docs/batching.md`](docs/batching.md#exact-shared-steps)) |
+| A wrong read found on the way | A GEMV launched by programmatic dependent launch read its first scales with `ld.global.nc`, which ptxas placed above the dependency wait: now and then it read the previous call's scales, so a request beside 15 others got other bits. It reads with `ld.global.ca`, and a checker fails any kernel of a build that reads its predecessor's output before the wait | the 16-session check; `engine/tools/sass_pdl_check.py` on every build (target `sass_pdl_check`), its host test `sass_pdl_check_test` |
+| 9 to 16 rows | The separate RMSNorm launches add a row's squares in the fused kernels' order (`DSGB10_NORM_EXACT`); the 16-row kernels already give each row an 8-row call's bits | `test_kernels "" rg` and `rows16`: each row equal to an 8-row call |
+| The same request sent again | pico-dgx-ds4's `DSGB10_REUSE_EXACT=1`, served: a reused prompt's short remainder takes the prefill path | `serve_test.py --reuse-exact`: a regenerate equals the first reply bit for bit |
+| A long prompt beside decoders | Processed in pieces between the decoders' steps | tokens and log-probabilities of its run alone, with cancels and image prompts ([Interleaved prefill](#interleaved-prefill)) |
+| A conversation that outgrows its window | It is processed again at the next YaRN factor instead of its keys being re-rotated | `factor_test.py`: a crossing equals a cold start, tokens and log-probabilities ([Context to 4M](#context-to-4m)) |
+| Back from the SSDs, a restart or a crash | The conversation's cache is written out and read back as it was computed | read back bit-equal at its restart point; `kept_test.py` across a planned restart; after SIGKILL of rank 0 every conversation idle at the last checkpoint answers bit-equal ([The SSD tier](#the-ssd-tier-the-split-cache-and-crash-checkpoints)) |
+| Copy drafting and the store | Drafts are verified rows of the same kernels; forks and the chunk pool change where the cache lives, not its values | greedy output bit-equal with and without copy drafting; outputs bit-equal to fixed per-line slot memory ([Drafting](#drafting), [The shared KV chunk pool](#the-shared-kv-chunk-pool)) |
+
+Exact shared steps cost nothing measurable: 16 users 357 to 358 t/s against the plain body's 351 to 362 (measured before the up
+kernel's whole-word unpack, which made the exact step shorter still). Each setting turns off with `0` for a comparison (every
+Spark the same).
 
 ## Interleaved prefill
 
@@ -785,9 +831,10 @@ the served build:
 | Through the front-end with the dashboard open, real text: four sessions generating code, a short prompt every 2 s, and a cold prompt of about 170K, then about 785K tokens | not measured | the short prompts' first token 0.6 / 0.84 s median, 1.08 / 1.79 s slowest; the long prompt's own first token 53.7 / 139.9 s |
 
 A prompt processed beside decoders (interleave) and then decoded alone has the tokens and log-probabilities of its run alone, with
-cancels, a second long prompt and two image prompts. Sessions decoding together in one batch do not reproduce their runs alone
-exactly. The cause is the batch path, where the logits depend on how positions are grouped into steps; it is the same with
-interleave off and on every build. On synthetic text the difference is in the last bits (the largest log-probability
+cancels, a second long prompt and two image prompts. Without the exact shared steps ([Exact replies](#exact-replies), served on),
+sessions decoding together in one batch do not reproduce their runs alone exactly: the logits of the plain batch path depend on
+how positions are grouped into steps, the same with interleave off; with them every text is equal alone and together (48 of 48,
+three repeats). Measured on the plain batch path: on synthetic text the difference is in the last bits (the largest log-probability
 difference 0.0032, token ids equal). On real text a request alone and in a batch of three agreed token for token until token 42
 of 200, where a near tie went the other way; while the tokens still agreed, log-probabilities differed by up to 0.36 (a
 150,000-token prompt beside four decoding sessions).
@@ -1097,7 +1144,7 @@ bit-check design: [`docs/kernel-trims.md`](docs/kernel-trims.md).
 
 | Change | Mechanism | Measured | Check |
 |---|---|---|---|
-| Prefill MoE up kernel, producer/consumer | One warp moves each chunk of activations, weights and scale words into a two-stage shared-memory ring (`cp.async`, completion counted on `mbarrier`s); four warps only compute, in `k_moe_up_p`'s MMA order. No block-wide barrier in the loop, no weights held ahead in registers (238 to 155 registers), full tiles without branches between MMAs | One Spark, engine stopped, GPU 2,190 MHz (`bench_kernels`): up kernel 7.2 % shorter than `k_moe_up_p` at 8,192 rows (7.20 to 6.68 ms), 8.5 % at one row; a cold 1M-token prompt 102.9 against 105.1 s, within the run-to-run spread of 4 to 5 %; decode does not run this kernel | `bench_kernels upws`: the whole MoE against `k_moe_up_p` bit for bit, 1 to 8,192 rows, uniform and skewed routes, raw and coded scales; `serve_test --exact` |
+| Prefill MoE up kernel, producer/consumer | One warp moves each chunk of activations, weights and scale words into a two-stage shared-memory ring (`cp.async`, completion counted on `mbarrier`s); four warps only compute, in `k_moe_up_p`'s MMA order. No block-wide barrier in the loop, no weights held ahead in registers (238 to 155 registers; 148 to 150 since the whole-word weight expansion), full tiles without branches between MMAs | One Spark, engine stopped, GPU 2,190 MHz (`bench_kernels`): up kernel 7.2 % shorter than `k_moe_up_p` at 8,192 rows (7.20 to 6.68 ms), 8.5 % at one row; a cold 1M-token prompt 102.9 against 105.1 s, within the run-to-run spread of 4 to 5 %; decode does not run this kernel | `bench_kernels upws`: the whole MoE against `k_moe_up_p` bit for bit, 1 to 8,192 rows, uniform and skewed routes, raw and coded scales; `serve_test --exact` |
 | Prefill MoE down kernels | Weight operands expanded first; an activation quad's MMAs issued together | One Spark, engine stopped, GPU 2,190 MHz: routed down 6.424 to 6.349 ms at 8,192 rows (1.2 % shorter) | `serve_test --exact`, `batch_test` |
 | Prefill MoE down kernel with a mover warp | Selected from 4,096 rows when `DSGB10_PF_TUNE` has no `down` item (`k_moe_down_ws`; `DSGB10_PF_DWS=0` selects the previous down kernel): one warp moves the next tile of weights and activations while the other warps compute, as the up kernel does. With the served `DSGB10_PF_TUNE=hc,small,down`, pico-dgx-ds4's column-group down kernel takes those sizes instead, so this kernel does not run in the served settings | Measured without the `down` item: the kernel 16 % faster at 8,192 rows; in the engine 0.7 % faster, because the exchange after the down kernel (the rows are summed and exchanged between the Sparks) takes longer than the kernel's saving, so it sets the pace of each layer | `bench_feed --check`: bit-identical |
 | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | `DSGB10_RING_RSBAL=1` is pico-dgx-ds4's balanced reduce-scatter: the prefill exchange spreads each neighbour's share of the data evenly over the card's two PCIe functions. `DSGB10_PF_TUNE=hc,small,down` is pico-dgx-ds4's prefill tuning: kernel shapes per row count (the split of the hyper-connection step for passes of up to 344 rows a Spark, small-row passes, and pico-dgx-ds4's column-group down kernel from 4,096 rows). Both are pico-dgx-ds4's code | Tuning alone, against the same binary without it, from a clean boot: 16 users +4.0 % with different prompts (334.0 to 347.2 t/s), +3.7 % with the same 3 prompts repeated (377.1 to 391.1). Balanced reduce-scatter alone: equal at 16 users, a long cold prompt 2.3 % shorter (engine clock, not a clean boot) | `bit_probe.py`: bit-equal; the engine's start line names the tuning in force |
@@ -1105,6 +1152,8 @@ bit-check design: [`docs/kernel-trims.md`](docs/kernel-trims.md).
 | Decode GEMVs, second weight batch before the dependency wait | After a collective, `wq_a` + `wkv` and the router gate (2 to 8 rows) request their second weight batch before waiting on the preceding kernel (programmatic dependent launch, PDL), so both register buffers fill while the collective runs; a template flag on kernels of their own, applied only where `ptxas` spills nothing; `DSK_PRE2` mask. The technique follows pico-dgx-ds4's note on a second weight batch (`ds41f-4xgx10-switchless/docs/engine.md`) | Four GB10, GPU clock 2,200 MHz, a decode step at one user 0.7 to 0.9 % shorter (4 rows 2.1 %, 3 rows 1.2 %, 2 rows 0.8 %) | `bit_probe.py`: 1,600 tokens' ids, log-probabilities and top two bit-equal with and without; a build that reverses a split-K sum differs in 8 of 8 prompts |
 | The MoE all-reduce hides the next weight load at one row (`DSK_AMOE`, on) | At a one-row step the MoE down kernel and the FFN's closing all-reduce ask for the large-shared carveout and the all-reduce runs 64 threads, so the next GEMV's weight ring fills while the all-reduce waits on its partners (the MoE half of the Experiment A in pico-dgx-ds4's docs/engine.md) | Four GB10, 32k context, 60 steps, two runs each way: a one-row step 17.300 to 17.243 ms (0.3 %); three-row steps unchanged | a greedy decode's tokens equal with it and without; the all-reduce's item-to-thread mapping does not depend on the block size |
 | Certified LM head for sampled rows | The certified head (pico-dgx-ds4's `DSGB10_CERT=1`: a coarse FP8 read of the whole head with a rigorous error bound, then the exact head only where the winner can lie) is extended to sampled rows. For a row sampled at temperature up to 1 (above 1 the scores flatten, more of the head survives, and the full head is kept) with no top-k, top-p or log-probabilities (the request sets top_p 1; the front-end's default top_p, 0.95, keeps the full head), the logit bounds become bounds of the sampler's Gumbel score `l/T - log(-log(u))` (the sampler's own hash of seed, position and id), so the exact head runs only on the row groups that could hold the winner | Four GB10, GPU clock 2,200 MHz, a decode step at one user, sampled at temperature 1.0, 0.7 % shorter (1 row 1.5 %) | check mode with the full head beside it on every rank: 0 mismatches over every row compared |
+| The MoE kernels expand each weight word at once (`e2m1x8_split`) | Each 32-bit word of eight e2m1 weights becomes the MMA's two operand registers with two masked shifts and two byte permutes (six instructions) in place of two 16-bit halves (twelve), in the decode MoE kernels, the exact shared steps' up kernel and the prefill MoE kernels; the decode down kernel and the exact up kernel also hand their scale words to the MMA whole, the byte picked by the instruction's selector | Four GB10, served settings: one row `k_moe_up` 4.56 M to 3.65 M instructions, `k_moe_down` 2.04 M to 1.50 M, a one-row step 19.230 to 19.094 ms; the exact up kernel 837 to 609 instructions a loop turn, a 64-row step 147.94 to 144.84 / 145.46 ms; a cold prompt +0.35 % ([`docs/kernel-trims.md`](docs/kernel-trims.md#7-the-moe-kernels-expand-each-weight-word-at-once-e2m1x8_split)) | `test_kernels "" upx` (every 32-bit word against the two halves, with a control); `rg` and `TK_ONEROW=1 ... rg` (`HASH-1` at 1 to 8 rows); the greedy golden |
+| The exact shared steps at the plain body's speed | The shared expert's tasks on the side stream (`DSGB10_WIDE_EXACT_SH`), the four FP8 GEMVs on an activation tile in the MMA's operand order with no split-K reduction (`DSGB10_WIDE_EXACT_RS`), the MoE's down projection a tile to a warp with its weights brought in by bulk copies (`DSK_MOE_DOWN`) | Four GB10, 16 users, a 64-row step: the exact set alone 156.73 ms, with the three pieces 147.94, with the up kernel's whole-word unpack 144.84 / 145.46; the plain body 148.50 / 148.86 ([Exact replies](#exact-replies)) | `test_kernels "" rg` (every row-group kernel against 8-row calls at 9 to 64 rows); 16 sessions alone and together, 48 of 48 texts equal; `sass_pdl_check` |
 | Decode index scan split by positions (`--pscan ext\|all`, default `all`) | With `ext` each rank scans a quarter of the keys of the four scanning layers (2, 8, 14, 20) with the same dense kernel, the four ranks' candidates are gathered in place in one collective a layer and merged into the picks the whole scan would make; only in the 2M and 4M windows. `all` does it in the 1M window too | One rank's part plus the merge against the whole scan, on an idle GPU: layer 20 at 1M 349 to 130 us (1 row), at 4M 1,440 to 410 us (1 row); in the engine (`all` as served, rank 0's step time at 1M): 3 % shorter at 2 rows a step (22.94 to 22.26 ms), equal at 6 rows and under 64K | Picks equal in 72 of 72 cases; tokens and log-probabilities equal to the whole scan in 8 of 8 turns |
 
 Nsight Compute on `k_moe_up_p`, the one-role up kernel (selectable with `PrefillTuning::upk` 0), shows a latency-bound
@@ -1127,8 +1176,19 @@ cannot compare equal (a wrong scale byte differs in 99.99 % of outputs).
 - `engine/vision/tests/`: the split image encoder against the unsplit run, byte for byte.
 - `engine/kernels/tests/bench_kernels.cu`: `bench_kernels upws` (env `PF_UPK`, `PF_M`, `PF_ROUNDS`) times the up kernel's
   shapes against `k_moe_up_p` after comparing the whole MoE's output with it bit for bit.
+- `engine/kernels/tests/test_kernels.cu`: `rg` (the exact shared steps' row-group kernels against 8-row calls, bit for bit, at 9
+  to 64 rows, each up-kernel form against form 0, timed), `upx` (the whole-word e2m1 expansion against the two halves on every
+  32-bit word, with a control), `TK_ONEROW=1` with `rg` (the single request's MoE timed, `TIME-1`, and hashed at 1 to 8 rows,
+  `HASH-1`, with a control). `engine/kernels/tests/mma_pad_probe.cu`: which padding bits of the e2m1 byte the e4m3 x e2m1 MMA
+  reads (on GB10 bits 1:0 change the product, bits 7:6 do not).
+- `engine/tools/sass_pdl_check.py` (target `sass_pdl_check`, needs `cuobjdump`): fails a build in which a kernel launched by
+  programmatic dependent launch reads its predecessor's output before its wait; `sass_pdl_check_test` is its host test on SASS
+  excerpts.
+- `engine/model/tests/exact_rule_test` (host): the exact settings' ranges and refusals; `engine/server/tests/served_test`: the
+  served settings against their tables and what each test mode takes with and without `--served`.
 - `tools/gate/`: `compare_dumps.py` (two runs' output hashes), `bench_seeded.py` (pico-dgx-ds4's `tools/bench/bench.py` with each
-  request's prefix and seed fixed).
+  request's prefix and seed fixed), `bench_maxtok.py` (the same bench with the replies' cap as `BENCH_MAX_TOKENS`, for the
+  2,048-token row of [At a glance](#at-a-glance)).
 - `engine/server/tests/bit_probe.py`: two engine builds or settings compared bit for bit on the decode path (prompts cut
   from a tokenized text, greedy with drafts; every token's id, logprob and top two).
 - `engine/engram/tools/rowcache_test.cpp` and `engine/server/tests/engram_vram_test.py`: the split Engram row cache and
