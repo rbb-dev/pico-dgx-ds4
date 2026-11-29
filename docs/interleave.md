@@ -23,6 +23,8 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   memory; the front one begins when a slot can take it. A cancel ends a queued prompt at once.
 - **A second reader.** A queued prompt with at most `--interleave-push-rows` (131,072) rows to compute starts beside
   the one being processed and processes its pieces first, so a 60K prompt does not wait behind a 1M one.
+  So at most two long prompts are read at once. The GPU runs one pass at a time and a pass keeps it busy, so a third reader
+  would not read faster, only delay every prompt in flight, and each reader holds a line while it is read.
 - **Resumes.** A paused request whose state left its slot, with more rows to process again than the whole limit, is processed
   again in pieces like a new long prompt; the shared session store keeps a paused session's state, so a resume
   continues from it. `resume_test.py` checks that resumes in turns are exact; no test drives a resume that is processed in pieces.

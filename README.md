@@ -93,7 +93,8 @@ Measured on four Dell Pro Max GB10 systems on one switch, from a clean boot, GPU
 of [Running it](#running-it), with `tools/bench/bench.py`. One user: the median of
 27 chat and 27 code requests; 16 and 32 users at once, each with a coding prompt of 16 different ones (at 32 users each prompt
 twice), the median of 3 runs; 16 users sending the same 3 prompts repeated. Every request starts
-with a random prefix, so no cache helps. 512 output tokens a request unless a row says otherwise: the 2,048-token rows are
+with a random prefix, so no cache helps, and the users' prompts are read one after another as they arrive (about 0.1 s each,
+[Interleaved prefill](#interleaved-prefill)). 512 output tokens a request unless a row says otherwise: the 2,048-token rows are
 `tools/gate/bench_maxtok.py` (the same bench with a larger cap) and pico-dgx-ds4's `bench/multistream.py`, whose streams are
 4 identical copies of each of 4 prompts. The bench's spread between runs is about 4 to 5 %.
 
@@ -815,6 +816,15 @@ sessions' windows. Reference:
   `--interleave-push-rows` (131,072) rows to compute starts beside the one being processed and processes its pieces first, so a 60K
   prompt does not wait behind a 300K one. With nobody decoding, pieces are 16,384 rows while the lent set is held (8,192 otherwise, while it is given back: [Long prompts processed 16,384 rows at a time](#long-prompts-processed-16384-rows-at-a-time)), back to back, as fast as one piece. A resume that must process more than the one-piece limit is processed in pieces too, each conversation's image set
   stays with its slot, and a long prompt's wait is reported as queue time.
+- **How many prompts are read at once.** At most two long prompts: the front of the queue and one second reader of at
+  most `--interleave-push-rows` rows; the others wait, holding nothing. The GPU runs one prefill pass at a time and one pass
+  already keeps it busy (about 11,000 tokens a second), so the two take turns with their pieces, the second reader's first. A
+  third reader would not read faster; it would only make every prompt in flight wait longer for its first token, and each
+  reader holds a line and its memory while it is read. A prompt of at most `--interleave-whole-rows` rows is read whole, in
+  one pass, in arrival order, while the decoders wait for it: 16 short prompts arriving together are 16 passes of about 0.1 s,
+  so the last gets its first token about 1.6 s after it arrived (measured, 16 users of the bench). One pass for prompts that
+  arrive together was designed and not built: on the gateway's real traffic, 4.9 % of requests arrive within 0.2 s of the
+  previous one.
 - **Live settings.** All parameters change from the dashboard without a restart.
 - **The decode time the decoders are due is settled by every run.** After a piece the decoders are due a window of decode time. A run of decoders
   pays that debt down whether the interleaver gave it a window or the loop started it with no long prompt waiting, never
