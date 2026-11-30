@@ -1491,6 +1491,8 @@ mod tests {
         // the longer context is a switch in the header beside the lossy re-route, not a box in the MAX CONTEXT tile
         has("const ext = headSwitch('extend', 'Allow 4M context',");
         has("h('div', { class: 'tiles' }, lossy.el, ext.el, eng.el, names.el)");
+        // every header tile's value line is as tall as a switch, so the four headings, values and notes sit on the same lines
+        has(".light .htile .v { min-height: 32px; }");
         gone("extBox");
         // a line's phase: ink decoding, purple prefilling, amber queued (each look's own); a prefilling line's bar is the full purple
         has("setColor(c[1], dec ? 'var(--ph-dec)' : filling ? 'var(--ph-pre)' : 'var(--ph-queued)');");

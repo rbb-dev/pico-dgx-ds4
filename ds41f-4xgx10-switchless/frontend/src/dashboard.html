@@ -343,6 +343,8 @@ button.signout { font-family: var(--mono); font-size: 11px; letter-spacing: .08e
 .light .htile.bad[data-tile="engine"] .k::after { background: var(--bad); }
 /* a header switch: a slider and on / off, the whole of it one target */
 .light .htile label.swl { display: inline-flex; align-items: center; gap: 10px; min-height: 32px; cursor: pointer; }
+/* every header tile's value line as tall as a switch, so the headings, values and notes of all four sit on the same lines */
+.light .htile .v { min-height: 32px; }
 .light .htile .v input[type="checkbox"] { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 40px; height: 22px; margin: 0; border: 1.5px solid var(--ink); border-radius: 11px; background: transparent; cursor: pointer; }
 .light .htile .v input[type="checkbox"]::before { content: ''; position: absolute; top: 2.5px; left: 2.5px; width: 14px; height: 14px; border-radius: 7px; background: var(--ink); transition: left .15s ease; }
 .light .htile .v input[type="checkbox"]:checked { background: var(--ink); }
