@@ -488,7 +488,7 @@ every request runs at factor 16 and none of this code path is taken. Reference: 
   chunks are detached first; a running request holding one makes the window wait for it. If any rank lacks the memory
   the open is undone on every rank. A window's graphs and buffers are freed, and the pool re-creates its chunks, when
   something is short of chunks and no request needs the window (also by time with `--window-idle-s`, off by default).
-- **Extend context.** `--extend on|off` (live from the dashboard's MAX CONTEXT tile, its "Allow 4M context" box) turns growth past 1M on or
+- **Extend context.** `--extend on|off` (live from the dashboard's ALLOW 4M CONTEXT switch, in its header) turns growth past 1M on or
   off; off keeps the 1M window and refuses longer requests.
 
 Measured on four GB10 through the front-end, the dashboard open, the engine as served (`--max-ctx 4194304`): one conversation,
@@ -908,7 +908,7 @@ The image under [What you get](#what-you-get) is this page with 16 users generat
 
 - **The ENGINE strip, ten tiles**, each a value, a short qualifier and, on hover, its detail. FIRST TOKEN (the median and the
   slowest time to first token of recent requests); GENERATED (every token generated since the front-end started); CONTEXT CACHE (the chunks taken of the whole store, the tokens they hold
-  of the tokens the pool holds); MAX CONTEXT (the longest context one request may use now: it follows Extend context);
+  of the tokens the pool holds); MAX CONTEXT (the longest context one request may use now: it follows the header's ALLOW 4M CONTEXT switch);
   CONVERSATIONS (in memory, and on the SSD only); SHARED PREFIXES (the memory kept once for beginnings conversations share);
   ENGRAM CACHE (its size on each Spark, the groups it borrows from the store and its hit rate over the last minute); LENT OUT
   (what the store lent to each borrower: the Engram cache, the images, the windows past 1M); SSD CACHE (used of its size on
@@ -930,8 +930,10 @@ The image under [What you get](#what-you-get) is this page with 16 users generat
   change live: SPLIT LONG PROMPTS, TIME FOR OTHERS, MAX PAUSE FOR OTHERS, JUMP THE QUEUE UP TO, NO SPLIT UP TO (interleaved
   prefill), SSD CACHE SIZE, FORGET UNUSED AFTER and ENGRAM CACHE SIZE. In the header, **LOSSY RE-ROUTE** (the expert
   re-route, [Exact replies](#exact-replies); it applies when no request is in flight and shows "Applies when engine is idle"
-  until then); in the MAX CONTEXT tile, the **Allow 4M context** box (growth past 1M). A change applies at once and lasts until
+  until then), and beside it **ALLOW 4M CONTEXT** (growth past 1M). A change applies at once and lasts until
   the engine restarts; the start flags set it again.
+- **Two looks**: LIGHT, paper and ink (the default), and DARK, the earlier dark board, switched beside SIGN OUT and kept by
+  the browser. The page's fonts are served by dsfront itself ([docs/dashboard.md](docs/dashboard.md)).
 
 Every data route takes the front-end's API key (compared in constant time, as `/v1` is); open
 `http://<rank 0 address>:<port>/dashboard`, enter the key from `--api-key-file` (made with `(umask 077; openssl rand -hex 24 > ~/api-key)`),
@@ -957,7 +959,7 @@ front-end only runs the tool, with fixed arguments and no shell.
 
 Neither the fan profile nor the clock limit changes the engine's settings, and without `--fan-tool` the box is absent.
 Each Spark's memory split counts the whole store as its KV part, from the status's pool size, and the maximum context
-follows Extend context (the engine reports its live limit and ranks in STATS). Tests:
+follows the header's ALLOW 4M CONTEXT switch (the engine reports its live limit and ranks in STATS). Tests:
 `frontend/tools/dashboard_smoke.py` with `frontend/tools/fake_fan_tool.py` (each limit set and read back; refusals never
 reach the tool), cargo tests.
 

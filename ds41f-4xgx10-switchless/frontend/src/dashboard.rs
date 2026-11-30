@@ -4,7 +4,7 @@
 
 use crate::protocol::{ConfigFrame, Done, DoneReason, EngineStats};
 use crate::server::App;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -18,6 +18,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PAGE: &str = include_str!("dashboard.html");
+
+/// The page's fonts, served beside it so the dashboard asks no other site for anything: Newsreader for the headings and the
+/// large figures, IBM Plex Mono for the rest (Latin subsets, SIL Open Font License 1.1; the licences are beside the files).
+const FONTS: [(&str, &[u8]); 5] = [
+    ("newsreader-500.woff2", include_bytes!("fonts/newsreader-500.woff2")),
+    ("newsreader-600.woff2", include_bytes!("fonts/newsreader-600.woff2")),
+    ("plex-mono-400.woff2", include_bytes!("fonts/plex-mono-400.woff2")),
+    ("plex-mono-500.woff2", include_bytes!("fonts/plex-mono-500.woff2")),
+    ("plex-mono-600.woff2", include_bytes!("fonts/plex-mono-600.woff2")),
+];
+
+/// One of the page's fonts by its exact file name; any other name is none.
+fn font_file(name: &str) -> Option<&'static [u8]> {
+    FONTS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+}
 
 /// The rates are taken over this long.
 const RATE_WINDOW: Duration = Duration::from_secs(3);
@@ -1137,6 +1152,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/dashboard", get(page))
         .route("/dashboard/", get(page))
+        .route("/dashboard/fonts/{name}", get(font))
         .route("/dashboard/api/v1/status", get(status))
         .route("/dashboard/api/v1/requests", get(requests))
         .route("/dashboard/api/v1/series", get(series))
@@ -1204,6 +1220,17 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     }
     app.engine.telemetry().watch();
     (StatusCode::OK, [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store"), ("x-content-type-options", "nosniff")], PAGE).into_response()
+}
+
+/// A font of the page: like the page itself it carries no data, so only the Host check applies.
+async fn font(State(app): State<Arc<App>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    if let Err(r) = guard(&app, &headers) {
+        return *r;
+    }
+    match font_file(&name) {
+        Some(b) => (StatusCode::OK, [("content-type", "font/woff2"), ("cache-control", "public, max-age=86400"), ("x-content-type-options", "nosniff")], b).into_response(),
+        None => failure(StatusCode::NOT_FOUND, "no such font"),
+    }
 }
 
 async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -1428,6 +1455,59 @@ mod tests {
         assert_eq!(host_of("LocalHost"), "localhost");
         assert_eq!(host_of("[::1]:8000"), "::1");
         assert_eq!(host_of("api.example.com"), "api.example.com");
+    }
+
+    #[test]
+    fn the_pages_fonts_are_served_by_dsfront_itself_and_nothing_else_is() {
+        for name in ["newsreader-500.woff2", "newsreader-600.woff2", "plex-mono-400.woff2", "plex-mono-500.woff2", "plex-mono-600.woff2"] {
+            let b = font_file(name).unwrap_or_else(|| panic!("{name} is not served"));
+            assert_eq!(&b[..4], b"wOF2", "{name} is a WOFF2 file");
+        }
+        for name in ["", "x.woff2", "../dashboard.html", "newsreader-500.woff2/", "NEWSREADER-500.WOFF2", "OFL-newsreader.txt"] {
+            assert!(font_file(name).is_none(), "{name:?} is not a font of the page");
+        }
+        let page = include_str!("dashboard.html");
+        for name in ["'newsreader-500'", "'newsreader-600'", "'plex-mono-400'", "'plex-mono-500'", "'plex-mono-600'"] {
+            assert!(page.contains(name), "the page loads {name}");
+        }
+        assert!(page.contains("const fontBase = location.pathname.replace(/\\/+$/, '') + '/fonts/';"), "beside the page, wherever it is served");
+        assert!(!page.contains("fonts.googleapis") && !page.contains("fonts.gstatic"), "no font is fetched from another site");
+    }
+
+    #[test]
+    fn the_page_is_paper_and_ink_with_colour_only_where_it_means_something() {
+        let page = include_str!("dashboard.html");
+        let has = |t: &str| assert!(page.contains(t), "the page lacks: {t}");
+        let gone = |t: &str| assert!(!page.contains(t), "the page still has: {t}");
+        // two looks: light (paper and ink) by default, the dark board a click away, kept in the browser
+        has("<html lang=\"en\" class=\"light\">");
+        has("<meta name=\"color-scheme\" content=\"light dark\">");
+        has("const LOOK_NAME = 'dsfront.dashboard.look';");
+        has("h('button', { type: 'button', 'data-look': 'dark'");
+        has(":root:not(.light) [data-box=\"lines\"] > .bhead, :root:not(.light) [data-box=\"plots\"] > .bhead { display: none; }");
+        has("--bg: #f2eee6;"); has("--ink: #161514;"); has("--bg: #0b0d0e;");
+        has("--serif: 'Newsreader', Georgia, 'Times New Roman', serif;");
+        has("--mono: 'IBM Plex Mono',");
+        // the longer context is a switch in the header beside the lossy re-route, not a box in the MAX CONTEXT tile
+        has("const ext = headSwitch('extend', 'Allow 4M context',");
+        has("h('div', { class: 'tiles' }, lossy.el, ext.el, eng.el, names.el)");
+        gone("extBox");
+        // a line's phase: ink decoding, purple prefilling, amber queued (each look's own); a prefilling line's bar is the full purple
+        has("setColor(c[1], dec ? 'var(--ph-dec)' : filling ? 'var(--ph-pre)' : 'var(--ph-queued)');");
+        has("--ph-dec: #161514; --ph-pre: #5446c0; --ph-queued: #96560a;");
+        has("r.el.classList.toggle('filling', !!x && x.state === 'prefill');");
+        has(".lrow.filling .stg .pre { background: #5446c0; }");
+        // LINES has its title again, with its counts
+        gone("b.el.querySelector('.bhead').remove();");
+        has("busy · ${nDec} decoding · ${nFill} prefilling · ${waiting} queued");
+        // the three plots under one title
+        has("'LAST 15 MINUTES'");
+        // temperatures on paper: ink, then amber from 80 °C and red from 90 °C (the dark look keeps its colour scale)
+        has("const TEMP_AMBER_C = 80, TEMP_RED_C = 90;");
+        has("if (document.documentElement.classList.contains('light')) return x >= TEMP_RED_C ? '#b3261e' : x >= TEMP_AMBER_C ? '#96560a' : '';");
+        // a figure's long unit goes under its number, so ten figures fit one row
+        has("el.classList.toggle('ul', String(u || '').length > 5);");
+        has(".etile.ul .u { display: block;");
     }
 
     #[test]
@@ -1844,7 +1924,7 @@ mod tests {
         has("'connected ' + dur(en.connected_s)"); gone("front-end up");
         has("'MAX CONTEXT'"); gone("'longest per request'"); gone("extend on"); gone("'CAPACITY'");
         has("'LOSSY RE-ROUTE'"); has("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
-        has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the MAX CONTEXT tile's checkbox, labelled by the start window
+        has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the header's switch, labelled by the start window
         has("long ${il.reading === 1 ? 'prompt' : 'prompts'} · "); gone("being processed ·");
         has("'CONVERSATIONS'"); has("saved to SSD"); gone("on SSD only");
         gone("'SSD READ-BACKS'"); gone("'RESTORES'");
@@ -1863,16 +1943,18 @@ mod tests {
     }
 
     #[test]
-    fn one_gap_between_the_boxes_and_a_lines_box_without_a_title() {
+    fn the_boards_parts_have_room_between_them_and_lines_has_its_title() {
         let page = include_str!("dashboard.html");
-        // one 6 px gap: around the board, between its boxes and between the two plots; the empty STORE row is gone
-        assert!(page.contains("main#view { max-width: 1900px; padding: 6px; gap: 6px; }"));
-        assert!(page.contains("\"engine engine\" \"lines plots\" \"health health\" \"reading fans\"; gap: 6px;"));
-        assert!(page.contains(".plots { grid-area: plots; display: flex; flex-direction: column; gap: 6px;"));
+        // the board's places; the empty STORE row is gone
+        assert!(page.contains("\"engine engine\" \"lines plots\" \"health health\" \"reading fans\";"));
         assert!(!page.contains("\"store store\"") && !page.contains("\"engine\" \"store\""), "no empty store row");
-        // the rows of LINES sit 2 px apart, and its title is removed
-        assert!(page.contains(".lgrid { display: flex; flex-direction: column; gap: 2px; }"));
-        assert!(page.contains("b.el.querySelector('.bhead').remove();"));
+        // whitespace instead of boxes: the parts 34 px apart down the page and 56 px across, the page as wide as a 1920 screen
+        assert!(page.contains(".board { gap: 34px 56px; }"));
+        assert!(page.contains("main#view { max-width: 1920px; padding: 28px clamp(16px, 2vw, 40px) 64px; }"));
+        assert!(page.contains(".box { background: transparent; border: 0; padding: 0;"));
+        // LINES keeps its title, with its counts on the right
+        assert!(!page.contains("b.el.querySelector('.bhead').remove();"));
+        assert!(page_function("linesBox").contains("setText(b.right, "));
     }
 
     #[test]
@@ -2356,7 +2438,9 @@ mod tests {
     #[test]
     fn the_cache_chart_draws_its_three_lines_and_its_bars_with_the_designs_colours_and_never_a_zero_for_no_data() {
         let page = include_str!("dashboard.html");
-        for c in ["#3aa888", "#3f7fc4", "#c8782c", "#5a6165"] { assert!(page.contains(c), "series colour {c}"); }
+        // each look's series colours, read by the chart through its variables
+        for c in ["--c-engram: #1f8a68; --c-memory: #2a6db8; --c-ssd: #c0701a; --c-computed: #8f877b;", "--c-engram: #3aa888; --c-memory: #3f7fc4; --c-ssd: #c8782c; --c-computed: #5a6165;"] { assert!(page.contains(c), "series colours {c}"); }
+        assert!(page_function("cacheChart").contains("const COLOR = { engram: 'var(--c-engram)', memory: 'var(--c-memory)', ssd: 'var(--c-ssd)', computed: 'var(--c-computed)', fill: 'var(--c-fill)' };"));
         let f = page_function("cacheChart");
         assert!(f.contains("'in memory %'") && f.contains("'from SSD %'") && f.contains("'Engram %'"));
         // a null point breaks the line; a lone point is a dot; the bars are faint and sit behind the lines
@@ -2694,7 +2778,7 @@ mod tests {
         let page = include_str!("dashboard.html");
         let f = page_function("cacheChart");
         // its own colour (the next hue of the page's order, validated) and its own look: a dashed step, never one of the running lines' smooth strokes
-        assert!(f.contains("fill: '#c4508f'") && page.contains("#c4508f"));
+        assert!(f.contains("fill: 'var(--c-fill)'") && page.contains("--c-fill: #d86ea0;") && page.contains("--c-fill: #c4508f;"));
         assert!(f.contains("fillLine.setAttribute('stroke-dasharray', '5 3')") && f.contains("stepPath(run)"), "dashed and stepped");
         // the same left scale as the lines: a fill of 100 % is the plot's top, never the bars' token scale
         assert!(f.contains("vals.forEach((p, i) => { if (p == null) { flush(); return; } run.push([frac(i, vals.length) * 600, plotY(p / 100)]); });"));
@@ -2705,7 +2789,8 @@ mod tests {
         assert!(f.contains("[COLOR.memory, COLOR.ssd, COLOR.engram, COLOR.fill]") && f.contains("cacheRows(state.run[i], state.pts[i], state.fill[i], state.lastAt[i])"));
         assert!(f.contains("const fill = cacheFill(body.points).slice(-CACHE_WIN);"), "the level of each point drawn, from the series' points");
         assert!(page_function("cacheRows").contains("`context cache ${pc(fill.pct)} · ${gib(fill.taken)} of ${gib(fill.total)} GiB`"));
-        // the colour is checked with the data-viz validator in the report (dark, the plot's surface); here: it is not one of the other series' colours
-        for other in ["#3aa888", "#3f7fc4", "#c8782c", "#5a6165"] { assert_ne!(other, "#c4508f"); }
+        // the four colours pass the data-viz validator on the paper (#f2eee6) but for this one's contrast (2.7:1), which its legend
+        // key and its dash answer; here: it is not one of the other series' colours
+        for other in ["#1f8a68", "#2a6db8", "#c0701a", "#8f877b"] { assert_ne!(other, "#d86ea0"); }
     }
 }

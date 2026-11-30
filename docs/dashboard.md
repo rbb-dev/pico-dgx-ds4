@@ -8,11 +8,19 @@ ENGINE SETTINGS (interleaved prefill's settings, [interleave.md](interleave.md),
 expiry, which it can change) sits beside COOLING AND CLOCK, there with `--fan-tool`: the fan profile and GPU clock limit of the Sparks, which it
 can change ([below](#the-fans)). The header shows the decode and prefill rates, the LOSSY RE-ROUTE switch (the expert re-route,
 which is lossy: faster with several users, a reply then depends on who shares its steps; it applies when no request is in flight,
-and "Applies when engine is idle" shows under it until then, [batching.md](batching.md#the-lossy-expert-re-route)) and the served
-models. The MAX CONTEXT tile holds the "Allow 4M context" box (the window the engine started with: whether a conversation may grow
-past 1,048,576 tokens; `status.engine.max_context`). The served names: `{name}`
+and "Applies when engine is idle" shows under it until then, [batching.md](batching.md#the-lossy-expert-re-route)), beside it the
+ALLOW 4M CONTEXT switch (its label names the window the engine started with, so it may read ALLOW 2M CONTEXT; `status.engine.max_context`: whether a conversation may
+grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), and the served models. The served names: `{name}`
 runs on the plain weights path and `{name}-ablit` on the abliterated one, by name only
 ([protocol.md](protocol.md#the-ablit-flag)).
+
+**Two looks.** LIGHT (the default) is paper and ink: serif headings and large figures, monospace for the rest, thin rules in place of boxes, and colour
+only where it means something (purple for a prompt being processed, amber and red for warnings and heat, the cache chart's series);
+temperatures are ink under 80 °C, amber from 80 and red from 90. DARK is the earlier dark board, with its temperature colour scale.
+The LIGHT / DARK buttons beside SIGN OUT switch at once; the browser keeps the choice (localStorage). LIGHT's fonts (Newsreader 500 and 600, by The Newsreader Project Authors, and
+IBM Plex Mono 400, 500 and 600, by IBM Corp.; Latin subsets, SIL Open Font License 1.1, in `frontend/src/fonts/` with their licences;
+DARK keeps the system's monospace font) are served by dsfront at
+`/dashboard/fonts/NAME.woff2`, with only the Host check, like the page: the page asks no other site for anything.
 
 **Sign-in.** The routes below take the front-end's API key (`--api-key-file`), as `/v1` does: `Authorization: Bearer
 KEY`, compared in constant time; without it they answer 401. The page itself loads without the key and asks for it
@@ -71,7 +79,7 @@ and polls no sampler.
   that did not end in an error, newest first; `ttft_s = (queue_us + prefill_us) / 1e6` from `DONE`.
 - Series: 90 buckets of 10 s with the mean and peak of the once-a-second readings; `step` is rounded to a
   multiple of 10 s; a point with no reading is null; `last_ms` is the end of the newest bucket.
-- `status.interleave`: the same object as `GET settings`, with `ssd_gib` (the disk tier's current size), `keep_days`, `extend` (true or false), `engram_mib` (the Engram cache's size now), `lossy` (the re-route asked for) and `lossy_pending` (true while it waits to be applied) (the ENGINE SETTINGS box, the header's switch and the MAX CONTEXT tile's box read it with the status).
+- `status.interleave`: the same object as `GET settings`, with `ssd_gib` (the disk tier's current size), `keep_days`, `extend` (true or false), `engram_mib` (the Engram cache's size now), `lossy` (the re-route asked for) and `lossy_pending` (true while it waits to be applied) (the ENGINE SETTINGS box, and the header's two switches read it with the status).
 - `status.engram` (null from an engine that sends no Engram fields): `{cache_bytes, size_mib, groups, pending_mib (the size a change under way goes to, 0 none), lookups, hits, hit_rate_1m (hits over lookups in the last 60 s of STATS, null without lookups), evictions, lend_ok, lend_failed, owed_groups, huge_pct}`; `status.sessions.pool.image_numbers` is the chunks the running requests' images hold. The ENGRAM CACHE tile of the ENGINE strip reads them.
 - `status.node_health`: `{ranks: [sample + {rank, age_ms, at_ms}], zone_names}`, one entry per `--node-stats`
   address in order; a rank whose sampler has not answered is `{rank, age_ms: null, at_ms: null}`. `age_ms` is the
@@ -89,7 +97,7 @@ engine's Sparks together (`ranks`):
 | FIRST TOKEN | the median time to first token of the `recent` requests and the slowest; they start over when the front-end restarts |
 | GENERATED | every token generated since the front-end started, thinking included, a running request's counted as they arrive; shown with K, M, B and T (`status.health.live.generated_tokens`) |
 | CONTEXT CACHE | the chunks taken of the whole store (held by anything: conversations and their bookmarks, the images of running requests, the lines' own chunks, the split cache's pieces), and the tokens they hold of the tokens the pool holds |
-| MAX CONTEXT | the longest context one request may use now; it follows Extend context |
+| MAX CONTEXT | the longest context one request may use now; it follows the header's ALLOW 4M CONTEXT switch |
 | CONVERSATIONS | conversations whose cache is in the pool (running, or waiting for their next turn), and those with a piece only on the SSD cache |
 | SHARED PREFIXES | the memory kept once for the beginnings conversations share, and how many share one |
 | ENGRAM CACHE | the Engram row cache's size on each Spark, the groups it borrows from the store, and its hit rate over the last minute (`status.engram`) |

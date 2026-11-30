@@ -1,12 +1,15 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="light dark">
 <title>Dashboard</title>
 <link rel="icon" href="data:,">
 <style>
+/* Two looks, chosen in the header and kept in the browser: light (the default, html.light: paper and ink, the rules at the end of
+   this sheet) and dark (no class: the rules as they stand). The colours the script paints are the --c-, --ph-, --grid, --held and
+   --goal variables, so a switch repaints at once. */
 :root {
   color-scheme: dark;
   --bg: #0b0d0e; --head: #0e1011; --panel: #101314; --well: #0d1011; --raise: #1a1f22; --raise2: #1f262a;
@@ -18,6 +21,29 @@
   --focus: #ffd866;
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --sans: 'IBM Plex Sans', system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --grid0: #2a3033; --grid: #1a1e1f; --held: #e0a33e; --goal: #e0a33e;
+  --c-dec: #e8eaec; --c-pre: #9d8bd0;
+  --c-engram: #3aa888; --c-memory: #3f7fc4; --c-ssd: #c8782c; --c-computed: #5a6165; --c-fill: #c4508f;
+  --ph-dec: #e8eaec; --ph-pre: #9d8bd0; --ph-queued: #e0a33e; --ph-idle: #5a6165;
+}
+:root.light {
+  color-scheme: light;
+  /* paper and ink; the greys are each 4.5:1 or more on the paper */
+  --bg: #f2eee6; --head: #f2eee6; --panel: transparent; --well: #ebe6dc; --raise: #e7e1d6; --raise2: #ddd6c9;
+  --line: #ddd6c9; --line2: #c9c1b2; --rule: #161514; --ink: #161514; --hair: #e6e0d4;
+  --t1: #161514; --t2: #161514; --t3: #3d3a35; --t4: #5e5a52; --t5: #6b655d;
+  --link: #3d3a35; --ok: #2e7d5b; --ok-dot: #2e7d5b; --ok-line: #2e7d5b; --ok-bg: transparent;
+  --warn: #96560a; --warn-dot: #96560a; --warn-bg: #f3e6cf; --bad: #b3261e; --bad-dot: #b3261e;
+  --weights: #3d3a35; --work: #3d3a35; --kv: #3d3a35; --prompt: #5446c0; --gen: #161514;
+  --focus: #5446c0;
+  --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --serif: 'Newsreader', Georgia, 'Times New Roman', serif;
+  --grid0: #161514; --grid: #e4ded2; --held: #96560a; --goal: #96560a;
+  --c-dec: #161514; --c-pre: #5446c0;
+  /* the cache chart's four series pass the data-viz validator on the paper but for --c-fill's contrast (2.7:1), which its key and dash answer */
+  --c-engram: #1f8a68; --c-memory: #2a6db8; --c-ssd: #c0701a; --c-computed: #8f877b; --c-fill: #d86ea0;
+  --ph-dec: #161514; --ph-pre: #5446c0; --ph-queued: #96560a; --ph-idle: #6b655d;
 }
 * { box-sizing: border-box; }
 html { background: var(--bg); }
@@ -276,6 +302,117 @@ button.signout { font-family: var(--mono); font-size: 11px; letter-spacing: .08e
 .settings .note.bad { color: var(--bad); }
 .settings .note.warn, .settings .v.warn { color: var(--warn, #e0a33e); }
 .settings select optgroup { color: var(--t4); }
+
+/* ---- the look: paper and ink, serif headings over monospace figures, thin rules in place of boxes; colour only where it means
+   something (purple: a prompt being processed; amber and red: a warning or heat; the chart series). Written over the rules above. */
+.light body { font: 13px/1.4 var(--mono); }
+.light main#view { max-width: 1920px; padding: 28px clamp(16px, 2vw, 40px) 64px; }
+.light .board { gap: 34px 56px; }
+.light .plots { gap: 0; }
+.light .box { background: transparent; border: 0; padding: 0; gap: 12px; }
+.light .bhead { padding-bottom: 10px; border-bottom: 1px solid var(--ink); }
+.light .bt { display: inline-block; font-family: var(--serif); font-size: 30px; font-weight: 600; line-height: 1.1; letter-spacing: 0; color: var(--ink); text-transform: lowercase; }
+.light .bt::first-letter { text-transform: uppercase; }
+.light .bsub, .light .bright { font-size: 12px; color: var(--t4); }
+/* a head's note wraps under its title on a narrow screen, never past the edge */
+.light .bhead { flex-wrap: wrap; }
+.light .bright { white-space: normal; text-align: right; }
+.light .bar.blind { background: #f6e3e0; }
+/* the header: the name, the two rates, then the switches, the engine and the names served, over a 2 px rule */
+.light .top { background: var(--bg); border-bottom: 0; padding: 0 clamp(16px, 2vw, 40px); }
+.light .top > div { max-width: calc(1920px - 2 * clamp(16px, 2vw, 40px)); padding: 28px 0 18px; gap: 16px 36px; align-items: end; border-bottom: 2px solid var(--ink); }
+@media (min-width: 960px) { .light .top > div { grid-template-columns: auto 1fr auto; } }
+.light .brand { align-items: baseline; gap: 6px 18px; }
+.light .word { font-family: var(--serif); font-size: 58px; font-weight: 600; line-height: 0.9; letter-spacing: -0.02em; color: var(--ink); text-transform: lowercase; }
+.light button.signout { margin-left: 0; min-height: 44px; padding: 0 4px; background: transparent; border: 0; color: var(--ink); font-size: 12px; letter-spacing: 0; text-transform: lowercase; text-decoration: underline; text-underline-offset: 3px; }
+.light .rates { justify-content: flex-end; gap: 12px 34px; }
+.light .rtile { align-items: flex-start; min-width: 200px; gap: 4px; }
+.light .rtile .k { font-size: 10px; letter-spacing: .14em; }
+.light .rtile.dec .k { color: var(--t4); }
+.light .rtile.pre .k { color: #5446c0; }
+.light .rtile .rv { font-family: var(--serif); font-size: 46px; font-weight: 500; line-height: .95; color: var(--ink); font-variant-numeric: lining-nums tabular-nums; }
+.light .rtile .ru { font-family: var(--mono); font-size: 12px; color: var(--t4); }
+.light .tiles { gap: 8px 0; align-items: flex-end; }
+.light .htile { padding: 0 0 0 28px; border-left: 0; gap: 2px; justify-content: flex-end; }
+.light .htile[data-tile="lossy"] { border-left: 1px solid var(--ink); }
+.light .htile .k { font-size: 10px; letter-spacing: .14em; color: var(--t4); text-transform: uppercase; }
+.light .htile .v, .light .htile[data-tile="served"] .v, .light .htile[data-tile="lossy"] .v { color: var(--ink); font-size: 15px; font-weight: 500; }
+.light .htile .q { font-size: 11px; color: var(--t4); }
+.light .htile.warm .v { color: var(--warn); } .light .htile.bad .v { color: var(--bad); }
+.light .htile[data-tile="engine"] .k::after { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 8px; vertical-align: 1px; background: var(--ok); }
+.light .htile.bad[data-tile="engine"] .k::after { background: var(--bad); }
+/* a header switch: a slider and on / off, the whole of it one target */
+.light .htile label.swl { display: inline-flex; align-items: center; gap: 10px; min-height: 32px; cursor: pointer; }
+.light .htile .v input[type="checkbox"] { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 40px; height: 22px; margin: 0; border: 1.5px solid var(--ink); border-radius: 11px; background: transparent; cursor: pointer; }
+.light .htile .v input[type="checkbox"]::before { content: ''; position: absolute; top: 2.5px; left: 2.5px; width: 14px; height: 14px; border-radius: 7px; background: var(--ink); transition: left .15s ease; }
+.light .htile .v input[type="checkbox"]:checked { background: var(--ink); }
+.light .htile .v input[type="checkbox"]:checked::before { left: 20.5px; background: var(--bg); }
+.light .htile .v input[type="checkbox"]:disabled { opacity: .5; cursor: default; }
+/* the ENGINE figures: one row of ten at full width, a long unit under its number; thin rules between them */
+.light [data-box="engine"] { padding: 0 0 18px; border-bottom: 1px solid var(--ink); overflow: visible; }
+.light .strip { margin: 0; row-gap: 18px; }
+/* each figure as tall as its tallest form (the label, the number, three lines under it), so a note that wraps or unwraps as its
+   numbers change never moves the board below */
+.light .etile { padding: 0 12px; border: 0; border-left: 1px solid var(--line); gap: 0; min-height: 96px; }
+.light .etile:first-child { border-left: 0; padding-left: 0; }
+@container (max-width: 1440px) { .light .etile:nth-child(5n+1) { border-left: 0; padding-left: 0; } }
+@container (max-width: 640px) { .light .etile { border-left: 0; padding-left: 0; } .light .etile:nth-child(2n) { border-left: 1px solid var(--line); padding-left: 12px; } }
+.light .etile .k { font-size: 10px; letter-spacing: .12em; color: var(--t4); text-transform: uppercase; }
+.light .etile .v { margin-top: 8px; font-size: 20px; color: var(--ink); }
+.light .etile .u { margin-left: 4px; font-size: 12px; color: var(--t4); }
+.light .etile.ul .u { display: block; margin: 4px 0 0; font-size: 10.5px; font-weight: 400; color: var(--t5); white-space: normal; }
+.light .etile .q { margin-top: 2px; font-size: 10.5px; line-height: 1.45; color: var(--t5); }
+/* LINES */
+.light .lgrid { gap: 0; }
+.light .lrow { min-height: 21px; font-size: 12px; color: var(--ink); border-bottom: 1px solid var(--hair); }
+.light .lrow > span:first-child { color: var(--t5); }
+.light .lrow > span:nth-child(2) { font-size: 11px; font-weight: 600; }
+.light .lrow.lhead { min-height: 0; padding: 10px 0 8px; font-size: 10px; color: var(--t4); border-bottom-color: var(--line); }
+.light .lrow.idle { color: var(--t5); }
+.light .stg { height: 9px; background: #e7e1d6; }
+.light .lrow.idle .stg { background: #ece7de; }
+.light .stg .pre { background: #c9c3ea; } .light .stg .dec { background: var(--ink); }
+.light .lrow.filling .stg .pre { background: #5446c0; }
+/* NODE HEALTH */
+.light .ntab { font-size: 12.5px; }
+.light .ntab th, .light .ntab td { border-bottom: 1px solid var(--hair); }
+.light .ntab thead .grp th { padding-top: 14px; padding-bottom: 5px; font-size: 10px; letter-spacing: .14em; color: var(--t4); border-bottom: 1px solid var(--ink); }
+.light .ntab thead .col th { font-size: 10px; color: var(--t4); border-bottom: 1px solid var(--line); }
+.light .ntab tbody td { padding-top: 9px; padding-bottom: 8px; }
+.light [data-box="health"] { padding: 0; gap: 0; }
+.light .nn { display: inline-block; font-family: var(--serif); font-size: 19px; font-weight: 500; letter-spacing: 0; color: var(--ink); text-transform: lowercase; }
+.light .nn::first-letter { text-transform: uppercase; }
+.light .age { color: var(--bad); }
+/* the plots */
+.light .plots > .plotbox { padding: 0; gap: 18px; }
+.light .plots .phead { height: auto; min-height: 15px; align-items: baseline; }
+.light .pl { font-size: 12px; letter-spacing: 0; color: var(--ink); text-transform: lowercase; }
+.light .gutter, .light .rgutter { font-size: 10px; color: var(--t5); }
+.light .plot { background: transparent; }
+.light .plot .hair { background: var(--t3); }
+.light .plot .tip { background: var(--bg); border: 1px solid var(--ink); color: var(--ink); max-width: calc(100% - 2px); white-space: normal; box-sizing: border-box; }
+.light .legend { font-size: 10.5px; color: var(--t3); }
+.light .xlab { font-size: 10px; color: var(--t5); }
+/* the settings: underlined fields */
+.light .settings { gap: 20px 28px; }
+.light .settings .k { font-size: 10px; letter-spacing: .14em; color: var(--t4); }
+.light .settings select { appearance: none; -webkit-appearance: none; width: 100%; min-height: 40px; padding: 6px 22px 6px 0; border: 0; border-bottom: 1px solid var(--ink); border-radius: 0; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0h10L5 6z' fill='%23161514'/%3E%3C/svg%3E") no-repeat right 2px center; font-size: 15px; color: var(--ink); }
+.light .settings select:disabled { opacity: .5; }
+/* sign-in */
+.light .signin { background: rgba(242, 238, 230, .96); }
+.light .signin form { background: var(--bg); border: 1px solid var(--ink); }
+.light .signin .t { font-family: var(--serif); font-size: 26px; letter-spacing: 0; text-transform: lowercase; color: var(--ink); }
+.light .signin input { background: transparent; border: 0; border-bottom: 1px solid var(--ink); }
+.light .signin button { background: var(--ink); color: var(--bg); border: 0; padding: 8px 12px; }
+/* a header label is capitals in both looks (the context switch's label is written with its window) */
+.htile .k { text-transform: uppercase; }
+/* the dark look as it was: LINES and the plots carry no title */
+:root:not(.light) [data-box="lines"] > .bhead, :root:not(.light) [data-box="plots"] > .bhead { display: none; }
+/* the look's switch beside sign out: the look in use is underlined */
+.looks { display: inline-flex; gap: 2px; align-items: center; }
+.looks button { min-height: 32px; padding: 0 6px; background: transparent; border: 0; font-family: var(--mono); font-size: 11px; letter-spacing: .08em; color: var(--t4); }
+.looks button[aria-pressed="true"] { color: var(--t1); text-decoration: underline; text-underline-offset: 3px; }
+.light .looks button { font-size: 12px; letter-spacing: 0; text-transform: lowercase; }
 </style>
 </head>
 <body>
@@ -397,7 +534,7 @@ function plotShell(label, tip, aria, opts) {
   const gutter = h('div', { class: 'gutter', title: tip || null }, ...g);
   const rgutter = h('div', { class: 'rgutter', 'aria-hidden': 'true' }, ...rg);
   const plotSvg = svg('svg', { 'aria-hidden': 'true', viewBox: '0 0 600 100', preserveAspectRatio: 'none' });
-  for (const f of [0, 0.5, 1]) plotSvg.append(svg('line', { x1: '0', x2: '600', y1: String(plotY(f)), y2: String(plotY(f)), stroke: f === 0 ? '#2a3033' : '#1a1e1f', 'stroke-width': '1', 'vector-effect': 'non-scaling-stroke' }));  // solid hairlines: a dashed grid reads as a threshold
+  for (const f of [0, 0.5, 1]) plotSvg.append(svg('line', { x1: '0', x2: '600', y1: String(plotY(f)), y2: String(plotY(f)), style: `stroke: var(${f === 0 ? '--grid0' : '--grid'})`, 'stroke-width': '1', 'vector-effect': 'non-scaling-stroke' }));  // solid hairlines: a dashed grid reads as a threshold
   const hair = h('div', { class: 'hair', 'aria-hidden': 'true', hidden: true });
   const tipBox = h('div', { class: 'tip', 'aria-hidden': 'true', hidden: true });
   const plot = h('div', { class: 'plot', role: 'img', 'aria-label': aria }, plotSvg, hair, tipBox);
@@ -426,9 +563,10 @@ function xlabels(xlab, t0, stepMs, n) {
 }
 function chart(label, tip, color, unit, name) {
   const s = plotShell(label, tip, label);
-  const area = svg('path', { fill: color, 'fill-opacity': '0.10', stroke: 'none' });
-  const line = svg('path', { fill: 'none', stroke: color, 'stroke-width': '2', 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' });
-  const goalLine = svg('line', { x1: '0', x2: '600', y1: '-10', y2: '-10', stroke: '#e0a33e', 'stroke-width': '1.2', 'stroke-dasharray': '6 4', 'vector-effect': 'non-scaling-stroke' });
+  // the colours are the look's variables, set as style (an SVG attribute cannot read a variable)
+  const area = svg('path', { style: `fill: ${color}`, 'fill-opacity': '0.10', stroke: 'none' });
+  const line = svg('path', { fill: 'none', style: `stroke: ${color}`, 'stroke-width': '2', 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' });
+  const goalLine = svg('line', { x1: '0', x2: '600', y1: '-10', y2: '-10', style: 'stroke: var(--goal)', 'stroke-width': '1.2', 'stroke-dasharray': '6 4', 'vector-effect': 'non-scaling-stroke' });
   s.plotSvg.append(area, line, goalLine);
   const dot = h('div', { class: 'dot', 'aria-hidden': 'true', hidden: true });
   dot.style.background = color;
@@ -558,7 +696,7 @@ function cacheRows(run, p, fill, lastAt) {
   return rows;
 }
 function cacheChart() {
-  const COLOR = { engram: '#3aa888', memory: '#3f7fc4', ssd: '#c8782c', computed: '#5a6165', fill: '#c4508f' };
+  const COLOR = { engram: 'var(--c-engram)', memory: 'var(--c-memory)', ssd: 'var(--c-ssd)', computed: 'var(--c-computed)', fill: 'var(--c-fill)' };
   const key = (c, text) => h('span', null, h('i', { style: `background: ${c}` }), text);
   const barKey = h('span', null, ...[COLOR.memory, COLOR.ssd, COLOR.computed].map((c, i) => h('i', { style: `width: 3px; height: 8px; margin-right: ${i === 2 ? 4 : 0}px; opacity: .6; background: ${c}` })), 'prompt tok (right)');
   const fillKey = h('span', null, h('i', { style: `background: repeating-linear-gradient(90deg, ${COLOR.fill} 0 3px, transparent 3px 5px)` }), 'context cache full %');
@@ -566,7 +704,7 @@ function cacheChart() {
   const tip = 'Lines (left scale, per cent): the share of the prompt tokens that were already in memory, the share read back from the SSDs, and the Engram cache\'s rows found, each over the last 15 minutes of requests (a quiet time changes nothing, so they hold still until a request arrives). The stepped dashed line is the context cache\'s fill, per cent of its pool, the CONTEXT CACHE tile\'s figure, a level and not a rate. Faint bars (right scale, tokens): the prompt tokens that arrived in each 10 seconds, split into memory (blue), SSD (orange) and computed (grey). A bucket with no prompt has no bar. Times are local time.';
   const s = plotShell('CACHE', tip, 'CACHE', { foot: true, legend, right: true });
   setText(s.g[0], '100'); setText(s.g[1], '50');
-  const mk = (stroke, w) => svg('path', { fill: 'none', stroke, 'stroke-width': w, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' });
+  const mk = (stroke, w) => svg('path', { fill: 'none', style: `stroke: ${stroke}`, 'stroke-width': w, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' });
   const bars = svg('g', { 'fill-opacity': '0.35' });
   const engLine = mk(COLOR.engram, '2'), engDots = mk(COLOR.engram, '5'), memLine = mk(COLOR.memory, '2'), memDots = mk(COLOR.memory, '5');
   const ssdLine = mk(COLOR.ssd, '2'), ssdDots = mk(COLOR.ssd, '5');
@@ -644,7 +782,7 @@ function cacheChart() {
         const stack = barStack(p);
         if (!stack.length) return;
         const x0 = Math.max(0, frac(i, n) * 600 - slot / 2 + px / 2), x1 = Math.min(600, frac(i, n) * 600 + slot / 2 - px / 2);
-        const rect = (c, from, to) => bars.append(svg('rect', { x: x0.toFixed(2), width: Math.max(0.5, x1 - x0).toFixed(2), y: to.toFixed(2), height: (from - to).toFixed(2), fill: c }));
+        const rect = (c, from, to) => bars.append(svg('rect', { x: x0.toFixed(2), width: Math.max(0.5, x1 - x0).toFixed(2), y: to.toFixed(2), height: (from - to).toFixed(2), style: `fill: ${c}` }));
         const all = stack[stack.length - 1].to;
         if (base - plotY(all / top) < minH) rect(COLOR[stack.reduce((a, b) => (b.to - b.from > a.to - a.from ? b : a)).k], base, base - minH);
         else for (const part of stack) rect(COLOR[part.k], plotY(part.from / top), plotY(part.to / top));
@@ -656,13 +794,16 @@ function cacheChart() {
   });
 }
 
-// ---- temperatures: one fixed colour scale, green at 45 °C or under through yellow (65) and orange (80) to bright red at 90 and over.
-// The ACPI zones' critical trip is 104 °C (said on the Hot column only). A reading the host did not give has no colour.
+// ---- temperatures. The light look: ink under 80 °C, amber from 80, red from 90 (colour only where it warns). The dark look: one
+// colour scale, green at 45 °C or under through yellow (65) and orange (80) to bright red at 90 and over. The ACPI zones' critical
+// trip is 104 °C (said on the Hot column only). A reading the host did not give has no colour.
+const TEMP_AMBER_C = 80, TEMP_RED_C = 90;
 const TEMP_STOPS = [[45, [78, 201, 160]], [65, [230, 194, 122]], [80, [232, 135, 58]], [90, [255, 59, 48]]];
 const TEMP_TRIP_C = 104;
 function tempColor(c) {
   if (none(c)) return '';
   const x = Number(c);
+  if (document.documentElement.classList.contains('light')) return x >= TEMP_RED_C ? '#b3261e' : x >= TEMP_AMBER_C ? '#96560a' : '';
   if (x <= TEMP_STOPS[0][0]) return `rgb(${TEMP_STOPS[0][1].join(',')})`;
   for (let i = 1; i < TEMP_STOPS.length; i++) {
     if (x <= TEMP_STOPS[i][0]) {
@@ -678,7 +819,7 @@ const CLOCK_REASONS = { applications_clocks_setting: 'a clock limit is set', sw_
   sync_boost: 'sync boost', sw_thermal_slowdown: 'software thermal slowdown', hw_thermal_slowdown: 'hardware thermal slowdown',
   hw_power_brake_slowdown: 'hardware power brake', display_clock_setting: 'display clock setting' };
 const SPACE_TIP = `Free space of this Spark's / file system (free to a user) of its total, in TB (as the sampler reports it).`;
-const TEMP_TIP = `Colour: green at 45 °C or under, yellow near 65, orange near 80, bright red at 90 and over.`;
+const TEMP_TIP = `Colour: amber from 80 °C, red from 90 (the dark look: a scale from green at 45 °C or under to bright red at 90).`;
 
 // ---- NODE HEALTH: one table row a Spark, its figures in groups of columns with the units in the column heads. Each rank's sampler
 // answers the front-end's poll; a row shows the last answer and, when it is late, its age. A figure the host did not give reads -,
@@ -775,7 +916,7 @@ function nodeRow(rank) {
       paintTemp(td.tg, gpu.temp_c); paintTemp(td.tn, nv.temp_c);
       setText(td.gb, f0(gpu.util_pct));
       setText(td.gc, gpuClockCell(gpu));
-      setColor(td.gc, heldDown(gpu) ? '#e0a33e' : '');
+      setColor(td.gc, heldDown(gpu) ? 'var(--held)' : '');
       setTip(td.gc, `The GPU's clock now, in MHz. The clock limit in force on this Spark is ${fan && fan.gpu_clock && fan.gpu_clock.limit ? whole.format(Number(fan.gpu_clock.limit)) + ' MHz' : 'not reported'} (set in COOLING AND CLOCK). The chip's own top clock is ${none(gpu.clock_max_mhz) ? 'not reported' : whole.format(Number(gpu.clock_max_mhz)) + ' MHz'}.` + (gpu.reasons && gpu.reasons.length ? `\nHeld down by: ${gpu.reasons.map((x) => CLOCK_REASONS[x] || x).join(', ')}` : '\nNo clock limit event is set.'));
       setText(td.gp, f1(gpu.power_w));
       setText(td.cl, f1(r.load1) + (r.cpus > 0 ? ' / ' + r.cpus : ''));
@@ -840,7 +981,6 @@ function linesBox() {
   const grid = h('div', { class: 'lgrid' });
   const headRow = h('div', { class: 'lrow lhead' }, COLS.map(([c, tip]) => h('span', { text: c, title: tip })));
   const b = box('lines', 'LINES', 'Every line the engine has, always shown: what each one is doing, its stage, its speed and its tokens. A request still queued has no line yet and is counted as waiting.', headRow, grid);
-  b.el.querySelector('.bhead').remove();  // no title and no count: the table says it (the waiting count is in the PHASE header's tip)
   const phaseTip = headRow.children[1].getAttribute('title');
   const rows = [];
   const mkRow = (i) => {
@@ -861,12 +1001,15 @@ function linesBox() {
       while (rows.length < n) { const r = mkRow(rows.length); rows.push(r); grid.append(r.el); }
       while (rows.length > n) rows.pop().el.remove();
       setTip(headRow.children[1], `${phaseTip} Now: ${none(max) ? used : `${used} of ${pl(max, 'line')}`} in use, ${waiting} waiting (a queued request has no line yet).`);
+      const nDec = inflight.filter((x) => x.state === 'decode').length, nFill = inflight.filter((x) => x.state === 'prefill').length;
+      setText(b.right, `${used} of ${whole.format(n)} busy · ${nDec} decoding · ${nFill} prefilling · ${waiting} queued`);
       rows.forEach((r, i) => {
         const x = inflight[i];
         const c = r.c;
         r.el.classList.toggle('idle', !x);
+        r.el.classList.toggle('filling', !!x && x.state === 'prefill');
         if (!x) {
-          setText(c[1], 'idle'); setColor(c[1], '#5a6165'); setWidth(r.pre, 0); setWidth(r.dec, 0);
+          setText(c[1], 'idle'); setColor(c[1], 'var(--ph-idle)'); setWidth(r.pre, 0); setWidth(r.dec, 0);
           for (const k of [3, 4, 5, 6, 7, 8, 9]) setText(c[k], '');
           return;
         }
@@ -874,7 +1017,7 @@ function linesBox() {
         const dec = x.state === 'decode';
         const filling = x.state === 'prefill';  // each request's own state: two long prompts can be processed at once
         setText(c[1], dec ? 'DECODE' : filling ? 'PREFILL' : 'QUEUED');
-        setColor(c[1], dec ? '#e8eaec' : filling ? '#9d8bd0' : '#e0a33e');
+        setColor(c[1], dec ? 'var(--ph-dec)' : filling ? 'var(--ph-pre)' : 'var(--ph-queued)');
         const ctx = Math.max(1, Number(x.prompt_tokens) + Number(x.generated_tokens));
         if (filling) { setWidth(r.pre, 100 * Number(x.computed) / Math.max(1, Number(x.to_compute))); setWidth(r.dec, 0); } else if (dec) { setWidth(r.pre, 100 * x.prompt_tokens / ctx); setWidth(r.dec, 100 * x.generated_tokens / ctx); } else { setWidth(r.pre, 0); setWidth(r.dec, 0); }
         setText(c[3], whole.format(x.prompt_tokens));
@@ -943,7 +1086,7 @@ function healthBox() {
 function etile(name, label, tip) {
   const val = h('span', { class: 'num', text: '-' }), unit = h('span', { class: 'u' }), qual = h('span', { class: 'q' });
   const el = h('div', { class: 'etile', 'data-tile': name, title: tip }, h('span', { class: 'k', text: label }), h('span', { class: 'v' }, val, unit), qual);
-  return { el, qual, val, unit, set(v, u, q, t) { setText(val, v); setText(unit, u || ''); setText(qual, q || ''); if (t) setTip(el, t); } };
+  return { el, qual, val, unit, set(v, u, q, t) { setText(val, v); setText(unit, u || ''); el.classList.toggle('ul', String(u || '').length > 5); setText(qual, q || ''); if (t) setTip(el, t); } };
 }
 function rateTiles() {
   const TIP = 'Time to first token (waiting in the queue, then processing the prompt): the median and the slowest of the finished requests the front-end remembers, any prompt length.';
@@ -971,17 +1114,7 @@ function rateTiles() {
 const tokFmt = (v) => posFmt(v) + ' tokens';
 function sessionsTiles() {
   const used = etile('kv', 'CONTEXT CACHE', 'The memory pool the conversations live in, on all the engine\'s Sparks together: the chunks taken of the whole pool, and the tokens they hold of the tokens the pool holds. Taken means held by anything: the conversations (kept and running) and their bookmarks, the images of the requests running now, the lines\' own chunks and the split cache\'s pieces.');
-  const cap = etile('capacity', 'MAX CONTEXT', 'The longest context one request may use now. The box lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Unticked: a 1M window; a longer prompt is refused and an output ends at 1M.');
-  // the switch past 1M (CONFIG extend), in the tile whose value it changes; sent at once, what the engine runs comes back in its status
-  const extBox = h('input', { type: 'checkbox', 'aria-label': 'Allow the longer context', disabled: true });
-  const extText = h('span', { text: 'Allow 4M context' });
-  cap.qual.replaceChildren(h('label', { class: 'tsw' }, extBox, extText));
-  extBox.addEventListener('change', async () => {
-    extBox.disabled = true;
-    const r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ extend: extBox.checked }) });
-    extBox.disabled = false;
-    if (!r.ok) setTip(cap.el, (r.body && r.body.error && r.body.error.message) || 'not set: HTTP ' + r.status);
-  });
+  const cap = etile('capacity', 'MAX CONTEXT', 'The longest context one request may use now. The header\'s switch past 1M lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output ends at 1M.');
   const ctx = etile('contexts', 'CONVERSATIONS', 'Conversations whose cache is in the pool (running, or waiting for their next turn, which then starts at once), and those with a piece only on the SSD cache (their next turn reads it back first).');
   const shared = etile('shared', 'SHARED PREFIXES', 'The memory the beginnings that conversations share take, kept once, and how many conversations share one.');
   const els = [used.el, cap.el, ctx.el, shared.el];
@@ -1004,12 +1137,7 @@ function sessionsTiles() {
         (poolStart ? `The pool is ${poolStart} GiB, taken when the engine started. ${gib(SPARKS * lent * gbytes)} GiB is lent out now (LENT OUT), so ${gib(SPARKS * pp.total * nb)} GiB is left for conversations; that total falls and rises as loans change. ` : '') +
         `${whole.format(pp.taken)} of the pool's ${whole.format(pp.total)} chunks a Spark are taken (${mib2.format(nb / 2 ** 20)} MiB each): ${gib(SPARKS * pp.taken * nb)} of ${gib(SPARKS * pp.total * nb)} GiB on the ${SPARKS} Sparks together, ${gib(SPARKS * pp.free * nb)} GiB free. ` +
         `They hold ${whole.format(tokTaken)} of the ${whole.format(Number(p.positions))} tokens the pool holds. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. Groups lent out (LENT OUT) are out of the pool. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.`);
-      setText(cap.val, posFmt(Number(ss.usable_window)));
-      setText(cap.unit, 'tokens');
-      const en = st.engine || {}, il = st.interleave, win = Number(en.max_context) || Number(ss.usable_window);
-      setText(extText, `Allow ${posFmt(win)} context`);
-      extBox.disabled = !il;
-      if (il && document.activeElement !== extBox) extBox.checked = il.extend === true;
+      cap.set(posFmt(Number(ss.usable_window)), 'tokens', '');
       const m = st.memory, nf = m ? Number(m.ids_file_sessions) : 0, ghosts = Number(sp.ghost_numbers) || 0;
       const lists = !m ? '' : ` Their token lists take ${one.format(Number(m.ids_host_bytes) / 2 ** 20)} MiB in the server on Spark 1` + (nf > 1 ? `; ${whole.format(nf)} conversations' token lists are in files` : nf === 1 ? '; one conversation\'s token list is in a file' : '') + '.';
       ctx.set(whole.format(kept), 'in memory', `${whole.format(Number(cv.on_disk))} saved to SSD`,
@@ -1178,7 +1306,7 @@ function settingsBox() {
     sels[key] = sel;
     return h('label', { class: check ? 'field check' : 'field', title: tip }, h('span', { class: 'k', text: label }), sel);
   }), note);
-  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, and the size of the Engram cache (the lossy re-route is a switch in the header; the context past 1M is the MAX CONTEXT tile\'s box). Changes apply at once and last until the engine restarts; its start flags set them again.', grid);
+  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, and the size of the Engram cache (the lossy re-route and the context past 1M are switches in the header). Changes apply at once and last until the engine restarts; its start flags set them again.', grid);
   function update(st) {
     const il = st && st.interleave;
     for (const [key, sel] of Object.entries(sels)) {
@@ -1287,14 +1415,18 @@ function fansBox() {
 
 function overview() {
   const lines = linesBox(), health = healthBox(), rate = rateTiles(), cachehits = cacheTile(), kv = sessionsTiles(), tier = tierTiles(), eg = engramTile(), store = storeTiles(), reading = settingsBox(), fans = fansBox();
-  const cd = chart('DECODE tok/s', 'Tokens a second the engine generates, all streams, the last 15 minutes. Fixed 10-second buckets: a bucket keeps its value as the window moves; hover for the bucket\'s average (idle seconds count as 0) and its best 3 s rate. Times are local time.', '#e8eaec', 'tok/s', 'decode_tps');
-  const cp = chart('PREFILL tok/s', 'Prompt tokens a second the engine processes, the last 15 minutes (sampled every second). Fixed 10-second buckets; hover for the bucket\'s average (idle seconds count as 0) and its best 3 s rate. Times are local time.', '#9d8bd0', 'tok/s', 'prefill_tps');
+  const cd = chart('DECODE tok/s', 'Tokens a second the engine generates, all streams, the last 15 minutes. Fixed 10-second buckets: a bucket keeps its value as the window moves; hover for the bucket\'s average (idle seconds count as 0) and its best 3 s rate. Times are local time.', 'var(--c-dec)', 'tok/s', 'decode_tps');
+  const cp = chart('PREFILL tok/s', 'Prompt tokens a second the engine processes, the last 15 minutes (sampled every second). Fixed 10-second buckets; hover for the bucket\'s average (idle seconds count as 0) and its best 3 s rate. Times are local time.', 'var(--c-pre)', 'tok/s', 'prefill_tps');
   const cc = cacheChart();
+  // the three plots in one box under one title (the light look shows it), the times they cover on its right
+  const plotsBox = h('section', { class: 'box plotbox', 'data-box': 'plots' }, cd.el, cp.el, cc.el);
+  const plotsSpan = h('span', { class: 'bright' });
+  plotsBox.prepend(h('div', { class: 'bhead' }, h('span', { class: 'bt', text: 'LAST 15 MINUTES', title: 'Decode, prefill and the cache over the last 15 minutes, in 10-second buckets. Times are local time.' }), plotsSpan));
   // the board: the ENGINE strip across the top, LINES beside DECODE over PREFILL, NODE HEALTH across, the settings box beside the fans box
   refs.main.append(h('div', { class: 'board' },
     h('section', { class: 'box', 'data-box': 'engine', 'aria-label': 'ENGINE' }, h('div', { class: 'strip' }, rate.els, cachehits.els, kv.by.kv, store.by.ten, kv.by.ctx, kv.by.shared, kv.by.cap, tier.by.ssd, eg.els)),
     lines.el,
-    h('div', { class: 'plots' }, h('section', { class: 'box plotbox', 'data-box': 'plots' }, cd.el, cp.el, cc.el)),
+    h('div', { class: 'plots' }, plotsBox),
     health.el,
     reading.el,
     fans.el));
@@ -1339,6 +1471,8 @@ function overview() {
     if (d.ok) cd.draw(d.body, at);
     if (p.ok) cp.draw(p.body, at);
     if (c.ok) cc.draw(c.body, at);
+    const xl = cc.el.querySelector('.xlab');
+    if (xl && xl.children.length) setText(plotsSpan, `${xl.firstChild.textContent} → ${xl.lastChild.textContent}`);
     fitGutters(cd.el.parentNode);
     S.chartsDrawn = true;
     if (names.has('ledger') && (!ledger || tick % 30 === 1)) {
@@ -1378,6 +1512,20 @@ function overview() {
 // ---- the page: the API key (asked once, kept in this browser), the first screen. One poll loop: the status and the requests every second, the series every five
 // seconds, the memory record every thirty (overview's refs.pull). The header names what is served.
 const base = location.pathname.replace(/\/+$/, '') + '/api/v1/';
+// the page's fonts, served by dsfront beside the page (no other site is asked): Newsreader for the headings and the large figures,
+// IBM Plex Mono for the rest; until they load, and if they do not, the fallbacks of --serif and --mono show
+const fontBase = location.pathname.replace(/\/+$/, '') + '/fonts/';
+for (const [family, file, weight] of [['Newsreader', 'newsreader-500', '500'], ['Newsreader', 'newsreader-600', '600'], ['IBM Plex Mono', 'plex-mono-400', '400'], ['IBM Plex Mono', 'plex-mono-500', '500'], ['IBM Plex Mono', 'plex-mono-600', '600']]) {
+  try { const f = new FontFace(family, `url(${fontBase}${file}.woff2)`, { weight, display: 'swap' }); document.fonts.add(f); f.load().catch(() => {}); } catch (e) { /* the fallbacks show */ }
+}
+// the look (light or dark), kept in this browser; the page starts light (html.light) so it never flashes the other look
+const LOOK_NAME = 'dsfront.dashboard.look';
+function setLook(look) {
+  document.documentElement.classList.toggle('light', look !== 'dark');
+  try { localStorage.setItem(LOOK_NAME, look); } catch (e) { /* this session only */ }
+  for (const b of document.querySelectorAll('.looks button')) b.setAttribute('aria-pressed', String(b.dataset.look === look));
+}
+try { if (localStorage.getItem(LOOK_NAME) === 'dark') document.documentElement.classList.remove('light'); } catch (e) { /* light */ }
 // the API key: asked once, kept in this browser until Sign out (no timeout); every request of the page carries it
 const KEY_NAME = 'dsfront.dashboard.key';
 let KEY = (() => { try { return localStorage.getItem(KEY_NAME) || ''; } catch (e) { return ''; } })();
@@ -1425,7 +1573,7 @@ function headSwitch(key, label, tip, note, notes) {
   const t = strip(label, tip);
   const box = h('input', { type: 'checkbox', 'aria-label': label, disabled: true });
   const word = h('span', { class: 'sw', text: '-' });
-  t.v.append(box, word);
+  t.v.append(h('label', { class: 'swl' }, box, word));
   word.style.display = 'inline-block';
   reserve(word, ['off', 'on', '-']);
   reserve(t.q, notes.concat(['Not reported']));
@@ -1449,17 +1597,23 @@ function headSwitch(key, label, tip, note, notes) {
     setTip(t.q, null);
     t.q.classList.toggle('warn', !!warn);
   }
-  return { el: t.el, update };
+  return { el: t.el, k: t.el.firstChild, update };
 }
+// the window the engine was started with (the switch past 1M opens it), else the window in use
+const startWindow = (st) => { const en = st.engine || {}; return Number(en.max_context) || Number((st.sessions || {}).usable_window) || 0; };
 function headerTiles() {
   const lossy = headSwitch('lossy', 'LOSSY RE-ROUTE', 'Faster with several users at once (16 users about 13 % more tokens a second): in a step shared by two or more users each keeps its own top 4 experts and takes its other 2 from those the step already reads, so a reply then depends on who else is being served (no longer the same bits alone and beside others). One user is never re-routed. Applied when no request is in flight.',
     (il) => il.lossy_pending ? ['Applies when engine is idle', true] : il.lossy ? ['Faster, not bit-exact', false] : ['Bit-exact output', false],
     ['Applies when engine is idle', 'Faster, not bit-exact', 'Bit-exact output']);
+  // the context past 1M (CONFIG extend), labelled by the window the engine was started with; sent at once, what the engine runs comes back in its status
+  const ext = headSwitch('extend', 'Allow 4M context', 'Lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output ends at 1M. Applied at once.',
+    (il, st) => [il.extend ? `Up to ${posFmt(startWindow(st))} tokens` : 'Up to 1M tokens', false],
+    ['Up to 4M tokens', 'Up to 2M tokens', 'Up to 1M tokens']);
   const eng = strip('ENGINE', 'Whether the front-end is connected to the engine (rank 0), and for how long it has been connected. The engine\'s own start time is not reported to the front-end.');
   reserve(eng.v, ['Not answering', 'Not connected', 'Serving']);
   reserve(eng.q, ['connected 23 h 59 min', 'not connected']);  // dur(): at most 11 characters ('23 h 59 min', '59 min 59 s')
   const names = strip('SERVED AS', 'The model names the API serves. A request naming the second one runs on the uncensored model; any other name runs on the standard one.');
-  const el = h('div', { class: 'tiles' }, lossy.el, eng.el, names.el);
+  const el = h('div', { class: 'tiles' }, lossy.el, ext.el, eng.el, names.el);
   // the engine's two rates, centre stage: token generation (decode) and prompt processing (prefill), tokens a second over the last 3 s
   const rate = (cls, label, tip) => {
     const v = h('span', { class: 'rv num', text: '0' });
@@ -1480,6 +1634,9 @@ function headerTiles() {
     setText(eng.v, S.fails > 0 ? 'Not answering' : en.connected === false ? 'Not connected' : 'Serving');
     setText(eng.q, none(en.connected_s) ? 'not connected' : 'connected ' + dur(en.connected_s));
     lossy.update(st.interleave || null, st);
+    const win = startWindow(st);
+    setText(ext.k, win ? `Allow ${posFmt(win)} context` : 'Allow 4M context');
+    ext.update(st.interleave || null, st);
     setText(names.v, st.model_name || '');
     const alias = st.ablit && st.ablit.alias;
     setText(names.q, alias || 'no second name');
@@ -1521,7 +1678,11 @@ refs.main = h('main', { id: 'view', tabindex: '-1' });
 const head = headerTiles();
 refs.head = head.update;
 const signout = h('button', { class: 'signout', text: 'SIGN OUT', title: 'Forget the API key in this browser', onclick: () => { keepKey(''); showSignIn('Signed out.'); } });
-app.append(h('header', { class: 'top' }, h('div', {}, h('div', { class: 'brand' }, h('span', { class: 'word', text: 'DSFRONT' }), signout), head.rates, head.el)), refs.blind, refs.main);
+const isLight = document.documentElement.classList.contains('light');
+const looks = h('span', { class: 'looks', role: 'group', 'aria-label': 'Look' },
+  h('button', { type: 'button', 'data-look': 'light', 'aria-pressed': String(isLight), text: 'LIGHT', title: 'Paper and ink', onclick: () => setLook('light') }),
+  h('button', { type: 'button', 'data-look': 'dark', 'aria-pressed': String(!isLight), text: 'DARK', title: 'The dark board', onclick: () => setLook('dark') }));
+app.append(h('header', { class: 'top' }, h('div', {}, h('div', { class: 'brand' }, h('span', { class: 'word', text: 'DSFRONT' }), signout, looks), head.rates, head.el)), refs.blind, refs.main);
 overview();
 poll();
 

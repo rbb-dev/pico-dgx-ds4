@@ -96,7 +96,7 @@ bookkeeping for each request runs once a step, after the next step is queued.
 
 **Contexts that grow to 4M on their own.** Each request runs in the smallest window that holds it: 1M, 2M or 4M tokens, with the
 matching YaRN factor. A conversation that outgrows its window is read again once at the next size and goes on, with the same
-output as a cold start, and a request is never refused for its length. The dashboard's "Extend context" switches growth past 1M
+output as a cold start, and a request is never refused for its length. The dashboard's ALLOW 4M CONTEXT switch turns growth past 1M
 on or off.
 - Settings: `--max-ctx` (served: 4,194,304), `--extend on|off` (on).
 - Measured, the served build, one cold prompt and then 256 tokens of output:
@@ -482,6 +482,11 @@ must be JSON, so another site's form cannot change them.
 **COOLING AND CLOCK.** One fan profile for all four Sparks, and each Spark's GPU clock limit at 2,400, 2,200, 2,000 or 1,800 MHz,
 never unlocked. Needs the external tool `dgx-fan-fleet` (`--fan-tool`).
 
+**Two looks.** LIGHT, paper and ink (the default: serif headings and large figures, monospace for the rest, thin rules, colour only where it means
+something), and DARK, the earlier board; the switch sits beside SIGN OUT and the browser keeps the choice. LIGHT's fonts (Newsreader, by The Newsreader Project Authors,
+and IBM Plex Mono, by IBM Corp.; SIL Open Font License 1.1) are served by dsfront itself, so the page asks no other site for anything. The switch past
+1M sits in the header beside LOSSY RE-ROUTE.
+
 ## Serving and operating
 
 **Runtime abliteration as a second model name.** The engine serves `NAME-ablit` beside `NAME` from the same weights: the published
@@ -523,7 +528,7 @@ steps) was read once at start and recorded into the step graphs. Its setting now
 when a step runs (`moe_routed` for 9 to 16 rows, `router_topk_oea` for the wide steps, which both wide bodies now launch: off, it
 computes `router_topk`'s selection row by row with the same `router_row`), so one set of graphs serves both. The dashboard's
 LOSSY RE-ROUTE switch in the header asks for it; the engine applies it when no request is in flight, one command to every rank,
-and shows "Applies when engine is idle" until then. The context past 1M is now the MAX CONTEXT tile's "Allow 4M context" box. Off as
+and shows "Applies when engine is idle" until then. The context past 1M became the MAX CONTEXT tile's "Allow 4M context" box (since moved to the header as ALLOW 4M CONTEXT). Off as
 served.
 [`docs/batching.md`](docs/batching.md#the-lossy-expert-re-route)
 - Setting: `CONFIG` `lossy` (the 16th field; the front-end now sends 16, fields 10 to 14 as -1); `STATS` `lossy` and `lossy_want`
