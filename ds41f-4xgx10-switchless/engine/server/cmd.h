@@ -70,8 +70,8 @@ enum : int32_t {
                    // list is the sessions a request is in flight on. The same function a decoding run's ride calls (split_ride)
   kStMemWatch,     // the memory watch (mem_watch.h): every rank reads MemAvailable and its heap, one host all-gather, rank 0 keeps
                    // the four (mem_watch_view) and prints a line at each new low under the memory kept free; names no session
-  kStLossy,        // model::lossy_set(a != 0): the expert re-route on or off on every rank alike; the server issues it only with
-                   // nothing in flight (the dashboard's checkbox); names no session
+  kStLossy,        // model::lossy_set(a != 0): the expert re-route on or off on every rank alike; the server issues it between two
+                   // commands, requests in flight or not (the dashboard's switch); names no session
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;

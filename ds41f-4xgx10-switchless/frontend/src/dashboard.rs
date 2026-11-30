@@ -1925,7 +1925,7 @@ mod tests {
         gone("refs.sub");  // the model name is SERVED AS, the line count is LINES'
         has("'connected ' + dur(en.connected_s)"); gone("front-end up");
         has("'MAX CONTEXT'"); gone("'longest per request'"); gone("extend on"); gone("'CAPACITY'");
-        has("'LOSSY RE-ROUTE'"); has("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
+        has("'LOSSY RE-ROUTE'"); has("il.lossy_pending ? ['Applying', true]"); gone("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
         has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the header's switch, labelled by the start window
         has("long ${il.reading === 1 ? 'prompt' : 'prompts'} · "); gone("being processed ·");
         has("'CONVERSATIONS'"); has("saved to SSD"); gone("on SSD only");

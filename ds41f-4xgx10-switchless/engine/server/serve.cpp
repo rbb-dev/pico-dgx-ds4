@@ -687,6 +687,7 @@ class Server {
     while (!g_stop) {
       fe::Config cf;
       if (io_.take_config(cf)) apply_config(cf);
+      lossy_apply(false);  // between two commands: a run paused for the waiting CONFIG (lend_pause_due) has ended
       lend_tick();
       split_tick();
       watch_tick();
@@ -726,7 +727,7 @@ class Server {
         owed_ms_ = splitpace::owed_left(owed_ms_, 1e3 * (now_s() - t_run), false);  // a run with no long prompt queued settles the debt too
       } else {
         resize_idle();
-        lossy_idle();
+        lossy_apply(true);
         flush_idle();
         checkpoint();
         windows_idle();
@@ -1088,10 +1089,12 @@ class Server {
     published_ = 0;
   }
 
-  // The expert re-route the dashboard asked for (CONFIG lossy), when no request is in flight or paused between turns, as
-  // resize_idle: one command, every rank alike (model::lossy_set); no step runs while it changes, so no step mixes the two.
-  void lossy_idle() {
-    if (lossy_want_ == model::lossy_on() || !flying_.empty() || !rot_.empty() || !pfq_.empty()) return;
+  // The expert re-route the dashboard asked for (CONFIG lossy): one command, every rank alike (model::lossy_set), sent between
+  // two commands, so no step mixes the two. Called at the top of the loop, right after the CONFIG is applied, where no command
+  // runs on any rank: a decoding run paused for the waiting CONFIG (lend_pause_due) ended after its step, and its requests go on
+  // in the next run with the new setting (lendpace::setting_now). `idle`: called from the idle branch.
+  void lossy_apply(bool idle) {
+    if (!lendpace::setting_now(lossy_want_ != model::lossy_on(), idle, !flying_.empty() || !rot_.empty() || !pfq_.empty())) return;
     Cmd c{};  // not state(): no digest line (the store does not change)
     c.op = kCmdState;
     c.n_ops = 1;
@@ -1961,9 +1964,9 @@ class Server {
       ssd_pending_ = c.ssd_gib;
       std::printf("serve: the disk tier goes to %lld GiB when no request is in flight\n", (long long)c.ssd_gib);
     }
-    if ((c.lossy == 0 || c.lossy == 1) && (c.lossy == 1) != lossy_want_) {  // the expert re-route: when nothing runs (lossy_idle)
+    if ((c.lossy == 0 || c.lossy == 1) && (c.lossy == 1) != lossy_want_) {  // the expert re-route: between two commands (lossy_apply)
       lossy_want_ = c.lossy == 1;
-      std::printf("serve: the expert re-route goes %s when no request is in flight\n", lossy_want_ ? "on (lossy)" : "off");
+      std::printf("serve: the expert re-route goes %s between two steps\n", lossy_want_ ? "on (lossy)" : "off");
     }
     if ((c.extend == 0 || c.extend == 1) && (c.extend == 1) != extend_) {
       extend_ = c.extend == 1;
@@ -4637,7 +4640,7 @@ class Server {
   double keep_age_s_;  // --keep-days, changed live (CONFIG keep_days)
   bool extend_;  // --extend, changed live (CONFIG extend): a prompt is admitted, and a response crosses its window, under the setting of that moment
   int64_t ssd_pending_ = 0;  // a disk tier size the dashboard asked for (GiB), applied when nothing runs (resize_idle)
-  bool lossy_want_ = model::lossy_on();  // the expert re-route the dashboard asked for (CONFIG lossy), applied when nothing runs (lossy_idle)
+  bool lossy_want_ = model::lossy_on();  // the expert re-route the dashboard asked for (CONFIG lossy), applied between two commands (lossy_apply)
   double ckpt_at_ = 0;      // when the last checkpoint was written (checkpoint())
   uint64_t ckpt_ver_ = 0;   // the store's version it saw (Model::state_version)
   Io& io_;

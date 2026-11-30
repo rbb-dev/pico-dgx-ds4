@@ -332,12 +332,13 @@ and a row's reply then depends on which other requests share its steps. A step o
 any exact setting is on (one user is unchanged), and a step of fewer than MINROWS rows never is.
 
 It is set at start by those variables, or switched while the engine serves by the dashboard's LOSSY RE-ROUTE (`CONFIG` `lossy`,
-[protocol.md](protocol.md)): the change waits until no request is in flight or paused between turns, then one command switches
-every rank together (`kStLossy`), so no step and no reply mixes the two, and no restart is needed. The kernels read the setting
+[protocol.md](protocol.md)): a decoding run pauses after the step it is on, as it does for any waiting setting, one command switches
+every rank together (`kStLossy`) and the run's requests go on in the next run, so no step mixes the two and no restart is needed;
+a reply in flight then has its tokens before the switch in the old mode and those after it in the new one. The kernels read the setting
 from device memory each time a step runs (`dsk::oea_dev`: `moe_routed` for steps of 9 to 16 rows, `router_topk_oea` for the
 wide steps), so the step graphs captured at start serve both. Off, `router_topk_oea` computes `router_topk`'s selection row by
 row with the same `router_row`, so the bits are those of an engine without it. "On" is the start's value when one was given,
-else `4,12,9`. `STATS` shows what is in force and what was asked for; the dashboard shows "Applies when engine is idle"
+else `4,12,9`. `STATS` shows what is in force and what was asked for; the dashboard shows "Applying"
 while they differ.
 
 Measured on four GB10, the same binary as served, each from a clean boot (16 users of different prompts and 32 users, the

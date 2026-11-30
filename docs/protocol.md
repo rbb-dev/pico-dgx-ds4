@@ -81,7 +81,7 @@ engine nothing while nobody watches.
   the pool are handed to it or taken back at a run boundary, and a size larger than the pool can lend is cut). A frame
   of 9 fields, of version 2 (8 fields) or 1 is accepted. The engine's struct has 16 fields: after `engram_mib`, four reserved
   for a per-Spark Engram size (not read), one read only by fault builds, and `lossy` (the 16th: 0 or 1, the batch-aware expert
-  re-route, which is lossy: applied when no request is in flight, one command to every rank, the kernels reading it when a
+  re-route, which is lossy: applied after the step that is running, one command to every rank, the kernels reading it when a
   step runs, so no step graph changes; [batching.md](batching.md#the-lossy-expert-re-route)); the front-end sends 16, fields 10
   to 14 as -1. A field below 0, or one not sent, keeps its
   value; the engine checks each against its flag's range and ignores one outside it, applies the rest before its next

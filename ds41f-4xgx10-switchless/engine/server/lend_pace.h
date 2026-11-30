@@ -6,7 +6,8 @@
 //   - a change is in flight and its next poll is due,
 //   - a settle of owed groups is due (otherwise owed groups wait for the run's end).
 // The memory watch is not a reason: it rides the run (mem_watch.h), read by every rank between two steps.
-// A pause is what a new request already causes: the flights go on at once, no decode step computes anything differently.
+// A pause is what a new request already causes: the flights go on at once, no decode step computes anything differently, except after a setting
+// that changes what a step computes (the expert re-route), which is applied in that pause, between two commands (setting_now).
 // STATS is published from the run loops at its 0.5 s limit, and at once when a change lands or fails: so a long response does not freeze it.
 // A pause costs every decoder a whole step, so a run that ends on one of these names it in the log (pause_why). The server's step hook asks once a step,
 // after the next step is queued (cmd.h OnStep), and publishes STATS there at its limit.
@@ -66,6 +67,19 @@ inline bool publish_due(double now, double last, bool forced, bool in_run) {
 #else
   (void)in_run;
   return forced || now - last >= kPublishEveryS;
+#endif
+}
+
+// Whether the expert re-route the dashboard asked for is applied now, from the top of the main loop, where no command runs on any rank: the run
+// that the waiting CONFIG paused (config_waiting) has ended after its step, and its flights go on in the next run with the new setting.
+// `differs`: the setting asked for is not the one in force; `idle`: the loop's idle branch; `running`: a request is in flight or paused between
+// turns, or a long prompt is queued. PICO_OLD_RULES: only from the idle branch with nothing running (the switch waited for an idle engine).
+inline bool setting_now(bool differs, bool idle, bool running) {
+#ifdef PICO_OLD_RULES
+  return differs && idle && !running;
+#else
+  (void)idle, (void)running;
+  return differs;
 #endif
 }
 

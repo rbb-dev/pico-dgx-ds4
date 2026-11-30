@@ -527,8 +527,8 @@ each row keeps its top 4 experts and takes its other 2 from those the step alrea
 steps) was read once at start and recorded into the step graphs. Its setting now lives in device memory and the kernels read it
 when a step runs (`moe_routed` for 9 to 16 rows, `router_topk_oea` for the wide steps, which both wide bodies now launch: off, it
 computes `router_topk`'s selection row by row with the same `router_row`), so one set of graphs serves both. The dashboard's
-LOSSY RE-ROUTE switch in the header asks for it; the engine applies it when no request is in flight, one command to every rank,
-and shows "Applies when engine is idle" until then. The context past 1M became the MAX CONTEXT tile's "Allow 4M context" box (since moved to the header as ALLOW 4M CONTEXT). Off as
+LOSSY RE-ROUTE switch in the header asks for it; the engine applies it after the step that is running (the run pauses for it as for any
+setting, one command goes to every rank, and the run's requests go on in the new mode) and shows "Applying" until then. The context past 1M became the MAX CONTEXT tile's "Allow 4M context" box (since moved to the header as ALLOW 4M CONTEXT). Off as
 served.
 [`docs/batching.md`](docs/batching.md#the-lossy-expert-re-route)
 - Setting: `CONFIG` `lossy` (the 16th field; the front-end now sends 16, fields 10 to 14 as -1); `STATS` `lossy` and `lossy_want`

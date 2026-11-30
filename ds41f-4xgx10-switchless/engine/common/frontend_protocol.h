@@ -202,7 +202,7 @@ struct Config {
   int64_t engram_mib;    // the Engram row cache's slots in MiB, the display reservation's included (0 off; applied at a run boundary)
   int64_t engram_mib_spark[4];  // reserved: the Engram cache's size of Spark 0-3 (-1 keeps it); not read by this engine
   int64_t test_tenant_groups;   // fault builds only (DSGB10_TEST_FAULTS): the groups of the dummy tenant 15; a normal build never reads it
-  int64_t lossy;                // the expert re-route (lossy, faster with several users): 0 off, 1 on; applied when no request is in flight
+  int64_t lossy;                // the expert re-route (lossy, faster with several users): 0 off, 1 on; applied between two steps, requests in flight or not
 };
 
 // The engine's own counters for the dashboard: version, the number of u64 fields that follow, then the fields in this

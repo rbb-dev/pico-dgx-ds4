@@ -93,6 +93,12 @@ int main() {
               std::string(lendpace::why_text(Why::Begin)) == "a tenant's change" && std::string(lendpace::why_text(Why::Settle)) == "groups owed",
           "the words of the log line");
   }
+  {
+    // the expert re-route asked for is applied between two commands, while requests run too (the run paused for its CONFIG)
+    check(lendpace::setting_now(true, false, true), "red (false under OLD=1, the switch waited for idle): applied while requests run");
+    check(lendpace::setting_now(true, true, false), "and from the idle branch with nothing running");
+    check(!lendpace::setting_now(false, false, true) && !lendpace::setting_now(false, true, false), "nothing when the setting is in force");
+  }
   std::printf("%s\n", fails ? "lend_pace_test FAILED" : "lend_pace_test passed");
   return fails ? 1 : 0;
 }

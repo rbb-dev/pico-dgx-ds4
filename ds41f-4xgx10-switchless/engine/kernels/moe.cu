@@ -2361,7 +2361,7 @@ void oea_init() {
 
 void oea_set(bool on) {
   if (!g_oea_dev) die("oea_set: oea_init first");
-  CUDA_CHECK(cudaDeviceSynchronize());  // nothing of a step may still read it (the server calls this with nothing in flight)
+  CUDA_CHECK(cudaDeviceSynchronize());  // nothing of a step may still read it (the server calls this between two commands)
   oea_write(on ? g_oea_onv : kOeaOff);
 }
 

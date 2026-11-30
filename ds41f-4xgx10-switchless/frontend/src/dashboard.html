@@ -1604,9 +1604,9 @@ function headSwitch(key, label, tip, note, notes) {
 // the window the engine was started with (the switch past 1M opens it), else the window in use
 const startWindow = (st) => { const en = st.engine || {}; return Number(en.max_context) || Number((st.sessions || {}).usable_window) || 0; };
 function headerTiles() {
-  const lossy = headSwitch('lossy', 'LOSSY RE-ROUTE', 'Faster with several users at once (16 users about 13 % more tokens a second): in a step shared by two or more users each keeps its own top 4 experts and takes its other 2 from those the step already reads, so a reply then depends on who else is being served (no longer the same bits alone and beside others). One user is never re-routed. Applied when no request is in flight.',
-    (il) => il.lossy_pending ? ['Applies when engine is idle', true] : il.lossy ? ['Faster, not bit-exact', false] : ['Bit-exact output', false],
-    ['Applies when engine is idle', 'Faster, not bit-exact', 'Bit-exact output']);
+  const lossy = headSwitch('lossy', 'LOSSY RE-ROUTE', 'Faster with several users at once (16 users about 13 % more tokens a second): in a step shared by two or more users each keeps its own top 4 experts and takes its other 2 from those the step already reads, so a reply then depends on who else is being served (no longer the same bits alone and beside others). One user is never re-routed. Applied after the step that is running; a reply in flight then goes on in the new mode.',
+    (il) => il.lossy_pending ? ['Applying', true] : il.lossy ? ['Faster, not bit-exact', false] : ['Bit-exact output', false],
+    ['Applying', 'Faster, not bit-exact', 'Bit-exact output']);
   // the context past 1M (CONFIG extend), labelled by the window the engine was started with; sent at once, what the engine runs comes back in its status
   const ext = headSwitch('extend', 'Allow 4M context', 'Lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output ends at 1M. Applied at once.',
     (il, st) => [il.extend ? `Up to ${posFmt(startWindow(st))} tokens` : 'Up to 1M tokens', false],
