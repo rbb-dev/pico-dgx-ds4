@@ -489,6 +489,19 @@ and IBM Plex Mono, by IBM Corp.; SIL Open Font License 1.1) are served by dsfron
 
 ## Serving and operating
 
+**Anthropic's Messages API and OpenAI's Responses API.** The front-end serves `/v1/messages` (with `/v1/messages/count_tokens`)
+and `/v1/responses` beside `/v1/chat/completions`. DeepSeek's deepseek-recipe (MIT; the DeepSeek-V4.1-Flash-1017 model card names it
+for production use) converts each request and renders its prompt, and its stream processor writes the protocol's events from the
+reply's text; the session table, prefix reuse, the engine, stop strings, the loop guard and the image path are the chat route's.
+`x-api-key` is taken as `Authorization: Bearer` is. [README, The front-end](README.md#the-front-end)
+- Settings: none; the routes follow the front-end's served settings where a request names none.
+- Measured: deepseek-recipe's prompt equals the chat route's byte for byte on 30 request shapes (real agent requests of 245,000 to
+  281,000 characters with 93 tools among them); 40 of 40 recorded Claude Code requests answered as complete Messages streams; the
+  chat route's prompts unchanged on the same 37 requests; the front-end's binary 62 MB (23 MB before); resident 89 MiB a minute after
+  its start, against the previous build's 118 MiB after a day of serving.
+- Test: `server_recipe_test` (9: whole and streamed replies, tool use and results, Responses, a conversation rendered alike by
+  `/v1/messages` and `/v1/chat/completions`, `x-api-key`, `count_tokens`, errors and images in each protocol's shape).
+
 **Runtime abliteration as a second model name.** The engine serves `NAME-ablit` beside `NAME` from the same weights: the published
 abliteration edit (by mrfakename, for this checkpoint) is applied at run time, only to the requests that ask for that name, and both
 names run in one batch. The file is in this repository: `ds41f-4xgx10-switchless/tools/ablit/ablit.bin`.

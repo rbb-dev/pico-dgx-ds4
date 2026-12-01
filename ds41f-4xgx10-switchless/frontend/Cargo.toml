@@ -20,6 +20,11 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = { version = "0.3", default-features = false }
 sha2 = "0.11.1"
+# DeepSeek's own protocol layer (github.com/deepseek-ai/deepseek-recipe, MIT; named on the DeepSeek-V4.1-Flash-1017 model card):
+# /v1/messages and /v1/responses convert and render through it, and its stream processor writes their replies.
+deepseek-recipe = "=0.2.0"
+deepseek-recipe-core = "=0.2.0"
+deepseek-recipe-encoding = "=0.2.0"
 
 [profile.release]
 opt-level = 3

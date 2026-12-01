@@ -1,4 +1,6 @@
-//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health.
+//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health; and
+//! Anthropic's /v1/messages (+ count_tokens) and OpenAI's /v1/responses through DeepSeek's deepseek-recipe
+//! (recipe_routes.rs).
 //!
 //! Requests are rendered with the publisher's chat encoding the way the kit's SGLang does it (tools
 //! hosted on a leading system message, effort tiers from chat_template_kwargs or reasoning_effort),
@@ -27,6 +29,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+#[path = "recipe_routes.rs"]
+mod recipe_routes;
 
 /// What the dashboard shows as a request's endpoint and priority: there is one endpoint and the engine has no priorities.
 const ENDPOINT: &str = "/v1/chat/completions";
@@ -345,6 +350,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/messages", post(recipe_routes::messages))
+        .route("/v1/messages/count_tokens", post(recipe_routes::count_tokens))
+        .route("/v1/responses", post(recipe_routes::responses))
         .merge(crate::dashboard::routes());
     body_limit(routes, max_body).with_state(app)
 }
@@ -444,10 +452,12 @@ fn bad_request(msg: impl Into<String>) -> Response {
 
 pub(crate) fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Box<Response>> {
     let Some(key) = &app.cfg.api_key else { return Ok(()) };
+    // `Authorization: Bearer KEY`, or Anthropic's `x-api-key: KEY` (its SDKs and Claude Code with ANTHROPIC_API_KEY)
     let got = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
         .map(str::trim)
         .unwrap_or("");
     // constant-time comparison
@@ -523,6 +533,9 @@ pub struct Prepared {
     pub key_label: String,
     /// `Some(true)`: the request named the ablit name; None: it follows the default.
     pub ablit: Option<bool>,
+    /// The reply also goes out as raw text (`Gen::take_raw`), for the routes whose replies deepseek-recipe writes
+    /// (/v1/messages, /v1/responses); the chat route's parser runs either way.
+    pub raw: bool,
 }
 
 /// The served name and weights path a request's `model` asks for: `{name}-ablit` (when served) is the
@@ -841,6 +854,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         model,
         key_label,
         ablit,
+        raw: false,
     })
 }
 
@@ -914,6 +928,15 @@ struct Gen {
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
+    /// With `Prepared::raw`: the reply's text as the stop matcher passed it, not yet taken, and how many output ids it
+    /// stands for (every id `kept` counts, a stop id included, so the counts add up to the usage's completion tokens).
+    raw: Option<RawOut>,
+}
+
+#[derive(Default)]
+struct RawOut {
+    text: String,
+    tokens: usize,
 }
 
 /// What it takes to send a request again with its whole prompt: the request as it went (without its ids), what the dashboard shows
@@ -960,6 +983,9 @@ impl Gen {
                             continue;
                         }
                         self.kept = self.ids.len();
+                        if let Some(r) = self.raw.as_mut() {
+                            r.tokens += 1;
+                        }
                         let tb = self.app.tok.token_bytes(id);
                         self.gen_bytes.extend_from_slice(tb);
                         self.gen_ends.push(self.gen_bytes.len());
@@ -972,7 +998,7 @@ impl Gen {
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
                         let (pass, hit) = self.stopper.push(&text);
-                        self.parser.push(&pass, out);
+                        self.feed(&pass, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
@@ -991,7 +1017,7 @@ impl Gen {
                             }
                         }
                     }
-                    if !out.is_empty() {
+                    if !out.is_empty() || self.raw.as_ref().is_some_and(|r| !r.text.is_empty()) {
                         return None;
                     }
                 }
@@ -1079,11 +1105,24 @@ impl Gen {
         let mut rest = String::new();
         self.dec.finish(&mut rest);
         let (pass, hit) = self.stopper.push(&rest);
-        self.parser.push(&pass, out);
+        self.feed(&pass, out);
         if !hit {
             let tail = self.stopper.finish();
-            self.parser.push(&tail, out);
+            self.feed(&tail, out);
         }
+    }
+
+    /// Text the stop matcher passed: to the parser, and to the raw text when the reply also goes out raw.
+    fn feed(&mut self, text: &str, out: &mut Vec<Delta>) {
+        self.parser.push(text, out);
+        if let Some(r) = self.raw.as_mut() {
+            r.text.push_str(text);
+        }
+    }
+
+    /// The raw text since the last call and the output ids it stands for; None without `Prepared::raw`.
+    fn take_raw(&mut self) -> Option<(String, usize)> {
+        self.raw.as_mut().map(|r| (std::mem::take(&mut r.text), std::mem::take(&mut r.tokens)))
     }
 
     /// The engine does not hold the prefix this request continued (`why`: its reason): the whole prompt is tokenised and sent again,
@@ -1239,6 +1278,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         done: false,
         t0: Instant::now(),
         first_token: None,
+        raw: p.raw.then(RawOut::default),
     })
 }
 
@@ -1382,6 +1422,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         done: false,
         t0: Instant::now(),
         first_token: None,
+        raw: p.raw.then(RawOut::default),
     })
 }
 
@@ -2234,3 +2275,7 @@ mod pixels_test;
 #[cfg(test)]
 #[path = "server_toolstream_test.rs"]
 mod toolstream_test;
+
+#[cfg(test)]
+#[path = "server_recipe_test.rs"]
+mod recipe_test;

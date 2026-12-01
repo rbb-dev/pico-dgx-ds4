@@ -33,8 +33,13 @@ repository's documents; pico-dgx-ds4's are in `ds41f-4xgx10-switchless/docs/`.
 
 ## What you get
 
-A four-Spark DeepSeek-V4.1-Flash-1017 server with an OpenAI-compatible API, contexts to 4M tokens, images and video, and one
-page to watch and tune it. Each item links to the section that explains it.
+A four-Spark DeepSeek-V4.1-Flash-1017 server with OpenAI's Chat Completions and Responses APIs and Anthropic's Messages API,
+contexts to 4M tokens, images and video, and one page to watch and tune it. Each item links to the section that explains it.
+
+- **Three APIs.** The front-end serves `/v1/chat/completions`, `/v1/responses` and `/v1/messages` (with
+  `/v1/messages/count_tokens`), so Claude Code and other Anthropic or Responses clients need no translating proxy. The last two
+  are converted and rendered by DeepSeek's [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe); a conversation renders
+  the same prompt by any of them, so it reuses its cached prefix whichever API it comes by ([The front-end](#the-front-end)).
 
 - **One memory store, sized at start.** You choose how much memory each Spark leaves to the host (`--pool-free-gib`). At start
   the engine sets aside the most its other users of memory may take, makes one store from the rest, the same size on all four
@@ -283,6 +288,25 @@ against: the kernel's resident count of the `dsfront` process, read every 10 sec
 the engine's `--front-mib` (840 in both), which should be what the front-end holds at most. `--media-addr` is the media worker's
 address: the worker script `tools/vision/media_worker.py` listens on 18950 unless given `--port`, and the container's command
 uses 18951, which is what the served line names; `service.sh` does not start it.
+
+The front-end serves three APIs on the same port and key (`Authorization: Bearer KEY`, or Anthropic's `x-api-key: KEY`):
+
+| Route | API |
+|---|---|
+| `/v1/chat/completions` | OpenAI Chat Completions, rendered with the checkpoint's chat encoding (`encoding.rs`, a port of DeepSeek's `encoding.py`) |
+| `/v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages, streamed or whole: thinking blocks, tool use and tool results, Claude Code's deferred tools and tool references, images (URLs or data URLs, through the media worker) |
+| `/v1/responses` | OpenAI Responses, streamed or whole: reasoning items, function calls, images. Stateless: each request carries the whole conversation; a `previous_response_id` is not read (ignored, not refused) |
+
+`/v1/messages` and `/v1/responses` go through DeepSeek's [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe)
+(`frontend/src/recipe_routes.rs`): it converts the request and renders its prompt, and its stream processor writes the reply's
+events from the generated text. Everything between is the chat route's: the session table, prefix reuse, the engine, stop strings,
+the loop guard, images through the media worker. deepseek-recipe's rendering was compared byte for byte with the chat route's on
+30 request shapes through its Chat Completions conversion, among them real agent requests of 245,000 to 281,000 characters with 93
+tools, and all 30 were equal; for `/v1/messages` the test `messages_render_as_chat_does` holds a conversation's two renderings
+equal. What a request does not name follows the served settings, as on the chat route: temperature and top_p (`--temperature`,
+`--top-p`), thinking (`--no-thinking`), the output cap (`--max-tokens`). Any `model` value runs the served model, and `NAME-ablit`
+the abliterated one. A web-search server tool in a request is dropped, not run. `count_tokens` counts the prompt the request would
+render (system, tools, messages); an image counts as one token there, though once the media worker has read it it takes many rows.
 
 ### The code's defaults and the other options
 
@@ -1237,6 +1261,9 @@ there except for the rows this repository changed.
   lists this and the other third-party material.
 - **DeepSeek**: DeepSeek-V4.1-Flash and its DSpark drafter; reference code and chat encoding under MIT (see
   [`NOTICE`](NOTICE)).
+- **[deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) by DeepSeek** (MIT): the request conversion, prompt
+  rendering and reply events of `/v1/messages` and `/v1/responses`; a Rust dependency of the front-end, fetched from crates.io at
+  build time (`frontend/Cargo.toml`).
 - **[DeepSeek-V4.1-Flash-1017-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-abliterated)** by
   mrfakename (MIT): the published abliteration edit (`abliteration-edit.npz`) that `tools/ablit/make_ablit.py` turns into the file
   the engine applies at run time, `tools/ablit/ablit.bin`.
