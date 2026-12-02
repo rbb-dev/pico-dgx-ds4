@@ -54,7 +54,7 @@ pub(super) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
     if check_auth(&app, &headers).is_err() {
         return api_error(api, StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key");
     }
-    let (cr, _) = match convert::<MessagesRequest>(&app.cfg, &body) {
+    let (cr, _) = match convert::<MessagesRequest>(&app.cfg, &body, &app.repair) {
         Ok(c) => c,
         Err(r) => return api_error(api, r.0, &r.1, r.2),
     };
@@ -96,9 +96,15 @@ fn options(cfg: &ServerConfig) -> ConversionOptions {
         .with_responses_web_search(WebSearchBehavior::Drop)
 }
 
-fn convert<T: ProtocolRequest + DeserializeOwned>(cfg: &ServerConfig, body: &[u8]) -> Result<(ConversationRequest, Asked), ApiError> {
+fn convert<T: ProtocolRequest + DeserializeOwned>(
+    cfg: &ServerConfig,
+    body: &[u8],
+    repair: &crate::repair::LoopRepair,
+) -> Result<(ConversationRequest, Asked), ApiError> {
     let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), m);
     let mut req: Value = serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON: {e}")))?;
+    // Loop Repair: looped spans of earlier turns' reasoning (thinking blocks, reasoning items) are cut before the model reads them
+    repair.clean(&mut req);
     let r = req.as_object().ok_or_else(|| bad("the request body must be a JSON object".into()))?;
     // Any `model` runs on the served name, as on the chat route; `{name}-ablit` takes the ablated path.
     let (model, ablit) = resolve_model(cfg, r.get("model"));
@@ -170,7 +176,7 @@ where
     if check_auth(&app, &headers).is_err() {
         return api_error(api, StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key");
     }
-    let (cr, asked) = match convert::<T>(&app.cfg, &body) {
+    let (cr, asked) = match convert::<T>(&app.cfg, &body, &app.repair) {
         Ok(c) => c,
         Err(r) => return api_error(api, r.0, &r.1, r.2),
     };

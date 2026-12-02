@@ -308,6 +308,40 @@ equal. What a request does not name follows the served settings, as on the chat 
 the abliterated one. A web-search server tool in a request is dropped, not run. `count_tokens` counts the prompt the request would
 render (system, tools, messages); an image counts as one token there, though once the media worker has read it it takes many rows.
 
+### Loop Repair
+
+The front-end's loop guard (on by default) cancels a reply that repeats itself: a sentence or a token run over and over, as DeepSeek
+models sometimes do in their reasoning ("The final answer. The final answer. ..."). Cancelling alone leaves the client a reasoning full
+of the repeated line and no answer. With **Loop Repair** (on by default; `--loop-repair off`, or the LOOP REPAIR switch in the
+dashboard's header, kept across restarts) a loop the guard finds **in the reasoning** ends the reasoning instead of the reply:
+
+1. the engine's job is cancelled; what was streamed stays with the client;
+2. one more request goes on the same conversation: the prompt, the reasoning the client got, then `</think>`, sampled at top_p 1.0
+   (a client's seed becomes a derived one, the same every time), with what is left of the reply's `max_tokens`;
+3. its output reaches the client in the same response as the answer (on `/v1/messages` and `/v1/responses` too: `</think>` is fed to
+   deepseek-recipe's stream first); the usage counts both parts;
+4. an answer that loops, or a loop after the reasoning ended, ends the reply as before (one repair a reply);
+5. on the conversation's next turn the looped span is cut out of that turn's reasoning before the model reads it (one sentence repeated
+   at least 8 times and making up at least 80 % of the rest of the turn); the client's copy is not touched.
+
+The follow-up goes the way its request went, so only `</think>` and the answer are computed: a text request continues the
+conversation the engine holds (it names the entry the engine reported and carries one or two ids); a request with images carries its
+whole prompt with its images, as every request with images does (the front-end keeps them from the encoder until the reasoning ends);
+against an engine of the older protocol, or when the engine dropped the conversation meanwhile, the whole prompt. Every route,
+streamed or whole, seeded or not, and the `-ablit` name take the same path. The dashboard's switch shows the counts since the
+front-end started (`repaired`, `still_looped`, `cleaned` in `/dashboard/api/v1/status`).
+
+Measured on a recorded 749,363-token agent conversation whose reasoning looped (10 of its first loops, 10 trials each): ending the
+reasoning there answered 100 of 100 at the first attempt, every answer with the tool result's numbers (continuing the looped reasoning
+as it was: 35 of 100; a written bridge sentence: 52 of 100). On the next turn, the loop's lines left in the history: 16-17 of 100
+looped again; cut out: 0 of 100 (a turn that never looped: 1 of 100). Served, the same conversation (it holds a screenshot, so it takes
+the image path) drawn 64 times: none without an answer (10 of 64 with Loop Repair off); the guard fired 10 times and each repaired answer
+carried the tool result's numbers as the others did; each follow-up restarted from the engine's live state and computed one or two ids
+(58-63 ms at 749,363 tokens).
+
+The idea of ending the thinking when a loop is detected is xCreate's: their Inferencer app's "Thinking Detection", "to stop thinking
+loops and gracefully continue the response" (Inferencer 2.2.2).
+
 ### The code's defaults and the other options
 
 The defaults in this table are those of a `--mode serve` start, which are the served line above; in brackets, the value of the other modes where it differs. Every other

@@ -1010,7 +1010,8 @@ pub fn status_json(app: &App) -> Value {
            "engram": stats.as_ref().map_or(Value::Null, |s| engram_json(s, t.engram_hit_rate())),
            "memory": stats.as_ref().map_or(Value::Null, memory_json),
            "cache": cache_json(t, unix_ms()),
-           "interleave": settings_json(stats.as_ref())})
+           "interleave": settings_json(stats.as_ref()),
+           "loop_repair": app.repair.json()})
 }
 
 /// Interleaved prefill's settings as the engine runs them (its last STATS), and the long prompts being processed and waiting
@@ -1078,6 +1079,22 @@ async fn settings_post(State(app): State<Arc<App>>, headers: HeaderMap, body: By
         Ok(v) => v,
         Err(e) => return failure(StatusCode::BAD_REQUEST, &format!("settings: {e}")),
     };
+    // Loop Repair is the front-end's own setting (repair.rs): set and kept here, the rest goes to the engine
+    let mut v = v;
+    let mut repair_set = None;
+    if let Some(o) = v.as_object_mut() {
+        if let Some(x) = o.remove("loop_repair") {
+            let Some(on) = x.as_bool() else { return failure(StatusCode::BAD_REQUEST, "loop_repair: true or false") };
+            if let Err(e) = app.repair.set(on) {
+                return failure(StatusCode::INTERNAL_SERVER_ERROR, &format!("loop_repair: {e}"));
+            }
+            eprintln!("dashboard: loop repair {}", if on { "on" } else { "off" });
+            repair_set = Some(on);
+        }
+    }
+    if repair_set.is_some() && v.as_object().is_some_and(|o| o.is_empty()) {
+        return json_response(StatusCode::OK, json!({"sent": {"loop_repair": repair_set}}));
+    }
     match parse_settings(&v, max_ctx) {
         Ok(c) => {
             app.engine.configure(c);
@@ -1490,7 +1507,8 @@ mod tests {
         has("--mono: 'IBM Plex Mono',");
         // the longer context is a switch in the header beside the lossy re-route, not a box in the MAX CONTEXT tile
         has("const ext = headSwitch('extend', 'Allow 4M context',");
-        has("h('div', { class: 'tiles' }, lossy.el, ext.el, eng.el, names.el)");
+        has("const rep = headSwitch('loop_repair', 'LOOP REPAIR',"); has("rep.update(st.loop_repair || null, st);");  // Loop Repair's switch (repair.rs)
+        has("h('div', { class: 'tiles' }, lossy.el, ext.el, rep.el, eng.el, names.el)");  // LOOP REPAIR after Allow 4M context
         // every header tile's value line is as tall as a switch, so the four headings, values and notes sit on the same lines
         has(".light .htile .v { min-height: 24px; }");  // as tight as the dark look
         gone("extBox");

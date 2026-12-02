@@ -1614,11 +1614,15 @@ function headerTiles() {
   const ext = headSwitch('extend', 'Allow 4M context', 'Lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output ends at 1M. Applied at once.',
     (il, st) => [il.extend ? `Up to ${posFmt(startWindow(st))} tokens` : 'Up to 1M tokens', false],
     ['Up to 4M tokens', 'Up to 2M tokens', 'Up to 1M tokens']);
+  // Loop Repair (the front-end's own switch, repair.rs): a loop in the reasoning ends the reasoning, and the model answers
+  const rep = headSwitch('loop_repair', 'LOOP REPAIR', 'When the model loops in its reasoning (the same line again and again), the reasoning ends there and the model writes its answer in the same reply; the looped lines are also cut out of the next turn\'s history before the model reads it. Off: a looping reply ends without an answer. The idea of ending the thinking at a loop is xCreate\'s (Inferencer). Applied to the next request.',
+    (il) => [il.loop_repair ? (il.repaired ? `${il.repaired} repaired` + (il.still_looped ? `, ${il.still_looped} looped again` : '') : 'Answers after a loop') : 'A loop ends the reply', !!il.still_looped],
+    ['Answers after a loop', 'A loop ends the reply', '999 repaired, 99 looped again']);
   const eng = strip('ENGINE', 'Whether the front-end is connected to the engine (rank 0), and for how long it has been connected. The engine\'s own start time is not reported to the front-end.');
   reserve(eng.v, ['Not answering', 'Not connected', 'Serving']);
   reserve(eng.q, ['connected 23 h 59 min', 'not connected']);  // dur(): at most 11 characters ('23 h 59 min', '59 min 59 s')
   const names = strip('SERVED AS', 'The model names the API serves. A request naming the second one runs on the uncensored model; any other name runs on the standard one.');
-  const el = h('div', { class: 'tiles' }, lossy.el, ext.el, eng.el, names.el);
+  const el = h('div', { class: 'tiles' }, lossy.el, ext.el, rep.el, eng.el, names.el);
   // the engine's two rates, centre stage: token generation (decode) and prompt processing (prefill), tokens a second over the last 3 s
   const rate = (cls, label, tip) => {
     const v = h('span', { class: 'rv num', text: '0' });
@@ -1642,6 +1646,7 @@ function headerTiles() {
     const win = startWindow(st);
     setText(ext.k, win ? `Allow ${posFmt(win)} context` : 'Allow 4M context');
     ext.update(st.interleave || null, st);
+    rep.update(st.loop_repair || null, st);
     setText(names.v, st.model_name || '');
     const alias = st.ablit && st.ablit.alias;
     setText(names.q, alias || 'no second name');

@@ -56,6 +56,10 @@ pub struct ServerConfig {
     pub default_temperature: f32,
     pub default_top_p: f32,
     pub loop_guard: Option<LoopGuard>,
+    /// Loop Repair (repair.rs): when the guard sees a loop in the reasoning, the reasoning ends there and the model answers in the same
+    /// reply. The default, and the file that keeps a dashboard change across restarts (None: not kept).
+    pub loop_repair: bool,
+    pub loop_repair_file: Option<std::path::PathBuf>,
     pub tokenize_threads: usize,
     /// Write each request, its prompt and its ids here, and at its end the output's ids (debugging and
     /// bench traces; holds conversation text).
@@ -137,11 +141,14 @@ pub struct App {
     governor: Mutex<crate::session::Governor>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
+    /// Loop Repair's switch and counts (repair.rs)
+    pub repair: crate::repair::LoopRepair,
 }
 
 impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
         let think_end_id = tok.token_id("</think>");
+        let repair = crate::repair::LoopRepair::new(cfg.loop_repair, cfg.loop_repair_file.clone());
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         image_rows.set_pixels(cfg.vision == crate::vision::VisionKind::Engine);
@@ -160,6 +167,7 @@ impl App {
             governor: Mutex::new(Default::default()),
             think_end_id,
             counter: AtomicU64::new(0),
+            repair,
         });
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let (weak, mut rx) = (Arc::downgrade(&app), app.engine.watch_info());
@@ -952,6 +960,19 @@ struct Gen {
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
+    /// Loop Repair: the request as it went without its ids (and images), the stop strings, whether the reply is between the guard's
+    /// cancel and the follow-up (the ids the engine sends meanwhile are in its history, not output), whether it was repaired (once at
+    /// most), the output ids and cached prompt ids of the run before the repair (counted in the usage beside the follow-up's), what the
+    /// follow-up continues after the prompt (every id generated up to the guard's cut, then `</think>`), and, for a request with images
+    /// whose reply starts in its reasoning, the images as they went (a whole prompt goes with its images), until the reasoning ends
+    repair: Option<Retry>,
+    stops: Vec<String>,
+    repairing: bool,
+    repaired: bool,
+    completion_before: usize,
+    cached_before: Option<u32>,
+    held: Vec<u32>,
+    repair_images: Option<Vec<u8>>,
     /// With `Prepared::raw`: the reply's text as the stop matcher passed it, not yet taken, and how many output ids it
     /// stands for (every id `kept` counts, a stop id included, so the counts add up to the usage's completion tokens).
     raw: Option<RawOut>,
@@ -1003,7 +1024,8 @@ impl Gen {
                     self.first_token.get_or_insert_with(Instant::now);
                     for &id in &t.ids {
                         self.ids.push(id);
-                        if self.stopped.is_some() {
+                        // after a stop, or after the guard's cancel: in the session's history, not output
+                        if self.stopped.is_some() || self.repairing {
                             continue;
                         }
                         self.kept = self.ids.len();
@@ -1028,31 +1050,81 @@ impl Gen {
                             self.app.engine.cancel(self.req_id);
                         }
                     }
-                    if self.stopped.is_none() {
+                    if self.stopped.is_none() && !self.repairing {
                         if let Some(g) = &self.app.cfg.loop_guard {
                             let out_ids = &self.ids[..self.kept];
                             let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
                             let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             if let Some(keep) = g.check(out_ids, &tail) {
-                                eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
-                                self.stopped = Some(Finish::Stop);
+                                // Loop Repair: a loop in the reasoning ends the reasoning, not the reply (once)
+                                let repair = self.app.repair.on() && !self.repaired && self.repair.is_some() && self.parser.in_reasoning();
+                                eprintln!(
+                                    "req {}: repetition loop after {} tokens; {}",
+                                    self.req_id,
+                                    out_ids.len(),
+                                    if repair { "reasoning closed (loop repair)".to_string() } else { format!("keeping {keep}") }
+                                );
+                                if repair {
+                                    self.repairing = true;
+                                } else {
+                                    if self.repaired {
+                                        self.app.repair.still_looped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    self.stopped = Some(Finish::Stop);
+                                }
                                 self.app.engine.cancel(self.req_id);
                             }
                         }
+                    }
+                    // the images go with a follow-up only while the reasoning can still loop
+                    if self.repair_images.is_some() && !self.repairing && (self.stopped.is_some() || !self.parser.in_reasoning()) {
+                        self.repair_images = None;
                     }
                     if !out.is_empty() || self.raw.as_ref().is_some_and(|r| !r.text.is_empty()) {
                         return None;
                     }
                 }
                 EngineEvent::Done(d) => {
-                    if d.reason == DoneReason::PrefixGone {
-                        if let Err(e) = self.resend(&d.error).await {
-                            self.done = true;
-                            self.give_up();
-                            return Some(Err(e));
+                    if self.repairing {
+                        self.repairing = false;
+                        let ran = !matches!(d.reason, DoneReason::Error | DoneReason::TooLarge | DoneReason::PrefixGone);
+                        let started = if ran { self.start_repair(d.tail, d.cached_tokens, out).await } else { Err(format!("the run ended {:?}", d.reason)) };
+                        match started {
+                            Ok(()) => {
+                                if !out.is_empty() {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            // nothing was sent again: the reply ends as without Loop Repair
+                            Err(e) => {
+                                eprintln!("req {} session {}: loop repair not started ({e}); the reply ends here", self.req_id, self.session_id);
+                                self.stopped = Some(Finish::Stop);
+                            }
                         }
-                        continue;
+                    }
+                    if d.reason == DoneReason::PrefixGone {
+                        if self.repaired {
+                            // the follow-up named an entry the engine no longer holds: it goes again with its whole prompt
+                            match self.submit_follow_up(None).await {
+                                Ok(req_id) => {
+                                    eprintln!("req {} session {}: loop repair: the engine does not hold the conversation ({}); sent whole as req {req_id}", d.req_id, self.session_id, d.error);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    eprintln!("req {} session {}: loop repair: the engine does not hold the conversation ({}) and it cannot go whole ({e}); the reply ends here", d.req_id, self.session_id, d.error);
+                                    self.stopped = Some(Finish::Stop);
+                                }
+                            }
+                        } else {
+                            if let Err(e) = self.resend(&d.error).await {
+                                self.done = true;
+                                self.give_up();
+                                return Some(Err(e));
+                            }
+                            continue;
+                        }
                     }
                     self.done = true;
                     if d.reason == DoneReason::Error || d.reason == DoneReason::TooLarge {
@@ -1085,18 +1157,23 @@ impl Gen {
                         }
                     };
                     let kept = &self.ids[..self.kept];
+                    // a repaired reply: the ids before the repair were all reasoning; the follow-up's are answer
                     let reasoning = match self.app.think_end_id {
-                        Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
+                        Some(te) if !self.repaired && self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
                     if self.expects_tail && d.tail.is_none() {
                         // the engine did not run it (cancelled in its queue): the session is as it was
                         self.give_up();
                     } else {
+                        // a repaired reply is one turn: the prompt, the ids before the repair, `</think>`, the answer's ids
+                        let generated: Vec<u32> = if self.repaired { self.held.iter().chain(&self.ids).copied().collect() } else { Vec::new() };
+                        let generated = if self.repaired { &generated } else { &self.ids };
                         let turn = Turn { text: &self.prompt_text, from: self.from, state: &self.state, suffix: &self.suffix, images: &self.images };
-                        self.app.sessions.lock().unwrap().finish(self.session_id, &turn, &self.ids, d.tail, &self.app.tok);
+                        self.app.sessions.lock().unwrap().finish(self.session_id, &turn, generated, d.tail, &self.app.tok);
                     }
-                    let usage = Usage { prompt: self.n_prompt, cached: d.cached_tokens, completion: self.kept, reasoning };
+                    let cached = self.cached_before.unwrap_or(d.cached_tokens);
+                    let usage = Usage { prompt: self.n_prompt, cached, completion: self.completion_before + self.kept, reasoning: self.completion_before + reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
                     if let Some(dir) = &self.app.cfg.dump_dir {
@@ -1178,6 +1255,109 @@ impl Gen {
         Ok(())
     }
 
+    /// Loop Repair (repair.rs): the guard saw a loop in the reasoning and the engine's job has ended (`tail`, `cached`: its DONE's). The
+    /// reply goes on as the answer: everything generated + `</think>` follows the prompt in one more request on the same session
+    /// (`submit_follow_up`), and its output reaches the client as the answer. Nothing streamed is taken back. Err: nothing was sent
+    /// (the caller ends the reply as without Loop Repair).
+    async fn start_repair(&mut self, tail: Option<crate::protocol::DoneTail>, cached: u32, out: &mut Vec<Delta>) -> Result<(), String> {
+        let te = self.app.think_end_id.ok_or("the tokenizer has no </think>")?;
+        // `</think>` goes right after the reasoning the client got, where the engine resumes exactly when it sent at most
+        // RESUME_SLACK ids past it before the cancel took (they are its history too); an engine that ran further is continued after
+        // all it sent, so nothing is computed again; never past an id that would have ended the reasoning or the reply
+        let past = self.ids.len() - self.kept;
+        let upto = if past <= RESUME_SLACK { self.kept } else { self.ids.len() };
+        let end = self.kept + self.ids[self.kept..upto].iter().position(|id| *id == te || self.stop_ids.contains(id)).unwrap_or(upto - self.kept);
+        self.held = self.ids[..end].to_vec();
+        self.held.push(te);
+        self.flush(out);
+        let (old, kept) = (self.req_id, self.kept);
+        self.completion_before = kept;
+        self.kept = 0;
+        let req_id = match self.submit_follow_up(tail).await {
+            Ok(id) => id,
+            Err(e) => {
+                (self.kept, self.completion_before) = (kept, 0);
+                self.held.clear();
+                return Err(e);
+            }
+        };
+        eprintln!("req {old} session {}: loop repair: the reasoning ended after {kept} tokens; the answer comes as req {req_id}", self.session_id);
+        // the client: the end of the reasoning, so what follows is the answer (on the raw routes deepseek-recipe's parser sees it too)
+        self.feed(crate::encoding::THINK_END, out);
+        self.cached_before = Some(cached);
+        self.ids.clear();
+        self.gen_bytes.clear();
+        self.gen_ends.clear();
+        self.dec = StreamDecoder::default();
+        self.stopper = StopMatcher::new(self.stops.clone());
+        self.repaired = true;
+        self.app.repair.repaired.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Loop Repair's follow-up: the prompt, then `held`, on the same session, as the request went (its weights path, stop ids,
+    /// temperature; a client's seed becomes a derived one) but at top_p 1.0 and with what is left of its max_tokens. It goes the way the
+    /// request went: a text request continues the entry the engine reported (`tail`: its epoch and the ids it holds, the prompt and all
+    /// but the last id it sent) and carries only the ids after them; without one (an engine of the older protocol, or `PrefixGone`) it
+    /// carries its whole prompt, and a request with images always does, with its images (what the engine computes again may be an
+    /// image's). Returns the follow-up's request id; Err: nothing was sent.
+    async fn submit_follow_up(&mut self, tail: Option<crate::protocol::DoneTail>) -> Result<u64, String> {
+        let tpl = self.repair.as_ref().ok_or("no request to repeat")?;
+        let (mut submit, meta, ctx) = (tpl.submit.clone(), tpl.meta.clone(), tpl.ctx);
+        let left = (tpl.max_tokens as usize).saturating_sub(self.completion_before + self.kept).max(1) as u32;
+        let with_images = !self.images.is_empty();
+        let n_prompt = self.n_prompt;
+        let continues = tail.filter(|t| !with_images && t.epoch != 0 && t.n_hist as usize >= n_prompt);
+        let mut whole_prompt = None;
+        let ids = match continues {
+            Some(t) => {
+                let cut = (t.n_hist as usize).min(n_prompt + self.held.len() - 1);
+                submit.prefix = Some((t.epoch, cut as u32));
+                submit.prefix_hint = cut as u32;
+                self.held[cut - n_prompt..].to_vec()
+            }
+            None => {
+                let prompt = if self.from == Cut::START {
+                    self.suffix.clone()
+                } else {
+                    // a request that continued an entry holds only its suffix: the whole prompt is tokenised, as `resend` does
+                    let (app, text) = (self.app.clone(), self.prompt_text.clone());
+                    let w = tokio::task::spawn_blocking(move || app.tok.encode_parallel(&text, app.cfg.tokenize_threads)).await.map_err(|e| e.to_string())?;
+                    whole_prompt = Some(w.clone());
+                    w
+                };
+                if with_images {
+                    submit.images = Some(self.repair_images.take().ok_or("the request's images are no longer held")?);
+                }
+                submit.prefix = None;
+                submit.prefix_hint = (prompt.len() + self.held.len() - 1) as u32;
+                let mut ids = prompt;
+                ids.extend_from_slice(&self.held);
+                ids
+            }
+        };
+        let n_total = submit.prefix.map_or(0, |(_, n)| n as usize) + ids.len();
+        submit.max_new_tokens = reply_room(ctx, n_total, left).ok_or("no room left in the window for an answer")?;
+        submit.prompt = ids;
+        submit.base_session_id = 0; // the session's own entry, never a fork's base
+        submit.top_p = 1.0;
+        if submit.flags & FLAG_SEED != 0 {
+            submit.seed = submit.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        }
+        let meta = ReqMeta { prompt_tokens: n_total as u32, ..meta };
+        let (req_id, rx) = self.app.engine.submit(submit, meta)?;
+        if let Some(w) = whole_prompt {
+            // the session's cuts come from the whole prompt that went
+            self.from = Cut::START;
+            self.state = Resume::start();
+            self.n_prompt = w.len();
+            self.suffix = w;
+        }
+        self.req_id = req_id;
+        self.rx = rx;
+        Ok(req_id)
+    }
+
     /// The request ended without the session's state being known: the session is as it was before it, or gone if it never had one.
     fn give_up(&self) {
         if self.app.sessions.lock().unwrap().give_up(self.session_id) {
@@ -1191,6 +1371,12 @@ impl Gen {
         !self.prompt_text.ends_with(crate::encoding::THINK_END)
     }
 }
+
+/// Loop Repair: how many ids the engine may have sent past the reasoning the client got (before the guard's cancel took) for the
+/// follow-up to still start right after that reasoning. The engine restarts a held conversation exactly within the last 128 positions
+/// anything wrote (docs/engine.md, "Exact reuse": q - 128 >= w - 256), and the drafts and a step queued ahead write past the history's
+/// end; further back it would compute again from a snapshot, or from 0.
+const RESUME_SLACK: usize = 64;
 
 /// Where a reply's parser starts: in the answer when the prompt already ends the reasoning (`</think>`: chat mode, or a continued
 /// reasoning closed with `close_reasoning`), else where the request's mode starts it.
@@ -1274,6 +1460,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     };
     let meta = ReqMeta { key_label: p.key_label.clone(), ablit, prompt_tokens: n_prompt as u32, endpoint: ENDPOINT, priority: PRIORITY };
     let retry = prefix.then(|| Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
+    let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
     let submit = Submit { prompt: ids.clone(), prefix: prefix.then_some((epoch, from.ids)), ..template };
     let (req_id, rx) = match app.engine.submit(submit, meta) {
         Ok(x) => x,
@@ -1301,6 +1488,14 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         parser: StreamParser::with_tools(parser_start(&p.prompt, p.mode), p.tools),
+        repair,
+        stops: p.stops.clone(),
+        repairing: false,
+        repaired: false,
+        completion_before: 0,
+        cached_before: None,
+        held: Vec::new(),
+        repair_images: None,
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1399,7 +1594,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     }
     // The images' rows go with every request that has them, the reused part's too: the engine restarts
     // from the latest state it can rebuild at or before the shared prefix, which may lie inside an image.
-    let submit = Submit {
+    let template = Submit {
         req_id: 0,
         session_id,
         base_session_id,
@@ -1415,11 +1610,17 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         n_top_logprobs: 0,
         prefix_hint: hint,
         stop_ids: stop_ids.clone(),
-        prompt: ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
+        prompt: Vec::new(),
+        images: None,
         prefix: None,
     };
     let meta = ReqMeta { key_label: p.key_label.clone(), ablit, prompt_tokens: ids.len() as u32, endpoint: ENDPOINT, priority: PRIORITY };
+    let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
+    let payload = crate::vision::payload(&starts, enc); // the encoder's buffer itself, not a copy
+    let start = parser_start(&text, p.mode);
+    // Loop Repair: a reply that starts in its reasoning keeps its images until the reasoning ends, for a follow-up (which carries them)
+    let repair_images = (app.repair.on() && start == ThinkingMode::Thinking).then(|| payload.clone());
+    let submit = Submit { prompt: ids.clone(), images: Some(payload), ..template };
     let (req_id, rx) = match app.engine.submit(submit, meta) {
         Ok(x) => x,
         Err(e) => {
@@ -1428,7 +1629,6 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         }
     };
     eprintln!("req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; plan: {describe}");
-    let start = parser_start(&text, p.mode);
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1446,6 +1646,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         parser: StreamParser::with_tools(start, p.tools),
+        repair,
+        stops: p.stops.clone(),
+        repairing: false,
+        repaired: false,
+        completion_before: 0,
+        cached_before: None,
+        held: Vec::new(),
+        repair_images,
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1473,6 +1681,8 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     if let Err(e) = crate::video::expand(&mut req, app.cfg.image_addr()).await {
         return if e.starts_with("cannot read") { bad_request(e) } else { error(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) };
     }
+    // Loop Repair: looped spans of earlier turns' reasoning are cut before the model reads them (the client's copy is not touched)
+    app.repair.clean(&mut req);
     let mut p = match prepare(&app.cfg, &req) {
         Ok(p) => p,
         Err(e) => return bad_request(e),
@@ -1669,6 +1879,8 @@ pub(crate) mod tests {
             default_temperature: 1.0,
             default_top_p: 0.95,
             loop_guard: None,
+            loop_repair: false,
+            loop_repair_file: None,
             tokenize_threads: 1,
             dump_dir: None,
             hold: Duration::from_secs(600),
@@ -2350,6 +2562,9 @@ mod cancel_test;
 #[cfg(test)]
 #[path = "server_prefix_test.rs"]
 mod prefix_test;
+#[cfg(test)]
+#[path = "server_repair_test.rs"]
+mod repair_test;
 
 #[cfg(test)]
 #[path = "server_pixels_test.rs"]

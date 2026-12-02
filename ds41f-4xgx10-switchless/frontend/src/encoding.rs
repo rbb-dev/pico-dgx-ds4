@@ -1271,6 +1271,11 @@ impl StreamParser {
         self.hold = true;
     }
 
+    /// Whether the reply is still in its reasoning (no `</think>` seen yet in a thinking-mode reply).
+    pub fn in_reasoning(&self) -> bool {
+        self.phase == Phase::Reasoning
+    }
+
     pub fn tool_calls_seen(&self) -> usize {
         self.calls
     }

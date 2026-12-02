@@ -8,7 +8,9 @@
 //!
 //! Script, from the decoded prompt: reasoning if the prompt ends in `<think>`; then, for the last
 //! user turn, `MOCK_TOOL <name> <json args>` → that tool call, one call for each such word in the turn (if tools are in the prompt),
-//! `MOCK_RAW <text>` → exactly that text, then EOS (a malformed or hand-made reply), `MOCK_LOOP` → a repeating sentence, `MOCK_LONG <n>` → n numbered filler words, a tool result → a reply
+//! `MOCK_RAW <text>` → exactly that text, then EOS (a malformed or hand-made reply), `MOCK_LOOP` → a repeating sentence, `MOCK_THINK_LOOP` → a thinking reply that loops in its reasoning and answers once
+//! the prompt ends the reasoning (`MOCK_THINK_LOOP_TWICE`: the answer loops too; `MOCK_THINK_LOOP_GONE`: the cancelled run's
+//! conversation is dropped after its DONE), `MOCK_LONG <n>` → n numbered filler words, a tool result → a reply
 //! quoting it, anything else → a reply quoting the user.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
@@ -49,8 +51,9 @@ pub enum Seen {
     Closed,
     /// the version a front-end's HELLO said
     Hello(u32),
-    /// a SUBMIT: the session and its base, the prefix it named (epoch, ids), the ids it carried, and whether it had images
-    Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, images: bool },
+    /// a SUBMIT: the session and its base, the prefix it named (epoch, ids), the ids it carried, whether it had images, its flags,
+    /// seed and top_p (in thousandths)
+    Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, images: bool, flags: u32, seed: u64, top_p_milli: u32 },
     /// the image part of a SUBMIT that had one, byte for byte, and whether it was pixels (FLAG_PIXELS) or rows
     Images { pixels: bool, part: Vec<u8> },
 }
@@ -155,7 +158,16 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
                 break;
             }
             Frame::Submit(s) => {
-                note(&cfg, Seen::Submit { session: s.session_id, base: s.base_session_id, prefix: s.prefix, n_prompt: s.prompt.len(), images: s.images.is_some() });
+                note(&cfg, Seen::Submit {
+                    session: s.session_id,
+                    base: s.base_session_id,
+                    prefix: s.prefix,
+                    n_prompt: s.prompt.len(),
+                    images: s.images.is_some(),
+                    flags: s.flags,
+                    seed: s.seed,
+                    top_p_milli: (s.top_p * 1000.0).round() as u32,
+                });
                 if let (Some(part), true) = (&s.images, cfg.seen.is_some()) {
                     note(&cfg, Seen::Images { pixels: s.flags & FLAG_PIXELS != 0, part: part.clone() });
                 }
@@ -494,7 +506,11 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
         };
         done.tail = (ver == VERSION_PREFIX).then_some(DoneTail { epoch, n_hist: hist.len() as u32 });
         let n_reported = hist.len();
-        ss.insert(s.session_id, Entry { hist, ablit, epoch, n_reported });
+        if script.forget {
+            ss.remove(&s.session_id);
+        } else {
+            ss.insert(s.session_id, Entry { hist, ablit, epoch, n_reported });
+        }
     } else {
         sessions.lock().unwrap().remove(&s.session_id);
         done.tail = (ver == VERSION_PREFIX).then_some(DoneTail { epoch: 0, n_hist: 0 });
@@ -509,6 +525,9 @@ struct Script {
     /// the answer, then EOS; repeated without EOS if endless
     body: String,
     endless: bool,
+    /// `MOCK_THINK_LOOP_GONE`: a cancelled run's conversation is dropped right after its DONE (as an entry that left both the store
+    /// and the disk tier is), so a request that names it is answered `PrefixGone`
+    forget: bool,
 }
 
 fn snippet(s: &str, n: usize) -> String {
@@ -534,6 +553,7 @@ fn script(prompt: &str) -> Script {
     }
     let mut text = String::new();
     let mut endless = false;
+    let mut forget = false;
     if let Some(r) = tool_result {
         text.push_str(&format!("The tool returned: {}", snippet(r, 200)));
     } else if let Some(p) = last_user.find("MOCK_RAW ") {
@@ -551,6 +571,21 @@ fn script(prompt: &str) -> Script {
             .collect();
         text.push_str("Calling the tool.");
         text.push_str(&render_tool_calls(&calls));
+    } else if last_user.contains("MOCK_THINK_LOOP") {
+        // Loop Repair's test: a thinking reply loops inside its reasoning (no `</think>`); a prompt that already ends the reasoning
+        // (the repair's follow-up) gets an answer
+        if thinking {
+            prefix.clear();
+            prefix.push_str("Mock reasoning: the check is done. ");
+            text.push_str("The final answer. ");
+            endless = true;
+            forget = last_user.contains("MOCK_THINK_LOOP_GONE");
+        } else if last_user.contains("MOCK_THINK_LOOP_TWICE") {
+            text.push_str("Again and again. "); // the answer loops too
+            endless = true;
+        } else {
+            text.push_str("Mock answer after the closed reasoning.");
+        }
     } else if last_user.contains("MOCK_LOOP") {
         text.push_str("Let me think about this again. ");
         endless = true;
@@ -562,5 +597,5 @@ fn script(prompt: &str) -> Script {
     } else {
         text.push_str(&format!("Mock reply to: {}", snippet(last_user, 200)));
     }
-    Script { prefix, body: text, endless }
+    Script { prefix, body: text, endless, forget }
 }

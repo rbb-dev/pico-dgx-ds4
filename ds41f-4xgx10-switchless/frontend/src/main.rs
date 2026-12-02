@@ -26,6 +26,9 @@ fn usage() -> ! {
                                 of --thinking and --no-thinking wins); requests can override it
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
       --no-loop-guard           do not stop repetition loops
+      --loop-repair on|off      when the guard sees a loop in the reasoning, end the reasoning there and let the model answer in
+                                the same reply, and cut looped spans out of earlier turns' reasoning (default on; the dashboard's
+                                LOOP REPAIR switch changes it live and keeps the choice in front-settings.json beside --table-file)
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
@@ -174,6 +177,8 @@ fn serve(args: &[String]) {
         default_temperature: parse_opt(args, "--temperature", dsfront::served::TEMPERATURE),
         default_top_p: parse_opt(args, "--top-p", dsfront::served::TOP_P),
         loop_guard: if args.iter().any(|a| a == "--no-loop-guard") { None } else { Some(Default::default()) },
+        loop_repair: opt(args, "--loop-repair").map_or(true, |v| v != "off"),
+        loop_repair_file: opt(args, "--table-file").map(|t| std::path::PathBuf::from(t).with_file_name("front-settings.json")),
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", dsfront::served::HOLD_S)),

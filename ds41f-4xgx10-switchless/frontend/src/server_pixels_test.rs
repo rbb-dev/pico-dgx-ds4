@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// An image the stand-in workers know by its URL: `data:image/png;base64,G<n_h>x<n_w>x<tag>`.
-fn image_url(n_h: u16, n_w: u16, tag: u32) -> String {
+pub(super) fn image_url(n_h: u16, n_w: u16, tag: u32) -> String {
     format!("data:image/png;base64,G{n_h}x{n_w}x{tag}")
 }
 
@@ -25,7 +25,7 @@ fn grid_of(url: &str) -> (u16, u16, u64) {
 /// A stand-in worker on a local port that answers any number of requests: `pixels` is the media worker (the padded pixels, each byte
 /// its image's tag, one frame per image and an end frame), otherwise the encoder container (rows of zeros). An image with tag 413
 /// is refused as the media worker refuses an image over its pixel limit (an error frame). Every request it was sent is kept.
-async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
+pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -84,7 +84,7 @@ async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
 }
 
 /// The synthetic tokenizer with the image placeholder at the id the front-end expects (129264).
-fn tokenizer() -> Arc<crate::tokenizer::Tokenizer> {
+pub(super) fn tokenizer() -> Arc<crate::tokenizer::Tokenizer> {
     let added = format!(r#""added_tokens":[{{"id":{},"content":{},"special":true,"normalized":false}},"#, crate::vision::IMAGE_TOKEN_ID, serde_json::to_string(crate::encoding::IMAGE_PLACEHOLDER).unwrap());
     let json = crate::tokenizer::synthetic::json().replacen(r#""added_tokens":["#, &added, 1);
     Arc::new(crate::tokenizer::Tokenizer::from_json(&json).expect("tokenizer"))

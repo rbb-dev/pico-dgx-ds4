@@ -489,6 +489,22 @@ and IBM Plex Mono, by IBM Corp.; SIL Open Font License 1.1) are served by dsfron
 
 ## Serving and operating
 
+**Loop Repair.** A repetition loop the front-end's guard finds in the reasoning ends the reasoning, not the reply: the engine's job
+is cancelled, and one more request on the same conversation (the prompt, the reasoning the client got, `</think>`, at top_p 1.0) writes
+the answer into the same response; the looped span is cut out of that turn's reasoning before the next turn is rendered. Every route
+(chat, `/v1/messages`, `/v1/responses`), streamed and whole, text and images; the follow-up goes the way its request went (a text
+request continues the entry the engine holds with one or two ids; a request with images carries its whole prompt and its images).
+The idea is xCreate's (Inferencer's "Thinking Detection"). [README, Loop Repair](README.md#loop-repair)
+- Settings: front-end `--loop-repair on|off` (on); the dashboard's LOOP REPAIR switch, kept in `front-settings.json` beside the session
+  table; the counts in the status (`loop_repair`).
+- Measured: a recorded 749,363-token agent conversation's 10 first loops, 10 trials each: 100 of 100 answered at the first attempt
+  (continuing the loop as it was: 35; a bridge sentence: 52); the next turn with the loop's lines: 16-17 of 100 looped, without: 0.
+  Served, that conversation (with a screenshot) drawn 64 times: 0 without an answer (10 with Loop Repair off); each follow-up computed
+  one or two ids from the engine's live state, 58-63 ms.
+- Test: `server_repair_test` (12: off as before; text, images as rows and as pixels, the three routes, streamed and whole; the follow-up
+  naming the held entry; `--no-prefix`; the conversation dropped before the follow-up; an engine that ran on past the cancel; seed and
+  `-ablit`; a looping answer; the history cleanup) and `repair.rs`'s 4 (the looped-span detector, the three formats, the switch's file).
+
 **Continuing a reply's reasoning (DeepSeek's prefix continuation).** On `/v1/chat/completions`, a last assistant message with
 `"prefix": true`, empty `content` and `tool_calls`, and the reasoning so far in `reasoning_content` is continued, not closed: the prompt
 is the conversation's own, ending in `<think>`, then that reasoning (as deepseek-recipe renders a message marked `prefix`). With `"close_reasoning": true` as well, the reasoning ends where it stands (`</think>` follows it) and the reply is the
