@@ -735,6 +735,14 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     if msgs.is_empty() {
         return Err("messages must not be empty".into());
     }
+    // DeepSeek's prefix continuation (its API's `prefix: true` with the partial `reasoning_content` of the last assistant message): that
+    // message is continued, not closed. The rest renders as any request, whose generation prompt ends in `<think>`, and the reasoning
+    // so far follows it, as deepseek-recipe renders a continuation. Only the reasoning is continued here.
+    let continued = msgs.last().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant") && truthy(m.get("prefix")));
+    let msgs: &[Value] = if continued.is_some() { &msgs[..msgs.len() - 1] } else { msgs };
+    if msgs.is_empty() {
+        return Err("a continued assistant message needs the conversation before it".into());
+    }
     if let Some(n) = r.get("n").filter(|v| !v.is_null()) {
         if num_i64(n) != Some(1) {
             return Err("only n = 1 is supported".into());
@@ -795,7 +803,23 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (mut prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    if let Some(m) = continued {
+        let empty = |k: &str| m.get(k).map_or(true, |v| v.is_null() || v.as_str() == Some("") || v.as_array().is_some_and(Vec::is_empty));
+        if mode != ThinkingMode::Thinking || !empty("content") || !empty("tool_calls") {
+            return Err("prefix continuation continues the reasoning only: thinking on, content and tool_calls empty".into());
+        }
+        if !prompt.ends_with(crate::encoding::THINK_START) {
+            return Err("the conversation before a continued assistant message must end with a user, tool or system turn".into());
+        }
+        let so_far = m.get("reasoning_content").and_then(Value::as_str).unwrap_or("");
+        prompt.push_str(&so_far.replace(crate::encoding::IMAGE_PLACEHOLDER, "<|deepseek_image|>"));
+        // `close_reasoning: true`: the reasoning ends where it stands and the reply is the answer (the prompt ends in `</think>`, where
+        // the reply's parser starts in the content)
+        if truthy(m.get("close_reasoning")) {
+            prompt.push_str(crate::encoding::THINK_END);
+        }
+    }
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
@@ -1161,9 +1185,17 @@ impl Gen {
         }
     }
 
+    /// The reply starts in the reasoning: the prompt ends in `<think>`, or in the reasoning a continuation carries (chat mode's prompt
+    /// ends in `</think>`).
     fn parser_was_thinking(&self) -> bool {
-        self.prompt_text.ends_with(crate::encoding::THINK_START)
+        !self.prompt_text.ends_with(crate::encoding::THINK_END)
     }
+}
+
+/// Where a reply's parser starts: in the answer when the prompt already ends the reasoning (`</think>`: chat mode, or a continued
+/// reasoning closed with `close_reasoning`), else where the request's mode starts it.
+fn parser_start(prompt: &str, mode: ThinkingMode) -> ThinkingMode {
+    if prompt.ends_with(crate::encoding::THINK_END) { ThinkingMode::Chat } else { mode }
 }
 
 impl Drop for Gen {
@@ -1268,7 +1300,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: StreamParser::with_tools(parser_start(&p.prompt, p.mode), p.tools),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1396,6 +1428,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         }
     };
     eprintln!("req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; plan: {describe}");
+    let start = parser_start(&text, p.mode);
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1412,7 +1445,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: StreamParser::with_tools(start, p.tools),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1678,6 +1711,56 @@ pub(crate) mod tests {
             let e = effort_budget(Some(&v), 75).expect_err(&v.to_string());
             assert!(e.contains(&format!("invalid reasoning_effort {v};")), "the message quotes what was sent: {e}");
         }
+    }
+
+    /// DeepSeek's prefix continuation: a last assistant message with `prefix: true` is continued from its reasoning (the prompt
+    /// is the conversation's own generation prompt, `<｜Assistant｜><think>`, then that reasoning: deepseek-recipe's rendering),
+    /// with tools in the request too; anything else about it is refused, and an unmarked last assistant message is unchanged.
+    #[test]
+    fn prefix_continues_the_reasoning() {
+        let cfg = ServerConfig { encoding: Encoding::V41_1017, ..cfg() };
+        let tools = json!([{"type": "function", "function": {"name": "run", "description": "Run", "parameters": {"type": "object", "properties": {}}}}]);
+        let conv = json!([{"role": "user", "content": "Check the worker."}]);
+        let body = |extra: Option<Value>| {
+            let mut m = conv.as_array().unwrap().clone();
+            m.extend(extra);
+            json!({"messages": m, "tools": tools, "thinking": {"type": "enabled"}})
+        };
+        let open = prepare(&cfg, &body(None)).unwrap().prompt;
+        assert!(open.ends_with("<｜Assistant｜><think>"), "{open}");
+        let part = "The worker stopped. I should restart it.\n\nHmm, OK. Let me step back.";
+        let cont = json!({"role": "assistant", "content": "", "reasoning_content": part, "prefix": true});
+        let p = prepare(&cfg, &body(Some(cont.clone()))).unwrap();
+        assert_eq!(p.prompt, format!("{open}{part}"), "continued, not closed");
+        assert_eq!(p.mode, ThinkingMode::Thinking);
+        // content, tool calls or chat mode with a continuation: refused, never rendered some other way
+        let mut with_content = cont.clone();
+        with_content["content"] = json!("Restarting.");
+        assert!(prepare(&cfg, &body(Some(with_content))).is_err());
+        let mut with_calls = cont.clone();
+        with_calls["tool_calls"] = json!([{"id": "c", "type": "function", "function": {"name": "run", "arguments": "{}"}}]);
+        assert!(prepare(&cfg, &body(Some(with_calls))).is_err());
+        let mut chat = body(Some(cont.clone()));
+        chat["thinking"] = json!({"type": "disabled"});
+        assert!(prepare(&cfg, &chat).is_err());
+        assert!(prepare(&cfg, &json!({"messages": [cont], "thinking": {"type": "enabled"}})).is_err(), "nothing before it");
+        // without `prefix` a last assistant message renders as it always did (closed)
+        let mut closed = cont.clone();
+        closed.as_object_mut().unwrap().remove("prefix");
+        assert_ne!(prepare(&cfg, &body(Some(closed))).unwrap().prompt, format!("{open}{part}"));
+        // `close_reasoning: true`: the reasoning ends where it stands and the reply starts in the answer (the prompt ends in `</think>`,
+        // where the reply's parser starts in the content, as chat mode's prompt does); still refused with content, calls or chat mode
+        let mut close = cont.clone();
+        close["close_reasoning"] = json!(true);
+        let p = prepare(&cfg, &body(Some(close.clone()))).unwrap();
+        assert_eq!(p.prompt, format!("{open}{part}</think>"), "the reasoning closed, the answer next");
+        assert_eq!(p.mode, ThinkingMode::Thinking);
+        let mut close_content = close.clone();
+        close_content["content"] = json!("Restarting.");
+        assert!(prepare(&cfg, &body(Some(close_content))).is_err());
+        let mut close_off = cont.clone();
+        close_off["close_reasoning"] = json!(false);
+        assert_eq!(prepare(&cfg, &body(Some(close_off))).unwrap().prompt, format!("{open}{part}"), "false: continued as before");
     }
 
     /// What this server answered before the validation, for every input it took: the same budget now.

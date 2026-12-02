@@ -57,7 +57,12 @@ async fn rig_with(tag: &str, mock_version: u32, prefix: bool) -> Rig {
 
 /// One non-streaming chat request; the answer's JSON.
 async fn chat(addr: std::net::SocketAddr, messages: Value) -> Value {
-    let body = json!({"messages": messages, "max_tokens": 300}).to_string();
+    post(addr, json!({"messages": messages, "max_tokens": 300})).await
+}
+
+/// A whole chat request body, answered whole (not streamed).
+async fn post(addr: std::net::SocketAddr, body: Value) -> Value {
+    let body = body.to_string();
     let mut s = TcpStream::connect(addr).await.unwrap();
     let head = format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
     s.write_all(head.as_bytes()).await.unwrap();
@@ -302,4 +307,26 @@ async fn the_dashboard_cannot_be_framed() {
         assert!(head.contains("content-security-policy: frame-ancestors 'none'"), "{path}: {head}");
         assert!(!head.contains("script-src"), "{path}: {head}");
     }
+}
+
+/// A continued reasoning with `close_reasoning: true` ends the thinking where it stands: what the model writes next is the answer, so
+/// the client gets it as `content`, not as reasoning (the parser starts where the prompt ends: after `</think>`, as chat mode's does).
+/// Without `close_reasoning` the same continuation is reasoning, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_reasoning_streams_the_answer_as_content() {
+    let r = rig("close", VERSION_PREFIX).await;
+    let conv = |close: bool| {
+        json!({"messages": [
+            {"role": "user", "content": "MOCK_RAW Hello there."},
+            {"role": "assistant", "content": "", "reasoning_content": "I checked it. The final answer. The final answer.", "prefix": true,
+             "close_reasoning": close}],
+            "thinking": {"type": "enabled"}, "max_tokens": 300})
+    };
+    let v = post(r.addr, conv(true)).await;
+    let m = &v["choices"][0]["message"];
+    assert_eq!(m["content"].as_str(), Some("Hello there."), "closed: the reply is the answer: {v}");
+    assert!(m["reasoning_content"].as_str().unwrap_or("").is_empty(), "closed: no reasoning: {v}");
+    let v = post(r.addr, conv(false)).await;
+    let m = &v["choices"][0]["message"];
+    assert_eq!(m["reasoning_content"].as_str(), Some("Hello there."), "continued: the reply is still reasoning: {v}");
 }

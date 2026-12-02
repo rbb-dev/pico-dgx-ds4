@@ -489,6 +489,13 @@ and IBM Plex Mono, by IBM Corp.; SIL Open Font License 1.1) are served by dsfron
 
 ## Serving and operating
 
+**Continuing a reply's reasoning (DeepSeek's prefix continuation).** On `/v1/chat/completions`, a last assistant message with
+`"prefix": true`, empty `content` and `tool_calls`, and the reasoning so far in `reasoning_content` is continued, not closed: the prompt
+is the conversation's own, ending in `<think>`, then that reasoning (as deepseek-recipe renders a message marked `prefix`). With `"close_reasoning": true` as well, the reasoning ends where it stands (`</think>` follows it) and the reply is the
+answer, streamed as `content`: the reply's parser starts in the answer whenever the prompt already ends the reasoning. Anything else
+about a marked message (content, tool calls, thinking off, nothing before it) is refused with 400. Loop Repair builds on both.
+- Test: `prefix_continues_the_reasoning` (the rendering, `close_reasoning`, the refusals) and `a_closed_reasoning_streams_the_answer_as_content`.
+
 **Anthropic's Messages API and OpenAI's Responses API.** The front-end serves `/v1/messages` (with `/v1/messages/count_tokens`)
 and `/v1/responses` beside `/v1/chat/completions`. DeepSeek's deepseek-recipe (MIT; the DeepSeek-V4.1-Flash-1017 model card names it
 for production use) converts each request and renders its prompt, and its stream processor writes the protocol's events from the
