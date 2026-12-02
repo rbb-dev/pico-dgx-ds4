@@ -1492,7 +1492,7 @@ mod tests {
         has("const ext = headSwitch('extend', 'Allow 4M context',");
         has("h('div', { class: 'tiles' }, lossy.el, ext.el, eng.el, names.el)");
         // every header tile's value line is as tall as a switch, so the four headings, values and notes sit on the same lines
-        has(".light .htile .v { min-height: 32px; }");
+        has(".light .htile .v { min-height: 24px; }");  // as tight as the dark look
         gone("extBox");
         // a line's phase: ink decoding, purple prefilling, amber queued (each look's own); a prefilling line's bar is the full purple
         has("setColor(c[1], dec ? 'var(--ph-dec)' : filling ? 'var(--ph-pre)' : 'var(--ph-queued)');");
@@ -1950,9 +1950,11 @@ mod tests {
         // the board's places; the empty STORE row is gone
         assert!(page.contains("\"engine engine\" \"lines plots\" \"health health\" \"reading fans\";"));
         assert!(!page.contains("\"store store\"") && !page.contains("\"engine\" \"store\""), "no empty store row");
-        // whitespace instead of boxes: the parts 34 px apart down the page and 56 px across, the page as wide as a 1920 screen
-        assert!(page.contains(".board { gap: 34px 56px; }"));
-        assert!(page.contains("main#view { max-width: 1920px; padding: 28px clamp(16px, 2vw, 40px) 64px; }"));
+        // whitespace instead of boxes, as tight as the dark look's (the light page fits the screen): the parts 14 px apart
+        // down the page and 28 px across, the page as wide as a 1920 screen
+        assert!(page.contains(".board { gap: 14px 28px; }"));
+        assert!(page.contains("main#view { max-width: 1920px; padding: 10px clamp(16px, 2vw, 40px) 16px; }"));
+        assert!(page.contains(".light .lrow { min-height: 13px;"), "the Lines rows as close as the dark look's");
         assert!(page.contains(".box { background: transparent; border: 0; padding: 0;"));
         // LINES keeps its title, with its counts on the right
         assert!(!page.contains("b.el.querySelector('.bhead').remove();"));
