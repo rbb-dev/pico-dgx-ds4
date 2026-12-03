@@ -1026,8 +1026,34 @@ Model::PoolStats Model::pool_stats() const {
   PoolStats p;
   p.numbers = c.numbers, p.free = c.free, p.held = c.held, p.shared = c.shared, p.reserved = c.reserved;
   p.number_bytes = c.number_bytes, p.image_numbers = c.image_numbers, p.on_lines = c.on_lines, p.in_memory = c.in_memory;
-  p.on_disk = c.on_disk, p.sharing = c.sharing;
+  p.on_disk = c.on_disk, p.sharing = c.sharing, p.partly = c.partly;
   return p;
+}
+Model::HeldKinds Model::held_kinds() const {
+  HeldKinds h;
+  if (!d_->core) return h;
+  const StoreCore::HeldKinds c = d_->core->held_kinds();
+  static_assert(HeldKinds::kKinds == StoreCore::kHkKinds, "the model's kinds are the core's");
+  for (int k = 0; k < HeldKinds::kKinds; ++k) h.all[k] = c.all[k], h.zone[k] = c.zone[k];
+  h.zone_from = c.zone_from;
+  return h;
+}
+std::string Model::held_line() const {
+  if (!d_->core) return "";
+  const HeldKinds h = held_kinds();
+  const auto words = [](const uint64_t* v) {
+    char b[400];
+    std::snprintf(b, sizeof b, "%llu on lines of requests in flight, %llu on idle lines, %llu stored with an image, %llu stored without, %llu mapped ahead and unwritten, "
+                  "%llu in bookmarks, %llu in image rows, %llu shared",
+                  (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3], (unsigned long long)v[4],
+                  (unsigned long long)v[5], (unsigned long long)v[6], (unsigned long long)v[7]);
+    std::string r = b;
+    if (v[8]) r += ", " + std::to_string((unsigned long long)v[8]) + " that nothing names";
+    return r;
+  };
+  std::string r = "held numbers by kind: " + words(h.all);
+  if (h.zone_from) r += "; at or above the lend zone (from " + std::to_string((unsigned long long)h.zone_from) + "): " + words(h.zone);
+  return r;
 }
 void Model::drain() { d_->drain(); }
 

@@ -2468,6 +2468,138 @@ void add_d417_host_rows(std::vector<Row>& v) {
   v.push_back({"H2h: a quarter number a pinned conversation holds, and an unnamed taken number: 1, nothing moved", Rule::kNone, h2h_refused, 400, false});
 }
 
+// ---- B3: the held numbers by kind and the conversations partly on the SSD ----------------------------------------------------------
+
+// A world with a conversation of each kind of held number, and what each number is (by how it was made, not by the core's count):
+//   6 stored with bookmarks (the bookmark numbers, the lists' without an image)  1 on a line with a request in flight, mapped ahead past
+//   its saved mark too   2 on an idle line   3 stored, its pieces imaged   4 stored, nothing imaged   5 on an idle line (its request has
+//   finished), mapped ahead and not written
+//   a flight's image rows   8 and its fork 9, stored: the numbers they share
+struct HeldWorld {
+  std::unique_ptr<World> x;
+  std::map<uint32_t, int> kind;  // number -> StoreCore::HeldKind
+};
+std::unique_ptr<HeldWorld> held_world(World& w, const std::string& dir) {
+  auto h = std::make_unique<HeldWorld>();
+  h->x = std::make_unique<World>(1200, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, false, 8);
+  World& x = *h->x;
+  imager_on(x, false);
+  x.open_disk(400, dir);
+  const auto mark = [&](int k) {
+    for (uint32_t c = 1; c < x.alloc.numbers(); ++c)
+      if (x.alloc.taken(c) && !h->kind.count(c)) h->kind[c] = k;
+  };
+  bookmarked_conversation(x, 6, 4096, 1024);
+  for (const auto& sn : x.sess(6).snaps)
+    for (const uint32_t c : sn.second) h->kind[c] = StoreCore::kHkBookmarks;
+  for (const uint32_t c : x.sess(6).end) h->kind[c] = StoreCore::kHkBookmarks;
+  mark(StoreCore::kHkWithoutImage);
+  x.line(0, 1, 100000);  // a request in flight: its slot holds a reservation
+  const int saved_line = x.core->held(0);
+  x.core->ensure(0, 160000);  // and the pieces past its saved mark it writes as it goes: they are its own, not unwritten
+  NEED(x.core->held(0) > saved_line, "premise: the line in flight holds numbers past its saved mark");
+  mark(StoreCore::kHkRunning);
+  x.line(1, 2, 100000);
+  x.core->slot_unreserve(1);  // idle: the request on it has finished
+  mark(StoreCore::kHkIdle);
+  x.line(2, 3, 100000);
+  x.core->image(3, 1000, {});
+  x.core->settle(x.core->image_seq(), {});
+  x.core->slot_release(2);
+  for (int k = 0; k < kKvSlots; ++k)
+    for (size_t i = 0; i < x.sess(3).lists[k].size(); ++i) {
+      const Ref r = x.sess(3).lists[k][i];
+      if (r.is_number()) h->kind[r.num()] = i < x.sess(3).dl[k].size() && x.sess(3).dl[k][i] != Pool::kNone ? StoreCore::kHkWithImage : StoreCore::kHkWithoutImage;
+    }
+  x.line(3, 4, 100000);
+  x.core->slot_release(3);
+  mark(StoreCore::kHkWithoutImage);
+  x.core->slot_reserve(4, 40, 0), x.core->slot_attach(4, 5);
+  x.core->ensure(4, 100000);  // mapped ahead: no position saved in it
+  x.core->slot_unreserve(4);   // and its request has finished: the line is idle and keeps them
+  mark(StoreCore::kHkUnwritten);
+  x.core->img_take(7, 1000, -1);
+  mark(StoreCore::kHkImageRows);
+  x.line(5, 8, 100000);
+  x.core->slot_reserve(6, 40, 0), x.core->slot_attach(6, 9);
+  x.core->load(8, 40000, 6, 6);  // 9 forks 8 at 40,000: the full numbers below are shared
+  for (const Refs& l : x.sess(9).lists)
+    for (const Ref c : l)
+      if (c.is_number() && x.core->refs[c.num()] == 1) x.dev.wrote(c.num());  // the fork's own numbers are written, as its kernels would
+  x.core->save(9, 0, 40000, 6);
+  x.core->slot_release(5), x.core->slot_release(6);
+  mark(StoreCore::kHkWithoutImage);
+  for (auto& [c, k] : h->kind)
+    if (x.core->refs[c] > 1) k = StoreCore::kHkShared;
+  return h;
+}
+
+void held_kinds_row(World& w, const std::string& dir) {
+  auto h = held_world(w, dir);
+  World& x = *h->x;
+  uint64_t want[StoreCore::kHkKinds] = {};
+  for (const auto& [c, k] : h->kind) ++want[k];
+  for (int k = 0; k < StoreCore::kHkOther; ++k) NEED(want[k] > 0, "premise: every kind of held number is in the world, by how it was made");
+  NEED(want[StoreCore::kHkRunning] == x.core->held(0) && want[StoreCore::kHkUnwritten] == (uint64_t)x.core->held(4), "premise: the line's numbers are what its list holds");
+  NEED(h->kind.size() == x.alloc.held(), "premise: every held number is named by the world's building");
+  NEED(x.core->test_rule == w.core->test_rule && x.core->pool_stats().held == x.alloc.held(), "the pool's held numbers");
+  StoreCore::HeldKinds hk = x.core->held_kinds();
+  const char* names[StoreCore::kHkKinds] = {"running", "idle", "with image", "without image", "unwritten", "bookmarks", "image rows", "shared", "other"};
+  for (int k = 0; k < StoreCore::kHkKinds; ++k)
+    NEED(hk.all[k] == want[k], std::string("the count of ") + names[k] + ": " + std::to_string(hk.all[k]) + ", expected " + std::to_string(want[k]));
+  NEED(hk.sum_all() == x.alloc.held(), "the kinds add up to the pool's held numbers");
+  NEED(hk.zone_from == 0, "no lend zone: none is told");
+  for (int k = 0; k < StoreCore::kHkKinds; ++k) NEED(hk.zone[k] == 0, "no lend zone: no zone counts");
+  // the zone: the numbers at or above the middle of the taken ones
+  std::vector<uint32_t> held;
+  for (const auto& [c, k] : h->kind) held.push_back(c);
+  const uint32_t z = held[held.size() / 2];
+  x.alloc.set_zone(z);
+  uint64_t wz[StoreCore::kHkKinds] = {}, nz = 0;
+  for (const auto& [c, k] : h->kind)
+    if (c >= z) ++wz[k], ++nz;
+  NEED(nz > 0 && nz < h->kind.size(), "premise: the zone holds some of the numbers, not all");
+  hk = x.core->held_kinds();
+  NEED(hk.zone_from == z, "the zone's first number");
+  uint64_t zs = 0;
+  for (int k = 0; k < StoreCore::kHkKinds; ++k) {
+    NEED(hk.zone[k] == wz[k], std::string("the zone's count of ") + names[k] + ": " + std::to_string(hk.zone[k]) + ", expected " + std::to_string(wz[k]));
+    NEED(hk.all[k] == want[k], std::string("the whole pool's count of ") + names[k] + " is not changed by the zone");
+    zs += hk.zone[k];
+  }
+  NEED(zs == nz, "the zone's counts add up to its taken numbers");
+  // a number nothing names is told apart
+  x.alloc.take();
+  hk = x.core->held_kinds();
+  NEED(hk.all[StoreCore::kHkOther] == 1 && hk.sum_all() == x.alloc.held(), "a taken number nothing names is counted as such, and the sum still holds");
+}
+
+// pool_stats: a stored conversation with some pieces only on the SSD and some numbers held is a class of its own
+void partly_row(World& w, const std::string& dir) {
+  auto x = disk_world(w, dir);
+  x->line(0, 4, 100000);  // on a line
+  idle_conversation(*x, 1, 1);  // idle in memory
+  idle_conversation(*x, 2, 2);  // partly on the SSD
+  idle_conversation(*x, 3, 3);  // wholly on the SSD
+  for (int i = 0; i < 5; ++i) NEED(x->core->evict_piece(2, 9), "a piece of conversation 2 goes to the disk tier");
+  int steps = 0;
+  while (steps < 400 && x->core->evict_piece(3, 9)) ++steps;
+  NEED(x->sess(2).out() && x->sess(2).in_pool() > 0, "premise: 2 has pieces on the SSD and numbers held");
+  NEED(x->sess(3).out() && x->sess(3).in_pool() == 0 && !x->sess(1).out() && x->sess(4).line >= 0, "premise: 3 holds nothing, 1 is whole, 4 is on a line");
+  const StoreCore::PoolStats p = x->core->pool_stats();
+  NEED(p.on_lines == 1 && p.in_memory == 1 && p.partly == 1 && p.on_disk == 1, "on a line 1, in memory 1, partly 1, on the SSD 1: " + std::to_string(p.on_lines) + " " +
+       std::to_string(p.in_memory) + " " + std::to_string(p.partly) + " " + std::to_string(p.on_disk));
+}
+
+void add_held_rows(std::vector<Row>& v) {
+  v.push_back({"B3: the held numbers by kind: each number in one kind, the sum is the pool's held, the zone's counts, the unnamed", Rule::kNone, held_kinds_row, 10, false});
+  v.push_back({"B3: a line is running by its slot's reservation, not by the command's live list", Rule::kHeldByLive, held_kinds_row, 10, false});
+  v.push_back({"B3: a number mapped ahead is counted apart, not with its line", Rule::kHeldUnwrittenOnLine, held_kinds_row, 10, false});
+  v.push_back({"B3: a shared number is counted shared, not by its first name", Rule::kHeldSharedByFirst, held_kinds_row, 10, false});
+  v.push_back({"B3: the zone's counts are those at or above it only", Rule::kHeldZoneIgnored, held_kinds_row, 10, false});
+  v.push_back({"B3: a conversation partly on the SSD is its own class in pool_stats", Rule::kPartlyAsDisk, partly_row, 10, false});
+}
+
 void add_d417_rows(std::vector<Row>& v) {
   add_d417_host_rows(v);
   v.push_back({"H9: make_room + vacate on the serving shape, host time under the gate", Rule::kNone, h9_time, 10, false});
@@ -2870,6 +3002,7 @@ std::vector<Row> rows() {
   add_s4s_rows(v);
   add_imager_rows(v);
   add_d417_rows(v);
+  add_held_rows(v);
   return v;
 }
 

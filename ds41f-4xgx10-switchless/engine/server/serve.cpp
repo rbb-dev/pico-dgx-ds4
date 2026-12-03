@@ -701,6 +701,7 @@ class Server {
       lend_tick();
       split_tick();
       watch_tick();
+      held_tick();
       if (pfq_.empty()) publish();  // a prompt being prefilled publishes between its chunks' launch and wait (pf_piece), not between two chunks
       sweep();
       vit_rotate_wait();
@@ -3499,6 +3500,11 @@ class Server {
     sf.lossy = model::lossy_on() ? 1 : 0, sf.lossy_want = lossy_want_ ? 1 : 0;
     change_wait_state(t, &sf.change_wait_ms, &sf.change_wait_why);
     sf.moved_numbers_total = m_.moved_numbers_total();
+    {
+      const model::Model::HeldKinds hk = m_.held_kinds();
+      sf.held_running = hk.all[0], sf.held_idle = hk.all[1], sf.held_with_image = hk.all[2], sf.held_without_image = hk.all[3];
+      sf.held_unwritten = hk.all[4], sf.held_bookmarks = hk.all[5], sf.held_image_rows = hk.all[6], sf.held_shared = hk.all[7];
+    }
     sf.ctx_limit = (uint64_t)ctx_limit(), sf.ranks = (uint64_t)model::kRanks;
     if (m_.engram_lend_enabled()) {
       const model::Model::EngramLendInfo li = m_.engram_lend_info();
@@ -3558,6 +3564,19 @@ class Server {
     watch_line("as a command between turns");
   }
   double watch_at_ = 0;
+  // The held numbers by kind (Model::held_line), said in the log once a minute when they changed since the last time they were said (a busy
+  // answer says them too). Between two commands, on the engine thread: one walk of the store.
+  void held_tick() {
+    const double t = now_s();
+    if (t - held_at_ < 60) return;
+    held_at_ = t;
+    const std::string line = m_.held_line();
+    if (line.empty() || line == held_said_) return;
+    held_said_ = line;
+    std::printf("serve: %s\n", line.c_str());
+  }
+  double held_at_ = 0;
+  std::string held_said_;
   // DSGB10_STORE_CHECK=1: one line a reading that does not ride a decoding run, saying where it ran (tests/watch_rides_test.py prompt reads them)
   void watch_line(const char* where) {
     static const bool on = std::getenv("DSGB10_STORE_CHECK") && std::atoi(std::getenv("DSGB10_STORE_CHECK")) == 1;

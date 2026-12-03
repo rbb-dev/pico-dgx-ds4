@@ -35,7 +35,7 @@ conversation that moves between a running line and the store copies nothing, and
 the pool. The pool first makes room by its ordinary eviction, then copies what sits in the cut to free chunks below it and renames it in
 the store's records: list entries, window bookmarks, end bookmarks, image rows and the lines' rows. Before anything moves, every name of
 every chunk in the cut is matched against its count; a busy answer says which chunk, its holder and why. A change that has no room is not
-asked for, and STATS says why it waits (`change_wait_ms`, `change_wait_why`, `moved_numbers_total`; 105 fields). `DSGB10_MOVE_CHECK=1`
+asked for, and STATS says why it waits (`change_wait_ms`, `change_wait_why`, `moved_numbers_total`). `DSGB10_MOVE_CHECK=1`
 sums every moved pair and stops a rank whose pair differs. Fault-build seams: `DSGB10_ALLOC_TOP=1`, `DSGB10_MOVE_FAULT=rank:R[,first:img]`,
 CONFIG `test_loan_gate` (`DSGB10_LOAN_GATE` in the tests' settings).
 - Measured on four Sparks: a conversation forked at a bookmark crosses to factor 32 in 0.48 s and its whole reply equals a cold read bit
@@ -52,6 +52,20 @@ is asked again at the next pass, and a window answers wait and is asked again wi
 - Test: `reclaim_test` (a command that takes chunks names every request in flight, paused ones too; one that takes none names the running
   requests only) and `store_core_test` (a conversation on no line that a command names keeps its pieces through the room it makes; one it
   does not name gives them up).
+
+**Held chunks by kind.** Every chunk the store holds is counted in one kind: on lines of requests in flight (a request in flight writes
+past its saved end as it goes, so all its line's chunks are its own), on idle lines, stored with an image on the SSD, stored without one,
+mapped ahead and not written (what a finished line holds past its saved end), in bookmarks, in image rows, and shared (named more than
+once: by conversations, bookmarks or image rows). STATS carries the eight (`held_running` to `held_shared`), the CONTEXT CACHE tile's tip
+names them, and rank 0's log says them once a minute when they changed and at the end of every busy answer (`held numbers by kind:
+...`), with the same eight for the chunks at or above the lend zone. A ninth count, chunks nothing names (an open quarter number, or a
+fault), is in the log line only, and only when it is above 0. A stored conversation with some pieces on the SSD and some chunks still
+held counts in neither `in_memory` nor `on_disk`.
+- Test: `store_core_test` (a store with a conversation of each kind, a line in flight mapped past its saved end among them: each count is
+  exactly its own, the eight and the chunks nothing names add up to the pool's held chunks, the lend zone's counts; four wrong-rule
+  controls), the STATS round trip and the dashboard's status JSON (`cargo test`), and on four Sparks `held_kinds_test.py` (a request in
+  flight counts as running, and as idle after it ends; the eight add up to the pool's held chunks, less any chunk nothing names; the
+  status and the log line agree).
 
 **What the host keeps, checked at every start.** The engine counts every other user of memory at its cap (its own heap, the
 front-end, the media worker, request frames, the server's token ids), sizes the store from what is left after

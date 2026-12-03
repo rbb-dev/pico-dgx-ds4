@@ -369,6 +369,11 @@ class StoreCore {
     kMoveSkipsLedger,     // a move leaves the flights' image rows at their old numbers
     kMoveTrustsRefs,      // a move does not count the names of the numbers in the cut against their refs
     kMoveRunningFromLive, // a move counts a request in flight by the command's live list, not by its line's reservation
+    kHeldByLive,          // held_kinds counts a line as running by the command's live list, not by its reservation
+    kHeldUnwrittenOnLine, // held_kinds counts a number mapped ahead with its line, not apart
+    kHeldSharedByFirst,   // held_kinds counts a shared number by its first name's kind
+    kHeldZoneIgnored,     // held_kinds counts the zone's numbers as the whole pool's
+    kPartlyAsDisk,        // pool_stats counts a conversation with pieces on the SSD and numbers held as on the SSD
   };
 #ifdef STORE_CORE_TEST_RULES
   TestRule test_rule = TestRule::kNone;
@@ -411,6 +416,24 @@ class StoreCore {
   struct PoolStats {
     uint64_t numbers = 0, free = 0, held = 0, shared = 0, reserved = 0, number_bytes = 0, image_numbers = 0;
     uint64_t on_lines = 0, in_memory = 0, on_disk = 0, sharing = 0;
+    uint64_t partly = 0;  // stored conversations with some pieces only on the SSD and some numbers still held (counted in neither in_memory nor on_disk)
+  };
+  // The held numbers by kind, each number in exactly one: held_kinds() walks the sessions once, as pool_stats does. A number named by more
+  // than one name is `shared`; else its one name decides: an entry of a session on a line some slot of which holds a reservation is
+  // `running` (a request in flight writes past the saved mark as it goes, so all of its line's entries are its own); otherwise a cache
+  // entry that holds no saved position (mapped ahead) is `unwritten`, an entry of a session on a line is `idle`, an entry of a stored session is
+  // `with_image` (its piece has an image on the SSD) or `without_image`, then `bookmarks` and `image_rows` (a flight's rows). `other`: a
+  // taken number nothing names (a quarter number open for a split piece, or a fault). The sum of the nine is the pool's held numbers.
+  enum HeldKind { kHkRunning, kHkIdle, kHkWithImage, kHkWithoutImage, kHkUnwritten, kHkBookmarks, kHkImageRows, kHkShared, kHkOther, kHkKinds };
+  struct HeldKinds {
+    uint64_t all[kHkKinds] = {};   // the whole pool
+    uint64_t zone[kHkKinds] = {};  // the numbers at or above the lend zone (zero while there is no zone)
+    uint32_t zone_from = 0;        // the zone's first number (0: no zone)
+    uint64_t sum_all() const {
+      uint64_t n = 0;
+      for (const uint64_t v : all) n += v;
+      return n;
+    }
   };
   struct Info {
     int saved = 0, end_pos = -1, restart = -1;
@@ -629,6 +652,7 @@ class StoreCore {
   uint64_t kept_generation() const;
   TierStats tier_stats() const;
   PoolStats pool_stats() const;
+  HeldKinds held_kinds() const;
   // The store's digest: sessions with their lists, bookmarks and images, the numbers' counts and images, the reservations,
   // the evict-last list, the pool's lending (`o`); compared across the ranks' logs under DSGB10_STORE_CHECK=1.
   uint64_t digest(const Outside& o) const;

@@ -3371,13 +3371,62 @@ StoreCore::PoolStats StoreCore::pool_stats() const {
   if (const Store* st = store_s.get())
     for (const auto& [k, ss] : st->sess) {
       if (k <= 0) continue;  // a line's own session (tools, tests)
-      ++(ss.line >= 0 ? p.on_lines : ss.out() ? p.on_disk : p.in_memory);
+      // a stored conversation with pieces only on the SSD and numbers still held is a class of its own: its numbers are in the pool
+      const bool partly = ss.line < 0 && ss.out() && ss.in_pool() > 0 && !rule(TestRule::kPartlyAsDisk);
+      ++(ss.line >= 0 ? p.on_lines : partly ? p.partly : ss.out() ? p.on_disk : p.in_memory);
       bool sh = false;
       for (const Refs& l : ss.lists)
         for (const Ref c : l) sh = sh || (c.is_number() && refs[c.num()] > 1);
       p.sharing += sh;
     }
   return p;
+}
+
+// The held numbers by kind (store_core.h HeldKind): one walk over the sessions, the bookmarks and the flights' rows, then one over the
+// taken numbers. A line is running when some slot of its unit holds a reservation (a request in flight, in a run or between two).
+StoreCore::HeldKinds StoreCore::held_kinds() const {
+  HeldKinds hk;
+  const Store* st = store_s.get();
+  if (!calloc || !st) return hk;
+  const uint32_t n = calloc->numbers();
+  std::vector<uint8_t> first(n, kHkOther);  // the kind of the first name of each number
+  std::vector<uint32_t> names(n, 0);
+  const auto name = [&](uint32_t c, HeldKind k) {
+    if (c >= n) return;
+    if (!names[c]++) first[c] = (uint8_t)k;
+  };
+  std::vector<char> flying(nunits > 0 ? nunits : 1, 0);
+  for (int sl = 0; sl < nslots; ++sl)
+    if (resv[sl] > 0 && unit_of[sl] >= 0 && unit_of[sl] < (int)flying.size()) flying[unit_of[sl]] = 1;
+  for (const auto& [h, x] : st->sess) {
+    const bool running = x.line >= 0 && (rule(TestRule::kHeldByLive) ? in(st->live, h) : x.line < (int)flying.size() && flying[x.line]);
+    for (int k = 0; k < kKvSlots; ++k)
+      for (size_t i = 0; i < x.lists[k].size(); ++i) {
+        const Ref r = x.lists[k][i];
+        if (!r.is_number()) continue;
+        HeldKind kind;
+        if (running) kind = kHkRunning;  // a request in flight writes past its saved mark as it goes: its line's numbers are its own
+        else if (written_entries(x, k, i) <= 0 && !rule(TestRule::kHeldUnwrittenOnLine)) kind = kHkUnwritten;
+        else if (x.line >= 0) kind = kHkIdle;
+        else kind = i < x.dl[k].size() && x.dl[k][i] != Pool::kNone ? kHkWithImage : kHkWithoutImage;
+        name(r.num(), kind);
+      }
+    for (const auto& sn : x.snaps)
+      for (const uint32_t c : sn.second) name(c, kHkBookmarks);
+    for (const uint32_t c : x.end) name(c, kHkBookmarks);
+  }
+  st->img.each([&](int, const imgrows::Ledger::Rows& r) {
+    for (const uint32_t c : r.nums) name(c, kHkImageRows);
+  });
+  const uint32_t zone = calloc->zone();
+  hk.zone_from = zone == chunks::Alloc::kNoZone ? 0 : zone;
+  for (uint32_t c = 1; c < n; ++c) {
+    if (!calloc->taken(c)) continue;
+    const HeldKind kind = names[c] == 0 ? kHkOther : names[c] > 1 && !rule(TestRule::kHeldSharedByFirst) ? kHkShared : (HeldKind)first[c];
+    ++hk.all[kind];
+    if (zone != chunks::Alloc::kNoZone && (c >= zone || rule(TestRule::kHeldZoneIgnored))) ++hk.zone[kind];
+  }
+  return hk;
 }
 
 // A hash of the state every rank must hold alike (sessions with their lists, bookmarks and images, the numbers' counts and

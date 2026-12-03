@@ -61,7 +61,9 @@ and polls no sampler.
   conversations. `lines` = `lines`, `usable_window` = `STATS` `ctx_limit` (the longest context a request may use at that
   moment: it follows `extend`; HELLO `max_context` from an engine that does not send it), `ranks` = `STATS` `ranks`;
   `pool: {numbers, free, held, shared, reserved, number_bytes, positions}` = `STATS`' `pool_*` and `number_bytes`;
-  `conversations: {on_lines, in_memory, on_disk, sharing}` = `STATS`' `conv_*`. The ENGINE strip's tiles are described [below](#the-tiles-and-the-cache-chart). The header shows `live`'s decode
+  `conversations: {on_lines, in_memory, on_disk, sharing}` = `STATS`' `conv_*` (a stored conversation with some pieces on the SSD and
+  some chunks held counts in neither `in_memory` nor `on_disk`); `held: {running, idle, with_image, without_image, unwritten, bookmarks,
+  image_rows, shared}` = `STATS`' `held_*` (the CONTEXT CACHE tile's tip names them while any is above 0). The ENGINE strip's tiles are described [below](#the-tiles-and-the-cache-chart). The header shows `live`'s decode
   and prefill rates; the charts draw their history. NODE HEALTH's memory split counts the whole pool as its KV part (the
   ledger's `store` is only the store's share of it).
 - SSD tier from `STATS`: `stored_bytes` = `disk_used_bytes`, `cap_bytes` = `disk_cap_bytes`, `points` =

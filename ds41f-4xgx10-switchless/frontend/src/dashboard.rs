@@ -857,7 +857,7 @@ pub fn requests_json(t: &Telemetry) -> Value {
 }
 
 /// The engine's sessions as the page's card reads them: the chunk pool (numbers, free, held, shared, reserved, number bytes,
-/// positions), the conversations (on lines, in memory, on the SSD, sharing a beginning) and the lines. The window is
+/// positions), the held numbers by kind (`held`), the conversations (on lines, in memory, on the SSD, sharing a beginning) and the lines. The window is
 /// STATS ctx_limit, else HELLO's max_context; ranks are the Sparks the engine runs on.
 pub fn sessions_json(s: &EngineStats, usable_window: u32) -> Value {
     let window = if s.ctx_limit > 0 { s.ctx_limit } else { usable_window as u64 };
@@ -865,6 +865,8 @@ pub fn sessions_json(s: &EngineStats, usable_window: u32) -> Value {
            "pool": {"numbers": s.pool_numbers, "free": s.pool_free, "held": s.pool_held, "shared": s.pool_shared,
                     "reserved": s.pool_reserved, "number_bytes": s.number_bytes, "positions": s.pool_positions,
                     "image_numbers": s.image_numbers},
+           "held": {"running": s.held_running, "idle": s.held_idle, "with_image": s.held_with_image, "without_image": s.held_without_image,
+                    "unwritten": s.held_unwritten, "bookmarks": s.held_bookmarks, "image_rows": s.held_image_rows, "shared": s.held_shared},
            "conversations": {"on_lines": s.conv_on_lines, "in_memory": s.conv_in_memory, "on_disk": s.conv_on_disk,
                              "sharing": s.conv_sharing, "split": s.conv_split},
            "split": {"on": s.kv_split != 0, "quarter_slots": s.quarter_slots, "quarter_numbers": s.quarter_numbers,
@@ -1717,6 +1719,11 @@ mod tests {
         let c = &ss["conversations"];
         assert_eq!((c["on_lines"].as_u64(), c["in_memory"].as_u64(), c["on_disk"].as_u64(), c["sharing"].as_u64()),
                    (Some(3), Some(7), Some(41), Some(2)));
+        // the held numbers by kind: eight counts, a zero for an engine that sends none of them
+        assert_eq!(ss["held"], json!({"running": 0, "idle": 0, "with_image": 0, "without_image": 0, "unwritten": 0, "bookmarks": 0, "image_rows": 0, "shared": 0}));
+        let hk = sessions_json(&EngineStats { held_running: 11, held_idle: 22, held_with_image: 33, held_without_image: 44, held_unwritten: 55,
+                                              held_bookmarks: 66, held_image_rows: 77, held_shared: 88, ..s }, 1_048_576);
+        assert_eq!(hk["held"], json!({"running": 11, "idle": 22, "with_image": 33, "without_image": 44, "unwritten": 55, "bookmarks": 66, "image_rows": 77, "shared": 88}));
         // the split (--kv-split cache): off by default, its counts when on
         assert_eq!(ss["split"]["on"].as_bool(), Some(false));
         let sp = sessions_json(&EngineStats { kv_split: 1, conv_split: 5, quarter_slots: 40, ghost_numbers: 9, joins_total: 2, ..s }, 1_048_576);
@@ -1822,6 +1829,18 @@ mod tests {
         // the merged CONTEXT CACHE tile: taken of total from those counts, no POOL box or tile, never the start-time store share
         assert!(page.contains("used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * pp.total * nb)} GiB`,"));
         assert!(!page.contains("'POOL'") && !page.contains("pool.store_numbers") && !page.contains("FREE NOW"));
+    }
+
+    #[test]
+    fn the_memory_tiles_tip_names_the_taken_chunks_by_kind() {
+        let src = format!("{}\nconsole.log(JSON.stringify([heldKindsText({{running: 1200, idle: 3, with_image: 4, without_image: 5, unwritten: 6, bookmarks: 7, image_rows: 8, shared: 9}}), heldKindsText({{running: 0, idle: 0}}), heldKindsText(undefined)]));",
+                          page_function("heldKindsText"));
+        let Some(out) = node(&src) else { eprintln!("no node here: the held kinds' text is checked where node runs"); return };
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let t = v[0].as_str().unwrap();
+        assert!(t.contains("1,200 on lines of requests in flight, 3 on idle lines, 4 of stored conversations with an image on the SSD and 5 without, 6 mapped ahead and not written yet, 7 in bookmarks, 8 in image rows, 9 shared"), "{t}");
+        assert_eq!((v[1].as_str(), v[2].as_str()), (Some(""), Some("")), "an engine that sends none: no sentence");
+        assert!(include_str!("dashboard.html").contains("${heldKindsText(ss.held)}`);"), "the tile's tip carries it");
     }
 
     #[test]

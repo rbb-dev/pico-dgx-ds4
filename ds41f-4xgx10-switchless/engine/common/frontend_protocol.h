@@ -210,7 +210,7 @@ struct Config {
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 105;
+constexpr uint32_t kStatsFields = 113;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -321,6 +321,15 @@ struct StatsFrame {
   uint64_t change_wait_ms;   // milliseconds since a wanted change was first not under way or landed; 0: none wanted
   uint64_t change_wait_why;  // low byte: 1 under way, 2 no room now, 3 refused or failed (asked again after 300 s), 4 answered busy; next byte: the tenant's id
   uint64_t moved_numbers_total;  // numbers the pool has moved below a cut for a tenant's change since the start
+  // the held numbers by kind (pool_held, each number in one): the whole pool's; the same counts at or above the lend zone are in the engine's log only
+  uint64_t held_running;         // on lines of requests in flight (a slot of the line holds a reservation)
+  uint64_t held_idle;            // on idle lines
+  uint64_t held_with_image;      // of stored conversations, their piece has an image on the SSD
+  uint64_t held_without_image;   // of stored conversations, no image yet
+  uint64_t held_unwritten;       // mapped ahead: no saved position in them yet
+  uint64_t held_bookmarks;       // window and end bookmarks
+  uint64_t held_image_rows;      // the running requests' image rows
+  uint64_t held_shared;          // named by more than one conversation, bookmark or row
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -360,7 +369,8 @@ static_assert(offsetof(StatsFrame, kv_split) == 8 + 8 * 63);
 static_assert(offsetof(StatsFrame, copy_failing_requests_total) == 8 + 8 * 99);
 static_assert(offsetof(StatsFrame, lossy) == 8 + 8 * 100);
 static_assert(offsetof(StatsFrame, change_wait_ms) == 8 + 8 * 102);
-static_assert(offsetof(StatsFrame, moved_numbers_total) + sizeof(StatsFrame::moved_numbers_total) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, held_running) == 8 + 8 * 105);  // the held numbers by kind are fields 106 to 113
+static_assert(offsetof(StatsFrame, held_shared) + sizeof(StatsFrame::held_shared) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);

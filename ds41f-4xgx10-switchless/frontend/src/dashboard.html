@@ -1152,7 +1152,7 @@ function sessionsTiles() {
       used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * pp.total * nb)} GiB`, `${one.format(100 * pp.taken / Math.max(1, pp.total))} % · ${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tok`,
         (poolStart ? `The pool is ${poolStart} GiB, taken when the engine started. ${gib(SPARKS * lent * gbytes)} GiB is lent out now (LENT OUT), so ${gib(SPARKS * pp.total * nb)} GiB is left for conversations; that total falls and rises as loans change. ` : '') +
         `${whole.format(pp.taken)} of the pool's ${whole.format(pp.total)} chunks a Spark are taken (${mib2.format(nb / 2 ** 20)} MiB each): ${gib(SPARKS * pp.taken * nb)} of ${gib(SPARKS * pp.total * nb)} GiB on the ${SPARKS} Sparks together, ${gib(SPARKS * pp.free * nb)} GiB free. ` +
-        `They hold ${whole.format(tokTaken)} of the ${whole.format(Number(p.positions))} tokens the pool holds. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. Groups lent out (LENT OUT) are out of the pool. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.`);
+        `They hold ${whole.format(tokTaken)} of the ${whole.format(Number(p.positions))} tokens the pool holds. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. Groups lent out (LENT OUT) are out of the pool. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.${heldKindsText(ss.held)}`);
       cap.set(posFmt(Number(ss.usable_window)), 'tokens', '');
       const m = st.memory, nf = m ? Number(m.ids_file_sessions) : 0, ghosts = Number(sp.ghost_numbers) || 0;
       const lists = !m ? '' : ` Their token lists take ${one.format(Number(m.ids_host_bytes) / 2 ** 20)} MiB in the server on Spark 1` + (nf > 1 ? `; ${whole.format(nf)} conversations' token lists are in files` : nf === 1 ? '; one conversation\'s token list is in a file' : '') + '.';
@@ -1199,6 +1199,14 @@ function engramTile() {
 function poolParts(p) {
   const taken = Number(p.held) || 0, free = Number(p.free) || 0;
   return { taken, free, total: taken + free, images: Number(p.image_numbers) || 0 };
+}
+// the taken chunks by kind, for the memory tile's tip: each chunk is counted once; an engine that sends none of them gives an empty text
+function heldKindsText(h) {
+  if (!h) return '';
+  const v = ['running', 'idle', 'with_image', 'without_image', 'unwritten', 'bookmarks', 'image_rows', 'shared'].map((k) => Number(h[k]) || 0);
+  if (!v.some((n) => n > 0)) return '';
+  const f = (n) => n.toLocaleString('en-AU');
+  return ` Taken chunks by kind, a Spark: ${f(v[0])} on lines of requests in flight, ${f(v[1])} on idle lines, ${f(v[2])} of stored conversations with an image on the SSD and ${f(v[3])} without, ${f(v[4])} mapped ahead and not written yet, ${f(v[5])} in bookmarks, ${f(v[6])} in image rows, ${f(v[7])} shared.`;
 }
 // the tokens the taken chunks hold: the pool's tokens (positions) in proportion to its taken chunks, all from the pool block
 function poolTokens(p) {

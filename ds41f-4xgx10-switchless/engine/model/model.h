@@ -657,8 +657,18 @@ class Model {
   struct PoolStats {
     uint64_t numbers = 0, free = 0, held = 0, shared = 0, reserved = 0, number_bytes = 0, image_numbers = 0;
     uint64_t on_lines = 0, in_memory = 0, on_disk = 0, sharing = 0;
+    uint64_t partly = 0;  // stored conversations with pieces only on the SSD and numbers still held: in neither in_memory nor on_disk
   };
   PoolStats pool_stats() const;
+  // The held numbers by kind (store_core.h HeldKind), the whole pool's and those at or above the lend zone: in flight, idle lines, stored
+  // with an image, stored without, mapped ahead and unwritten, bookmarks, image rows, shared, then those nothing names.
+  struct HeldKinds {
+    static constexpr int kKinds = 9;
+    uint64_t all[kKinds] = {}, zone[kKinds] = {};
+    uint32_t zone_from = 0;  // 0: no zone
+  };
+  HeldKinds held_kinds() const;
+  std::string held_line() const;  // the counts in words, for rank 0's log (empty without a store)
   // Wait for everything queued.
   void drain();
 

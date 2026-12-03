@@ -409,7 +409,7 @@ std::string Model::busy_why() const {
   char b[320];
   std::snprintf(b, sizeof b, "the cut from %u: number %u, refs %u, named %u times, session %d on line %d: %s; %llu taken in the cut, %llu free below it", w.from,
                 w.number, w.refs, w.names, w.handle, w.line, words, (unsigned long long)w.taken, (unsigned long long)w.free_below);
-  return b;
+  return std::string(b) + "; " + held_line();
 }
 uint64_t Model::moved_numbers_total() const { return d_->core ? d_->core->moved_total : 0; }
 
