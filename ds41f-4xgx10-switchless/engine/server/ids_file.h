@@ -49,6 +49,47 @@ inline std::string path(const std::string& dir, int handle, uint64_t seq = 0) {
 }
 using Named = std::set<std::pair<int, uint64_t>>;  // (handle, seq) of files to keep
 
+// The ids directory of a disk tag (`tag` is "" or "." + the tag, as in the spill file's and the kept index's names): the files of one tag
+// are swept by that tag's start alone, so two tags never share a directory.
+// IDS_SHARED_DIR (a test-only wrong rule, never defined by the engine): one directory for every tag.
+inline std::string dir_for(const std::string& disk_dir, const std::string& tag) {
+#ifndef IDS_SHARED_DIR
+  return disk_dir + "/ids" + tag;
+#else
+  (void)tag;
+  return disk_dir + "/ids";
+#endif
+}
+
+// `dir` is the directory of `tag`: its last component is "ids" + tag.
+inline bool dir_is_tags(const std::string& dir, const std::string& tag) {
+  const std::string want = "ids" + tag;
+  const size_t cut = dir.rfind('/');
+  const std::string last = cut == std::string::npos ? dir : dir.substr(cut + 1);
+  return last == want;
+}
+
+inline bool dir_exists(const std::string& p) {
+  struct stat s;
+  return lstat(p.c_str(), &s) == 0 && S_ISDIR(s.st_mode);
+}
+
+// The directory of the untagged name `<disk_dir>/ids` taken over by the tag once: when a tag is set, its own directory is absent, the
+// untagged one is there and this tag's kept index is accepted (`index_accepted`), the untagged directory is renamed to the tag's.
+// A start whose index is absent or refused adopts nothing. true: renamed. false: not (why: "" when there was nothing to adopt, else
+// the rename's failure).
+inline bool adopt(const std::string& disk_dir, const std::string& tag, bool index_accepted, std::string* why) {
+  why->clear();
+  if (tag.empty() || !index_accepted) return false;
+  const std::string old = disk_dir + "/ids", now = dir_for(disk_dir, tag);
+  if (old == now || dir_exists(now) || !dir_exists(old)) return false;
+  if (rename(old.c_str(), now.c_str()) != 0) {
+    *why = old + " -> " + now + ": " + std::strerror(errno);
+    return false;
+  }
+  return true;
+}
+
 // The directory made (0700, ours).
 inline bool ensure_dir(const std::string& dir, std::string* why) {
   if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {

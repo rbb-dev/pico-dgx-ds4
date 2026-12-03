@@ -144,6 +144,49 @@ int main() {
     check(idsfile::back_verdict(ok3, bad.size(), ids.size()) == idsfile::Back::kFree, "red: a damaged file frees the conversation whole");
     unlink(idsfile::path(dir, 56).c_str());
   }
+  // the directory belongs to one disk tag
+  {
+    const std::string disk = root + "/disk";
+    mkdir(disk.c_str(), 0700);
+    std::string w;
+    const std::string da = idsfile::dir_for(disk, ".ta"), db = idsfile::dir_for(disk, ".tb");
+    // tag A keeps three files; tag B (another start, no kept index) prepares its directory and sweeps with an empty set
+    bool wrote = idsfile::prepare(da, &w);
+    for (int h : {1, 2, 3}) wrote = wrote && idsfile::write(da, h, std::vector<int32_t>(100 + h, h), &w, nullptr, 7);
+    check(wrote, "fixture: tag A's three ids files");
+    check(idsfile::prepare(db, &w) && idsfile::sweep(db, {}, &w), "tag B prepares its directory and sweeps it");
+    bool same = true;
+    for (int h : {1, 2, 3}) {
+      std::vector<int32_t> back;
+      same = same && idsfile::read(da, h, &back, &w, 7) && back == std::vector<int32_t>(100 + h, h);
+    }
+    check(same, "red: tag B's sweep leaves tag A's three files there and equal (the shared name: it deletes them)");
+    check(da != db, "red: two tags have two directories");
+    check(idsfile::dir_for(disk, "") == disk + "/ids" && idsfile::dir_for(disk, ".ta") == disk + "/ids.ta", "the untagged name and the tagged one");
+    // adoption: the untagged directory becomes the tag's, once
+    const std::string un = disk + "/ids";
+    mkdir(un.c_str(), 0700);
+    idsfile::write(un, 9, std::vector<int32_t>(50, 4), &w);
+    const std::string dc = idsfile::dir_for(disk, ".tc");
+    check(!idsfile::adopt(disk, ".tc", false, &w) && w.empty() && exists(un) && !exists(dc), "an index that is not accepted adopts nothing");
+    check(!idsfile::adopt(disk, "", true, &w) && exists(un), "no tag adopts nothing");
+    check(idsfile::adopt(disk, ".tc", true, &w) && !exists(un) && exists(dc), "an accepted index renames the untagged directory to the tag's");
+    std::vector<int32_t> got;
+    check(idsfile::read(dc, 9, &got, &w) && got == std::vector<int32_t>(50, 4), "the files are found under the new name");
+    check(!idsfile::adopt(disk, ".tc", true, &w) && exists(dc), "a second start adopts nothing (the tagged directory is there)");
+    mkdir(un.c_str(), 0700);
+    mkdir(idsfile::dir_for(disk, ".te").c_str(), 0700);
+    check(!idsfile::adopt(disk, ".te", true, &w) && exists(un), "both exist: nothing moved");
+    // the guard
+    check(idsfile::dir_is_tags(disk + "/ids", "") && idsfile::dir_is_tags(da, ".ta"), "the guard accepts this start's own directory");
+    check(!idsfile::dir_is_tags(disk + "/ids", ".ta") && !idsfile::dir_is_tags(db, ".ta") && !idsfile::dir_is_tags(disk + "/ids.ta", ""), "the guard refuses another tag's directory and the untagged one for a tag");
+    check(!idsfile::dir_is_tags(disk + "/xids.ta", ".ta") && !idsfile::dir_is_tags(disk + "/ids.tab", ".ta"), "the guard compares the whole last name");
+    for (const std::string& d : {da, db, dc, un, idsfile::dir_for(disk, ".te")}) {
+      for (int h : {1, 2, 3, 9}) unlink(idsfile::path(d, h).c_str()), unlink(idsfile::path(d, h, 7).c_str());
+      rmdir(d.c_str());
+    }
+    rmdir(disk.c_str());
+  }
   for (int h : {42, 44, 200, 201, 202, 203}) unlink(idsfile::path(dir, h).c_str());
   rmdir(dir.c_str());
   rmdir(root.c_str());

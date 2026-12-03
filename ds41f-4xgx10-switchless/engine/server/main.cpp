@@ -226,6 +226,7 @@
 #include "server/node_stats.h"
 #include "server/cmd.h"
 #include "server/golden.h"
+#include "server/ids_file.h"
 #include "server/served.h"
 #include "server/kept_id.h"
 #include "common/last_words.h"
@@ -1372,7 +1373,8 @@ int main(int argc, char** argv) {
     so.keep_bytes = std::min(m.state_disk_capacity(), (size_t)(a.keep_gib * 1073741824.0));  // none without a file
     so.keep_age_s = a.keep_days * 86400;
     so.frame_stage_bytes = (uint64_t)a.frame_stage_mib << 20;
-    so.ids_dir = disk_dir.empty() ? "" : disk_dir + "/ids";
+    so.ids_dir = disk_dir.empty() ? "" : idsfile::dir_for(disk_dir, disk_tag);
+    so.ids_tag = disk_tag;
     so.ids_host_bytes = (uint64_t)a.ids_host_mib << 20;
     so.store_numbers = store_numbers;
     so.extend = a.extend;

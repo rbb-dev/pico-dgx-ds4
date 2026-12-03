@@ -80,6 +80,7 @@ struct ServeOptions {
   // the store's size, for STATS.
   uint64_t frame_stage_bytes = 0;
   std::string ids_dir;
+  std::string ids_tag;  // this start's disk tag as it is in file names ("" or "." + the tag): ids_dir is idsfile::dir_for(disk_dir, ids_tag)
   uint64_t ids_host_bytes = 0;
   uint64_t store_numbers = 0;
 };

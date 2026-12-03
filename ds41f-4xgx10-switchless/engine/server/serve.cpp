@@ -869,9 +869,10 @@ class Server {
                   why.empty() ? "" : "; ", why.c_str());
   }
 
-  // After load_kept: the ids files the kept index did not name go (the directory is ours alone).
+  // After load_kept: the ids files the kept index did not name go (the directory is this start's disk tag's alone).
   void sweep_ids() {
     if (o_.ids_dir.empty()) return;
+    if (!idsfile::dir_is_tags(o_.ids_dir, o_.ids_tag)) die("serve: the ids directory %s is not the one of this start's disk tag (ids%s)", o_.ids_dir.c_str(), o_.ids_tag.c_str());
     std::string why;
     if (!idsfile::sweep(o_.ids_dir, keeper_.names(), &why)) die("serve: the ids directory: %s", why.c_str());
   }
@@ -4845,7 +4846,13 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   hi.name_len = (uint32_t)o.name.size();
   if (!o.ids_dir.empty()) {  // the token ids' files: the directory made (what an earlier run left is removed after the kept index is read)
     std::string why;
+    const std::string disk_dir = o.ids_dir.substr(0, o.ids_dir.rfind('/'));
+    const bool had = idsfile::dir_exists(o.ids_dir);
+    // a tagged start takes over the untagged directory of the build before tags, once, when its own kept index is accepted
+    const bool adopted = idsfile::adopt(disk_dir, o.ids_tag, !o.keep_index.empty() && m.state_kept() != 0 && access(o.keep_index.c_str(), R_OK) == 0, &why);
+    if (!why.empty()) die("serve: the ids directory: %s", why.c_str());
     if (!idsfile::ensure_dir(o.ids_dir, &why)) die("serve: the ids directory: %s", why.c_str());
+    std::printf("serve: ids files: %s (%s)\n", o.ids_dir.c_str(), adopted ? ("adopted from " + disk_dir + "/ids").c_str() : had ? "existing" : "new");
   }
   Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.frame_stage_bytes);
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
