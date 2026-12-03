@@ -2950,6 +2950,7 @@ int StoreCore::vacate(uint32_t from) {
     last_vacate.refs = nrefs, last_vacate.names = nnames;
     return sc.ret(1);
   };
+  if (fault_vacate_busy) return fail(VacateWhy::kNoName);  // a fault build's seam: a cut that cannot be made, as the window's test needs
   if (rule(TestRule::kNoMove)) {  // the wrong rule: a holder on a line, a pinned or a running one, or a flight's rows block the cut
     if (image_numbers_from(s.img, from)) return fail(VacateWhy::kBusyHolder);
     for (;;) {

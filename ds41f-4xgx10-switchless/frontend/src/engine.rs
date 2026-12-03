@@ -2,7 +2,7 @@
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
 use crate::dashboard::{ReqLive, ReqMeta, Telemetry};
-use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, VERSION, VERSION_PREFIX};
+use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, VERSION, VERSION_PREFIX, VERSION_WAIT};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,9 +36,12 @@ struct Inner {
     next_req: AtomicU64,
     info: watch::Sender<Option<HelloEngine>>,
     telemetry: Arc<Telemetry>,
-    /// Whether the next connection says `VERSION_PREFIX`: true until a connection that said it ended without the engine's answer
-    /// (an engine of the older version closes at it), true again whenever the engine cannot be reached (if `allow_prefix`).
+    /// Whether the next connection says `VERSION_PREFIX` (or newer): true until a connection that said it ended without the engine's
+    /// answer (an engine of the older version closes at it), true again whenever the engine cannot be reached (if `allow_prefix`).
     try_prefix: AtomicBool,
+    /// Whether the next connection says `VERSION_WAIT`, tried before `VERSION_PREFIX` on the same terms: an engine that closes at it is
+    /// asked again with version 5 (if `allow_prefix`).
+    try_wait: AtomicBool,
     /// False: every connection says `VERSION` and every request carries its whole prompt (`--no-prefix`).
     allow_prefix: bool,
 }
@@ -68,6 +71,7 @@ impl EngineClient {
             info,
             telemetry: Arc::new(Telemetry::new()),
             try_prefix: AtomicBool::new(prefix),
+            try_wait: AtomicBool::new(prefix),
             allow_prefix: prefix,
         });
         tokio::spawn(run(inner.clone()));
@@ -189,6 +193,7 @@ async fn run(inner: Arc<Inner>) {
             Err(e) => {
                 // an engine that comes back may be a newer one
                 inner.try_prefix.store(inner.allow_prefix, Ordering::Relaxed);
+                inner.try_wait.store(inner.allow_prefix, Ordering::Relaxed);
                 if !logged_down {
                     eprintln!("engine: cannot connect to {}: {e}; retrying", inner.path.display());
                     logged_down = true;
@@ -202,15 +207,21 @@ async fn run(inner: Arc<Inner>) {
 
 async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String> {
     let (mut rd, mut wr) = stream.into_split();
-    let say = if inner.try_prefix.load(Ordering::Relaxed) { VERSION_PREFIX } else { VERSION };
+    let say = if !inner.try_prefix.load(Ordering::Relaxed) {
+        VERSION
+    } else if inner.try_wait.load(Ordering::Relaxed) {
+        VERSION_WAIT
+    } else {
+        VERSION_PREFIX
+    };
     wr.write_all(&Frame::Hello { version: say }.encode()).await.map_err(|e| e.to_string())?;
-    // The engine speaks first, in version 4; to a front-end that said version 5 it then answers with a second HELLO.
+    // The engine speaks first, in version 4; to a front-end that said version 5 or 6 it then answers with a second HELLO.
     let (ty, p) = read_frame(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
     let greeting = match Frame::decode(ty, &p, |_| 0)? {
         Frame::HelloEngine(h) => h,
         f => return Err(format!("expected HELLO, got {f:?}")),
     };
-    if greeting.version != VERSION && greeting.version != VERSION_PREFIX {
+    if greeting.version != VERSION && greeting.version != VERSION_PREFIX && greeting.version != VERSION_WAIT {
         return Err(format!("engine speaks protocol version {}, we speak {VERSION}", greeting.version));
     }
     eprintln!(
@@ -228,8 +239,8 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         inner.info.send_replace(Some(h));
         inner.telemetry.connected(true);
     };
-    let mut published = say == VERSION || greeting.version == VERSION_PREFIX;
-    let mut got_second = greeting.version == VERSION_PREFIX;
+    let mut published = say == VERSION || greeting.version >= VERSION_PREFIX;
+    let mut got_second = greeting.version >= VERSION_PREFIX;
     if published {
         publish(greeting.clone());
     }
@@ -264,10 +275,10 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
             Frame::decode(ty, &p, |id| c.pending.get(&id).map_or(0, |p| p.n_top))
         };
         match frame {
-            Ok(Frame::HelloEngine(h)) if h.version == VERSION_PREFIX && !got_second => {
+            Ok(Frame::HelloEngine(h)) if h.version == say && say >= VERSION_PREFIX && !got_second => {
                 got_second = true;
                 published = true;
-                eprintln!("engine: version {VERSION_PREFIX}: requests carry the suffix of their prompt");
+                eprintln!("engine: version {say}: requests carry the suffix of their prompt{}", if say >= VERSION_WAIT { ", and it says what a waiting request waits for" } else { "" });
                 publish(h);
             }
             Ok(Frame::Tokens(t)) => {
@@ -283,6 +294,12 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                     inner.telemetry.progress(&p.live, computed, total);
                 }
             }
+            Ok(Frame::Wait { req_id, kind, seconds, text }) => {
+                let c = inner.conn.lock().unwrap();
+                if let Some(p) = c.pending.get(&req_id) {
+                    inner.telemetry.wait(&p.live, kind, seconds, text);
+                }
+            }
             Ok(Frame::Stats(s)) => inner.telemetry.set_stats(s),
             Ok(Frame::Done(d)) => {
                 let p = inner.conn.lock().unwrap().pending.remove(&d.req_id);
@@ -296,9 +313,13 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         }
     };
     writer.abort();
-    if say == VERSION_PREFIX && !got_second {
-        // an engine that closes at the version it does not know: the next connection says the old one
-        inner.try_prefix.store(false, Ordering::Relaxed);
+    if say >= VERSION_PREFIX && !got_second {
+        // an engine that closes at the version it does not know: the next connection says the next older one
+        if say == VERSION_WAIT {
+            inner.try_wait.store(false, Ordering::Relaxed);
+        } else {
+            inner.try_prefix.store(false, Ordering::Relaxed);
+        }
     }
     result
 }

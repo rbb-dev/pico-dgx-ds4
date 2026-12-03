@@ -87,7 +87,7 @@ fn usage() -> ! {
       --socket PATH             /tmp/dsgb10-engine.sock
       --delay-ms N              per generated token: 5
       --prefill-tps N           simulated prefill tokens/s: 20000
-      --mock-version N          the newest protocol version it speaks (4 or 5): 5
+      --mock-version N          the newest protocol version it speaks (4, 5 or 6): 6
       --max-context N           1048576
   dsfront mock-node-stats --port P --rank R           a rank's sampler stand-in on 127.0.0.1:P (docs/dashboard.md)
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
@@ -316,7 +316,7 @@ fn mock_engine(args: &[String]) {
         delay: std::time::Duration::from_millis(parse_opt(args, "--delay-ms", 5u64)),
         prefill_tok_per_s: parse_opt(args, "--prefill-tps", 20000f64),
         max_context: parse_opt(args, "--max-context", 1048576u32),
-        version: parse_opt(args, "--mock-version", dsfront::protocol::VERSION_PREFIX),
+        version: parse_opt(args, "--mock-version", dsfront::protocol::VERSION_WAIT),
         seen: None,
     };
     if let Err(e) = runtime().block_on(dsfront::mock::run(cfg)) {

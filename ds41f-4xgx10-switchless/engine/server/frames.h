@@ -1,7 +1,8 @@
 // The frames whose layout depends on the connection's protocol version (HelloFe.version): the SUBMIT's head and the DONE (host only;
 // tested by tests/prefix_test.cpp). A connection of fe::kVersion sees the base frames: DONE is the 56-byte header and the error text, and
 // a SUBMIT with kFlagPrefix is malformed (the reader closes the connection, as it does for any malformed frame). A connection of
-// fe::kVersionPrefix gets the 16-byte DoneTail on every DONE of a request that ran, and may send kFlagPrefix.
+// fe::kVersionPrefix gets the 16-byte DoneTail on every DONE of a request that ran, and may send kFlagPrefix. A connection of
+// fe::kVersionWait gets all of that and the kWait frames (wait_frame); an older one is sent none.
 //
 // PICO_OLD_RULES (never defined by the engine) builds the policy without the rule: every connection gets the tail and may send the flag.
 #pragma once
@@ -15,18 +16,20 @@
 namespace frames {
 
 // The versions the engine accepts at HELLO
-inline bool version_ok(uint32_t v) { return v == fe::kVersion || v == fe::kVersionPrefix; }
+inline bool version_ok(uint32_t v) { return v == fe::kVersion || v == fe::kVersionPrefix || v == fe::kVersionWait; }
+// Whether a connection of version `v` sends kFlagPrefix and gets the DoneTail
+inline bool has_prefix(uint32_t v) { return v == fe::kVersionPrefix || v == fe::kVersionWait; }
 
 // The head of a SUBMIT payload `p` (n bytes) on a connection of version `ver`: the header, the SubmitPrefix (zeros without the flag),
 // and `*base`, the payload's size up to the end of the prompt ids (stop ids and prompt included; an image part follows). False: a
-// malformed frame: shorter than the header, kFlagPrefix on a connection that did not say kVersionPrefix, or a length the header does
+// malformed frame: shorter than the header, kFlagPrefix on a connection that did not say kVersionPrefix or newer, or a length the header does
 // not account for (an image request, rows or pixels, is longer by its image part, at least 4 bytes; both flags together are malformed).
 inline bool parse_submit_head(const char* p, size_t n, uint32_t ver, fe::SubmitHeader* h, fe::SubmitPrefix* px, size_t* base) {
   if (n < sizeof *h) return false;
   std::memcpy(h, p, sizeof *h);
   const bool pfx = h->flags & fe::kFlagPrefix;
 #ifndef PICO_OLD_RULES
-  if (pfx && ver != fe::kVersionPrefix) return false;
+  if (pfx && !has_prefix(ver)) return false;
 #else
   (void)ver;
 #endif
@@ -42,7 +45,7 @@ inline bool parse_submit_head(const char* p, size_t n, uint32_t ver, fe::SubmitH
   return true;
 }
 
-// A DONE frame (its 8-byte header included) for a connection of version `ver`: `tail` goes in only on a connection of kVersionPrefix.
+// A DONE frame (its 8-byte header included) for a connection of version `ver`: `tail` goes in only on a connection of kVersionPrefix or newer.
 inline std::vector<char> done_frame(uint32_t ver, const fe::DoneHeader& d, const fe::DoneTail* tail, const std::string& err) {
   std::vector<char> b(sizeof(fe::FrameHeader));
   auto add = [&](const void* p, size_t n) {
@@ -51,13 +54,28 @@ inline std::vector<char> done_frame(uint32_t ver, const fe::DoneHeader& d, const
   };
   add(&d, sizeof d);
 #ifndef PICO_OLD_RULES
-  if (tail && ver == fe::kVersionPrefix) add(tail, sizeof *tail);
+  if (tail && has_prefix(ver)) add(tail, sizeof *tail);
 #else
   if (tail) add(tail, sizeof *tail), (void)ver;
 #endif
   add(err.data(), err.size());
   const fe::FrameHeader fh{uint32_t(b.size() - sizeof(fe::FrameHeader)), fe::kDone, 0};
   std::memcpy(b.data(), &fh, sizeof fh);
+  return b;
+}
+
+// A kWait frame (its 8-byte header included) for a connection of version `ver`: empty on a connection older than kVersionWait, which is
+// sent none. `kind` is a fe::WaitKind (kWaitNone: the wait is over).
+inline std::vector<char> wait_frame(uint32_t ver, uint64_t req_id, uint32_t kind, uint32_t seconds, const std::string& text) {
+#ifndef PICO_OLD_RULES
+  if (ver < fe::kVersionWait) return {};
+#endif
+  const fe::Wait w{req_id, kind, seconds, (uint32_t)text.size(), 0};
+  std::vector<char> b(sizeof(fe::FrameHeader) + sizeof w + text.size());
+  const fe::FrameHeader fh{(uint32_t)(sizeof w + text.size()), fe::kWait, 0};
+  std::memcpy(b.data(), &fh, sizeof fh);
+  std::memcpy(b.data() + sizeof fh, &w, sizeof w);
+  if (!text.empty()) std::memcpy(b.data() + sizeof fh + sizeof w, text.data(), text.size());
   return b;
 }
 

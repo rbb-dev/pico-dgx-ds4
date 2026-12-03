@@ -1032,7 +1032,8 @@ function linesBox() {
         const m = seen.get(x.id) || {};
         const dec = x.state === 'decode';
         const filling = x.state === 'prefill';  // each request's own state: two long prompts can be processed at once
-        setText(c[1], dec ? 'DECODE' : filling ? 'PREFILL' : 'QUEUED');
+        const waits = x.state === 'waiting' && x.wait;  // the engine says it waits for memory: the reason is in the row's tip, the seconds in WAIT
+        setText(c[1], waits ? 'WAITING' : dec ? 'DECODE' : filling ? 'PREFILL' : 'QUEUED');
         setColor(c[1], dec ? 'var(--ph-dec)' : filling ? 'var(--ph-pre)' : 'var(--ph-queued)');
         const ctx = Math.max(1, Number(x.prompt_tokens) + Number(x.generated_tokens));
         if (filling) { setWidth(r.pre, 100 * Number(x.computed) / Math.max(1, Number(x.to_compute))); setWidth(r.dec, 0); } else if (dec) { setWidth(r.pre, 100 * x.prompt_tokens / ctx); setWidth(r.dec, 100 * x.generated_tokens / ctx); } else { setWidth(r.pre, 0); setWidth(r.dec, 0); }
@@ -1041,9 +1042,10 @@ function linesBox() {
         setText(c[5], x.key_label);
         setText(c[6], none(x.cached_tokens) ? '-' : whole.format(x.cached_tokens));
         setText(c[7], dec ? one.format(m.tps == null ? 0 : m.tps) : whole.format(filling && m.ptps != null ? m.ptps : 0));
-        setText(c[8], dec ? (m.waitS == null ? '-' : `~${one.format(m.waitS)} s`) : `${one.format(x.age_s)} s`);
+        setText(c[8], waits ? `${whole.format(x.wait.seconds)} s` : dec ? (m.waitS == null ? '-' : `~${one.format(m.waitS)} s`) : `${one.format(x.age_s)} s`);
         setText(c[9], clockText(x.age_s));
-        setTip(r.el, `Request ${i + 1} in order: user ${x.key_label}; holds ${whole.format(x.kv_tokens)} tokens of context.`);
+        setTip(r.el, waits ? `WAITING for memory: ${x.wait.reason}, ${whole.format(x.wait.seconds)} s (it waits for the ${x.wait.kind}; the engine ends no request for waiting). Request ${i + 1} in order: user ${x.key_label}.`
+          : `Request ${i + 1} in order: user ${x.key_label}; holds ${whole.format(x.kv_tokens)} tokens of context.`);
       });
     },
   };

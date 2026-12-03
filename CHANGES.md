@@ -530,6 +530,18 @@ shown in binary M before, 4.9 % below the count.
 
 ## Serving and operating
 
+**A request that waits for memory says so, and waiting never ends it.** A request that waits for a window, for the pool, for a line, or
+parked on the SSD says why in the log when the wait begins (`req N WAITS for window: ...`), again when its reason changes (a reason whose
+only change is its counts is the same reason) and every 30 seconds while it lasts (`req N still waits (S s) ...`), and once when it goes
+on or its client leaves, with how long it waited. The front-end gets the same as a `WAIT` frame (protocol version 6; it still speaks
+versions 5 and 4 to an engine that closes at 6), and the dashboard's row of that request shows WAITING and what for. No wait has a limit.
+- Test: `wait_note_test` (when a wait is said; the frame's layout; only a version-6 connection gets the frame), `prefix_test` (HELLO
+  accepts 4, 5 and 6), the front-end's `cargo test` (the frame, the requests API and the row of a waiting request, the version ladder
+  against engines of 6, 5 and 4), and on four Sparks `wait_say_test.py` on a fault build whose windows cannot be made
+  (`DSGB10_VACATE_BUSY=1`): a request of about 1,048,300 tokens whose reply crosses 1M waits; its row says WAITING for the window; its wait is said at
+  its start, at 30 and at 60 seconds and at nothing between; another request completes meanwhile; when its client leaves, the wait's end is
+  logged and its row is gone.
+
 **Loop Repair.** A repetition loop the front-end's guard finds in the reasoning ends the reasoning, not the reply: the engine's job
 is cancelled, and one more request on the same conversation (the prompt, the reasoning the client got, `</think>`, at top_p 1.0) writes
 the answer into the same response; the looped span is cut out of that turn's reasoning before the next turn is rendered. Every route

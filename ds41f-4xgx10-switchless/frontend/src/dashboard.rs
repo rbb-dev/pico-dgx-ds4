@@ -80,6 +80,17 @@ pub struct ReqLive {
     decoding: AtomicBool,
     /// set once the request has been counted into the CACHE series
     counted: AtomicBool,
+    /// what the engine says the request waits for (WAIT frames): kind, reason and when the wait began; none while it does not wait
+    wait: Mutex<Option<WaitNote>>,
+}
+
+/// A request's wait as the engine last said it: the kind (a `WAIT_*`), the reason in words, and the moment the wait began here (the time
+/// the frame came, less the seconds it said the wait had lasted).
+#[derive(Clone, Debug)]
+pub struct WaitNote {
+    pub kind: u32,
+    pub reason: String,
+    pub since: Instant,
 }
 
 impl ReqLive {
@@ -94,12 +105,22 @@ impl ReqLive {
             progressed: AtomicBool::new(false),
             decoding: AtomicBool::new(false),
             counted: AtomicBool::new(false),
+            wait: Mutex::new(None),
         }
     }
 
-    /// `decode` once a token has come, `prefill` once the engine has reported prefill progress, else
-    /// `queued`.
+    /// `waiting` while the engine says the request waits for memory (WAIT), else `decode` once a token has come, `prefill` once the engine
+    /// has reported prefill progress, else `queued`.
     fn state(&self) -> &'static str {
+        if self.wait.lock().unwrap().is_some() {
+            "waiting"
+        } else {
+            self.phase()
+        }
+    }
+
+    /// What the request does when the wait is left out: `decode`, `prefill` or `queued`
+    fn phase(&self) -> &'static str {
         if self.decoding.load(Ordering::Relaxed) {
             "decode"
         } else if self.progressed.load(Ordering::Relaxed) {
@@ -125,7 +146,7 @@ impl ReqLive {
     /// The KV positions the request holds as far as the front-end can tell: its prompt and output while
     /// it decodes, the prompt tokens computed so far while it prefills, none while it is queued.
     fn kv_tokens(&self) -> u64 {
-        match self.state() {
+        match self.phase() {
             "decode" => self.meta.prompt_tokens as u64 + self.generated.load(Ordering::Relaxed) as u64,
             "prefill" => self.computed.load(Ordering::Relaxed) as u64,
             _ => 0,
@@ -369,6 +390,18 @@ impl Telemetry {
         live.progressed.store(true, Ordering::Relaxed);
         self.prefill_tokens.fetch_add(computed.saturating_sub(before) as u64, Ordering::Relaxed);
         self.count_prompt(live);
+    }
+
+    /// The engine says what a request waits for (`kind` a `WAIT_*`, the reason in `text`, `seconds` the wait so far), or that it goes on
+    /// (`WAIT_NONE`). The row's clock runs from here: it counts on between two frames.
+    pub fn wait(&self, live: &ReqLive, kind: u32, seconds: u32, text: String) {
+        let mut w = live.wait.lock().unwrap();
+        *w = if kind == crate::protocol::WAIT_NONE {
+            None
+        } else {
+            let now = Instant::now();
+            Some(WaitNote { kind, reason: text, since: now.checked_sub(Duration::from_secs(seconds as u64)).unwrap_or(now) })
+        };
     }
 
     /// A request ended (an error, or a request the engine could not build from its prefix, is not a finished request for the TTFT figures).
@@ -843,7 +876,10 @@ pub fn requests_json(t: &Telemetry) -> Value {
                    "age_s": now.duration_since(l.t_submit).as_secs_f64(), "kv_tokens": l.kv_tokens(),
                    "computed": l.computed.load(Ordering::Relaxed), "to_compute": l.total.load(Ordering::Relaxed),
                    "cached_tokens": l.cached_tokens(),
-                   "endpoint": l.meta.endpoint, "priority": l.meta.priority, "ablit": l.meta.ablit})
+                   "endpoint": l.meta.endpoint, "priority": l.meta.priority, "ablit": l.meta.ablit,
+                   "wait": l.wait.lock().unwrap().as_ref().map_or(Value::Null, |w| json!({
+                       "kind": crate::protocol::wait_kind_name(w.kind), "reason": w.reason,
+                       "seconds": now.duration_since(w.since).as_secs()}))})
         })
         .collect();
     let recent: Vec<Value> = t
@@ -2667,6 +2703,41 @@ mod tests {
         assert_eq!(fields(row(2)), (Some("prefill".into()), Some(2048), Some(5000), Some(0)), "two prompts read at once are both prefill");
         assert_eq!(fields(row(3)), (Some("decode".into()), Some(0), Some(0), Some(3000)), "a whole prompt reused sends no PROGRESS");
         assert!(row(4)["state"] == "queued" && row(4)["cached_tokens"].is_null(), "unknown while queued");
+    }
+
+    #[test]
+    fn a_request_the_engine_says_waits_is_waiting_with_its_reason() {
+        use crate::protocol::{WAIT_NONE, WAIT_WINDOW};
+        let t = Telemetry::new();
+        let meta = |p| ReqMeta { key_label: "api".into(), ablit: false, prompt_tokens: p, endpoint: "/v1/chat/completions", priority: "normal" };
+        let a = t.register(1, meta(9000)); // decoding, then waits for the window of its next factor
+        let b = t.register(2, meta(700)); // runs meanwhile
+        t.tokens(&a, 3);
+        t.tokens(&b, 1);
+        let row = |id: u64| requests_json(&t)["in_flight"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().clone();
+        assert_eq!((row(1)["state"].as_str(), row(1)["wait"].is_null()), (Some("decode"), true), "premise: it decodes and says nothing of a wait");
+        t.wait(&a, WAIT_WINDOW, 61, "number 4097 has no name".into());
+        let (ra, rb) = (row(1), row(2));
+        assert_eq!(ra["state"], "waiting");
+        assert_eq!((ra["wait"]["kind"].as_str(), ra["wait"]["reason"].as_str()), (Some("window"), Some("number 4097 has no name")));
+        assert!(ra["wait"]["seconds"].as_u64().unwrap() >= 61, "the seconds the engine said, counting on: {ra}");
+        assert_eq!(ra["generated_tokens"], 3, "its tokens stay");
+        assert!(ra["kv_tokens"].as_u64().unwrap() >= 9000, "a waiting decoder still holds its context: {ra}");
+        assert_eq!((rb["state"].as_str(), rb["wait"].is_null()), (Some("decode"), true), "another request runs on");
+        t.wait(&a, WAIT_WINDOW, 90, "a tenant's change is in flight".into());
+        assert_eq!(row(1)["wait"]["reason"], "a tenant's change is in flight", "a changed reason replaces the old one");
+        t.wait(&a, WAIT_NONE, 100, String::new());
+        assert_eq!((row(1)["state"].as_str(), row(1)["wait"].is_null()), (Some("decode"), true), "the wait is over: it decodes again");
+    }
+
+    #[test]
+    fn the_row_of_a_waiting_request_says_what_it_waits_for() {
+        let page = include_str!("dashboard.html");
+        assert!(page.contains("setText(c[1], waits ? 'WAITING' : dec ? 'DECODE' : filling ? 'PREFILL' : 'QUEUED');"));
+        assert!(page.contains("`WAITING for memory: ${x.wait.reason}, ${whole.format(x.wait.seconds)} s"));
+        assert!(page.contains("setText(c[8], waits ? `${whole.format(x.wait.seconds)} s`"));
+        // the columns of the LINES row are the head's: nothing was added to the grid
+        assert!(page.contains("const c = COLS.map(() => h('span'));"));
     }
 
     #[test]

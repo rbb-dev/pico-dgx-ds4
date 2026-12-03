@@ -16,6 +16,7 @@ frames and fields this repository added or changed. The layouts in code are `eng
 | 0x83 | `DONE` | rank 0 to front-end | `DoneTail {u64 epoch; u32 n_hist; u32 0}` after the `DoneHeader` when the request ran, before the error text |
 | 0x84 | `PROGRESS` | rank 0 to front-end | `{u64 req_id; u32 computed; u32 total}` |
 | 0x85 | `STATS` | rank 0 to front-end | `{u32 version; u32 n_fields}`, `u64 field[n_fields]` |
+| 0x86 | `WAIT` | rank 0 to front-end | `{u64 req_id; u32 kind; u32 seconds; u32 text_len; u32 0}`, then the text: a request waits for memory, or no longer does ([below](#a-request-that-waits)) |
 
 In the `SubmitHeader`, `flags` adds 8 IMAGES, 16 ABLIT, 32 PIXELS (the images as pixels: [media.md](media.md#the-request-frame-flag-32-pixels))
 and 64 PREFIX to pico-dgx-ds4's 1 SEED, 2 KEEP and 4 LOGPROBS; with PREFIX, `n_prompt` counts the suffix (any number; the built prompt
@@ -115,8 +116,9 @@ reaches the window ends with reason `context`. The setting is read when a reques
 
 ## A request with only its suffix
 
-This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4 and 5. The engine's own
-`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5 it sends a second `HELLO` answering 5. On a connection of
+This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4, 5 and 6. The engine's own
+`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5 or 6 it sends a second `HELLO` answering that version. A
+connection of version 6 gets everything one of version 5 gets. On a connection of
 version 4 nothing changes: `DONE` is the 56 bytes and the error text, and a `SUBMIT` with `PREFIX` is a malformed frame (the engine closes
 the connection, as it does for any malformed frame). On a connection of version 5 every `DONE` of a request that ran carries the 16-byte
 block, and `PREFIX` is allowed.
@@ -138,7 +140,8 @@ of the response are added, those whose ids are in the history the `DONE` reporte
 session is left as it was; a session that never finished a turn is released. A `DONE` with reason `PREFIX_GONE` has run nothing: the
 front-end tokenises the whole prompt and sends it again with no prefix, and the session's cuts come from that request. A request with
 images, a session with no epoch (a table read from an older file, a connection of version 4) and a prompt with no ids before its first cut
-carry their whole prompt. `--no-prefix` says version 4 to the engine, so that every request does.
+carry their whole prompt. `--no-prefix` says version 4 to the engine, so that every request does; it also gets no `WAIT` frames (the
+dashboard's rows never say WAITING; the engine's log still does).
 
 Every `DONE` of a request that ran (not one cancelled in the queue, rejected, too large or prefix-gone) carries, directly after its
 56 bytes and before any error text, `DoneTail {u64 epoch; u32 n_hist; u32 0}`: the entry's epoch and the positions it reports. A reader
@@ -160,3 +163,13 @@ the same id. The engine's LCP is by id alone and cannot tell two images apart, s
 session whose images inside the text it shares with the prompt are the prompt's own (same place, rows and content
 hash); an image that differs rules the session out. The SUBMIT always carries every image's span and rows, the
 reused part's too: the engine may restart from a state inside an image's span and injects the rows from there on.
+
+## A request that waits
+
+This belongs to protocol version 6 (`kVersionWait`); a connection of version 4 or 5 is never sent the frame. A request that waits for
+memory gets a `WAIT` when its wait begins, again when the reason changes (a reason whose only change is its counts is the same reason) and
+every 30 s while it lasts; `kind` is 1 window (the memory of a longer window cannot be made yet), 2 pool (the pool has no chunks for its
+start, its reservation's growth or its return), 3 slot (no line to be had) or 4 parked (it went to the SSD in a standstill, so that
+others can finish); `seconds` is how long it has waited and the text says why. When it goes on, a `WAIT` of kind 0 and no text ends the
+wait. The engine ends no request for waiting. The front-end says version 6 first, then 5, then 4 when an engine closes the connection at
+the version it says.

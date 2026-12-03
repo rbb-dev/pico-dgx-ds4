@@ -54,6 +54,7 @@
 #include "server/rows_loan.h"
 #include "server/split_pace.h"
 #include "server/turns.h"
+#include "server/wait_note.h"
 #include "server/vit_sched.h"
 
 #include <poll.h>
@@ -176,6 +177,9 @@ struct Request {
   pixels::Parsed px;
   std::vector<char> pix;
   std::string refuse;
+  // what the request waits for while it waits for memory (wait_note.h); kept through every queue and into its flight. Mutable: done(),
+  // which takes the request as it is, ends the wait of one that is cancelled or refused
+  mutable waitnote::Rec wait;
 };
 
 struct Event {
@@ -705,6 +709,7 @@ class Server {
       if (pfq_.empty()) publish();  // a prompt being prefilled publishes between its chunks' launch and wait (pf_piece), not between two chunks
       sweep();
       vit_rotate_wait();
+      waits_tick();
       if (!pfq_.empty()) {  // interleaved prefill: long prompts and decoders take turns
         il_pass();
         continue;
@@ -1498,6 +1503,44 @@ class Server {
     io_.send(rq.conn, f.take());
   }
 
+  // A request that waits for memory says so (wait_note.h): a line when the wait begins, one when its reason changes and one every 30 s,
+  // each with a kWait frame for a front-end that reads it. Nothing here ends the request or limits the wait.
+  void wait_say(Request& rq, uint32_t kind, const std::string& text) {
+    const double t = now_s();
+    const waitnote::Said w = waitnote::note(rq.wait, kind, text, t);
+    if (w == waitnote::Said::Nothing) return;
+    const unsigned long long id = rq.h.req_id;
+    const int secs = (int)(t - rq.wait.since);
+    if (w == waitnote::Said::Began)
+      std::printf("serve: req %llu WAITS for %s: %s\n", id, waitnote::kind_name(kind), text.c_str());
+    else
+      std::printf("serve: req %llu still waits (%d s) for %s: %s\n", id, secs, waitnote::kind_name(kind), text.c_str());
+    send_wait(rq, kind, (uint32_t)secs, text);
+  }
+  // The wait is over (the request goes on, or ends): one line with how long it lasted, and the frame that clears the row
+  void wait_end(const Request& rq, const char* how) {
+    uint32_t kind = 0;
+    double secs = 0;
+    if (!waitnote::end(rq.wait, now_s(), &kind, &secs)) return;
+    std::printf("serve: req %llu waited %d s for %s; %s\n", (unsigned long long)rq.h.req_id, (int)secs, waitnote::kind_name(kind), how);
+    send_wait(rq, fe::kWaitNone, (uint32_t)secs, "");
+  }
+  void send_wait(const Request& rq, uint32_t kind, uint32_t secs, const std::string& text) {
+    std::vector<char> b = frames::wait_frame(rq.conn->version, rq.h.req_id, kind, secs, text);
+    if (!b.empty()) io_.send(rq.conn, std::move(b));
+  }
+  // Once a second: the requests that wait say it again when 30 s have passed since their last line
+  double waits_at_ = 0;
+  void waits_tick() {
+    const double t = now_s();
+    if (t - waits_at_ < 1) return;
+    waits_at_ = t;
+    for (Request& rq : wait_)
+      if (rq.wait.waits()) wait_say(rq, rq.wait.kind, rq.wait.text);
+    for (Flight& f : rot_)
+      if (f.rq.wait.waits()) wait_say(f.rq, f.rq.wait.kind, f.rq.wait.text);
+  }
+
   // `tail`: the history entry's epoch and size (a request that ran); none: no DoneTail in the frame
   void done(const Request& rq, uint32_t reason, uint32_t cached, uint32_t sent, double t_start, double t_first,
             std::string err = "", const fe::DoneTail* tail = nullptr) {
@@ -1506,6 +1549,7 @@ class Server {
     const double t_end = now_s();
     if (t_first <= 0) t_first = t_end;
     img_ask_.ended(rq.h.session_id, rq.h.req_id);
+    wait_end(rq, reason == fe::kCancelled ? "it was cancelled" : "it ended");
     fe::DoneHeader d{};
     d.req_id = rq.h.req_id;
     d.reason = reason;
@@ -1572,7 +1616,10 @@ class Server {
       if (cs) own.push_back(cs->h);
       if (const Session* b = base ? find(base) : nullptr) own.push_back(b->h);
       const int w = ensure_window(fac, own, {}, rq.h.req_id);
-      if (w == kWinWait) return wait_.push_back(std::move(rq));
+      if (w == kWinWait) {
+        wait_say(rq, fe::kWaitWindow, win_why_);
+        return wait_.push_back(std::move(rq));
+      }
       if (w == kWinRefuse) {
         done(rq, fe::kError, 0, 0, now_s(), 0,
              "the engine cannot make the memory a window of " + std::to_string(window_of(fac)) + " positions needs");
@@ -1593,11 +1640,13 @@ class Server {
                     "excepted), of %d numbers in the pool\n",
                     (unsigned long long)rq.h.req_id, need, m_.slot_chunks_for(0, need), ask.in_pool, ask.on_disk, m_.slot_uncommitted(),
                     (long long)giveable({}, sid, base, false), m_.slot_chunks_total());
+        wait_say(rq, fe::kWaitSlot, "no line can be had for " + std::to_string(need) + " positions: their numbers do not fit the pool now");
         return wait_.push_back(std::move(rq));
       }
       // nothing runs and nothing waits ahead: what the pool does not hold now it never will. It is made to fit, or answered.
       if (!rescue(rq, need, base, blocked)) return;
     }
+    wait_end(rq, "it goes on");
     start(std::move(rq));
   }
 
@@ -1716,6 +1765,7 @@ class Server {
       stalled_ = false;
     } else if (b == Begin::Waits) {  // back to the front of the queue it came from, asked again after its retry time
       flying_.erase(f.rq.h.session_id);
+      wait_say(f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
       wait_.push_front(std::move(f.rq));
       start_wait_.stuck(now_s());
     }
@@ -3061,6 +3111,7 @@ class Server {
         const int w = ensure_window(f.fac, old ? std::vector<int>{old->h} : std::vector<int>{}, keep, f.rq.h.req_id);
         if (w == kWinWait) {
           ++pool_waits;
+          wait_say(f.rq, fe::kWaitWindow, win_why_);
           later.push_back(std::move(f));
           std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the others may be waiting for the same memory
           continue;
@@ -3076,6 +3127,7 @@ class Server {
       if (live) ++holders;
       if (!live && pick_slot(keep, need, f.rq.h.session_id, bkf(f), &f.rq.prompt) < 0) {
         ++pool_waits;
+        wait_say(f.rq, fe::kWaitSlot, "no line can be had for it to go on");
         later.push_back(std::move(f));
         continue;
       }
@@ -3091,6 +3143,7 @@ class Server {
         if (!room && reclaim::ext_blocks(left)) {  // (b): only when its reservation is used up; else it runs on with what it holds
           ++ext_waits, ++pool_waits;
           ext_ids.insert(f.rq.h.req_id);
+          wait_say(f.rq, fe::kWaitPool, "its reservation cannot grow: the pool has no room for the next " + std::to_string(o_.grow_ahead) + " positions");
           later.push_back(std::move(f));
           continue;
         }
@@ -3124,6 +3177,7 @@ class Server {
         const Begin b = go(f, true, keep);
         if (b == Begin::Waits) {  // paused for the next pass, as a flight that waits for a slot
           f.t_paused = now_s();
+          wait_say(f.rq, fe::kWaitPool, "its start needs numbers the pool cannot give yet");
           later.push_back(std::move(f));
           start_waits = true, ++pool_waits;
           continue;
@@ -3131,6 +3185,7 @@ class Server {
         if (b == Begin::Ended) continue;
       }
       keep.insert(f.rq.h.session_id);
+      wait_end(f.rq, "it goes on");
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
@@ -4603,8 +4658,11 @@ class Server {
       win_used_[win_level(fac)] = now_s();
       return kWinReady;
     }
-    if (!m_.window_may_run()) return kWinWait;  // a tenant's change is in flight: no window command runs until it ends (lend_tick wakes the wait)
-    if (now_s() < win_retry_at_) return kWinWait;
+    if (!m_.window_may_run()) {  // a tenant's change is in flight: no window command runs until it ends (lend_tick wakes the wait)
+      win_why_ = "a tenant's change of the pool is in flight; no window command runs until it ends";
+      return kWinWait;
+    }
+    if (now_s() < win_retry_at_) return kWinWait;  // asked again later; win_why_ stays what the last try said
     FacBusy busy_fac(fac_busy_);  // the window being made is not one to close
     busy_fac.add(fac);
     int g = m_.window_groups_estimate(fac);
@@ -4621,6 +4679,7 @@ class Server {
       if (!act.running.empty()) return window_wait(req, fac, act.running);  // no command while a running request holds it
       if (plan.image_numbers > 0 && reclaim::window_waits_for_rows()) {  // old rules only: image rows are moved with the rest, the window does not wait for them
         win_retry_at_ = now_s() + 1.0;
+        win_why_ = std::to_string(plan.image_flights) + " image flights hold " + std::to_string((long long)plan.image_numbers) + " image numbers it needs";
         if (now_s() - win_note_ > 10) {
           win_note_ = now_s();
           std::printf("serve: req %llu waits for the window of factor %d: %d image flights hold %lld image numbers it needs\n",
@@ -4635,7 +4694,7 @@ class Server {
       }
       // what is still short after the holders left: free and unreserved numbers, stored conversations, idle lines' memory
       if (!give_back(plan.removed, keep, 0, 0, -1, (int64_t)m_.state_bookmark_numbers(1), "a window"))
-        return window_wait(req, fac, running_holders());
+        return window_wait(req, fac, running_holders(), "the pool could not give back the numbers it needs");
       Cmd c{};
       c.op = kCmdWindow;
       c.rows = fac;
@@ -4669,9 +4728,13 @@ class Server {
           g = exact;
           continue;
         }
-        std::printf("serve: BUG: the window of factor %d answered busy though its room was counted: req %llu, %d groups (%s)\n",
-                    fac, (unsigned long long)req, g, m_.busy_why().c_str());
-        return window_wait(req, fac, {});
+        const std::string why = m_.busy_why();
+        if (waitnote::say(now_s(), 1, win_bug_said_, why != win_bug_text_)) {  // one line when it begins, when its reason changes and every 30 s, not once a second
+          win_bug_said_ = now_s(), win_bug_text_ = why;
+          std::printf("serve: BUG: the window of factor %d answered busy though its room was counted: req %llu, %d groups (%s)\n",
+                      fac, (unsigned long long)req, g, why.c_str());
+        }
+        return window_wait(req, fac, {}, "the window's command answered busy though its room was counted: " + why);
       }
       if (st == model::Model::kWindowFailed && ++win_fails_ >= 3) {
         std::printf("serve: req %llu: the window of factor %d failed %d times in a row for want of device memory\n",
@@ -4680,6 +4743,7 @@ class Server {
         return kWinRefuse;
       }
       win_retry_at_ = now_s() + 3.0;
+      win_why_ = "a rank had too little device memory for it";
       if (now_s() - win_note_ > 10) {
         win_note_ = now_s();
         std::printf("serve: req %llu waits for the window of factor %d (a rank had too little device memory)\n",
@@ -4687,23 +4751,22 @@ class Server {
       }
       return kWinWait;
     }
-    return window_wait(req, fac, {});
+    return window_wait(req, fac, {}, "three tries to plan its room did not settle");
   }
   // A window that cannot be made now: no command goes out until the retry (a second on, or when a request ends or crosses:
-  // finish(), cross()). `running`: the requests whose memory it waits for, in the log
-  int window_wait(uint64_t req, int fac, const std::vector<uint64_t>& running) {
+  // finish(), cross()). `running`: the requests whose memory it waits for, in the log; `why` is said when none is named
+  int window_wait(uint64_t req, int fac, const std::vector<uint64_t>& running, const std::string& why = "") {
     win_retry_at_ = now_s() + 1.0;
+    std::string ids;
+    for (const uint64_t id : running) {
+      char b[24];
+      std::snprintf(b, sizeof b, "%s%016llx", ids.empty() ? "" : ", ", (unsigned long long)id);
+      ids += b;
+    }
+    win_why_ = running.empty() ? "no running request is named as holding the memory it needs: " + why : "running requests use the memory it needs: sessions " + ids;
     if (now_s() - win_note_ > 10) {
       win_note_ = now_s();
-      std::string ids;
-      for (const uint64_t id : running) {
-        char b[24];
-        std::snprintf(b, sizeof b, "%s%016llx", ids.empty() ? "" : ", ", (unsigned long long)id);
-        ids += b;
-      }
-      std::printf("serve: req %llu waits for the window of factor %d (%s%s)\n", (unsigned long long)req, fac,
-                  running.empty() ? "running requests hold the pool's memory it needs" : "running requests use the memory it needs: sessions ",
-                  ids.c_str());
+      std::printf("serve: req %llu waits for the window of factor %d (%s)\n", (unsigned long long)req, fac, win_why_.c_str());
     }
     return kWinWait;
   }
@@ -4841,6 +4904,9 @@ class Server {
   model::lend::Backoff tenant_backoff_;
   double win_retry_at_ = 0;   // a window refused for lack of memory is not asked for again before this
   double win_note_ = 0, win_settled_ = 0;
+  std::string win_why_ = "its window cannot be made now";  // why the last window that had to wait could not be made, in words: the reason a request waiting for it says
+  double win_bug_said_ = 0;   // the busy line's last time, and the reason it said (the same rule as a request's wait)
+  std::string win_bug_text_;
   int win_fails_ = 0;
   int next_h_ = 1;
   uint64_t clock_ = 0;

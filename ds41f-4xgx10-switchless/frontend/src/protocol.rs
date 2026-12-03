@@ -8,6 +8,9 @@ pub const VERSION: u32 = 4;
 /// The version of a front-end that sends `FLAG_PREFIX` and reads the DONE tail (engine/common/frontend_protocol.h
 /// `kVersionPrefix`). The engine speaks first, in `VERSION`; a front-end that says this version is answered by a second HELLO.
 pub const VERSION_PREFIX: u32 = 5;
+/// The version of a front-end that reads the WAIT frame (`kVersionWait`): everything `VERSION_PREFIX` has, and the engine tells it what
+/// a request waits for. The engine answers it with a second HELLO as it answers version 5.
+pub const VERSION_WAIT: u32 = 6;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Up to 100 image spans, plus room for a 1M-token prompt and framing.
 pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
@@ -30,6 +33,25 @@ pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
 pub const T_PROGRESS: u16 = 0x84;
 pub const T_STATS: u16 = 0x85;
+pub const T_WAIT: u16 = 0x86;
+
+/// What a request waits for (`fe::WaitKind`): the WAIT frame's `kind`. 0: the wait is over.
+pub const WAIT_NONE: u32 = 0;
+pub const WAIT_WINDOW: u32 = 1;
+pub const WAIT_POOL: u32 = 2;
+pub const WAIT_SLOT: u32 = 3;
+pub const WAIT_PARKED: u32 = 4;
+
+/// The kind's word, as the requests API and the page say it
+pub fn wait_kind_name(kind: u32) -> &'static str {
+    match kind {
+        WAIT_WINDOW => "window",
+        WAIT_POOL => "pool",
+        WAIT_SLOT => "slot",
+        WAIT_PARKED => "parked",
+        _ => "none",
+    }
+}
 
 pub const FLAG_SEED: u32 = 1;
 pub const FLAG_KEEP: u32 = 2;
@@ -645,6 +667,9 @@ pub enum Frame {
     Done(Done),
     /// Prefill progress of one request: prompt tokens computed so far, of those it has to compute.
     Progress { req_id: u64, computed: u32, total: u32 },
+    /// A request waits for memory (`kind`, a `WAIT_*`; the reason in `text`), has waited `seconds`; kind `WAIT_NONE`: it goes on. Only on a
+    /// connection of `VERSION_WAIT`.
+    Wait { req_id: u64, kind: u32, seconds: u32, text: String },
     /// Front-end to rank 0: send one STATS frame.
     StatsReq,
     /// Front-end to rank 0: interleaved prefill's settings, at once (the dashboard's live settings).
@@ -730,6 +755,12 @@ impl Frame {
             Frame::Progress { req_id, computed, total } => {
                 let mut w = W::new(T_PROGRESS);
                 w.u64(*req_id).u32(*computed).u32(*total);
+                w.finish()
+            }
+            Frame::Wait { req_id, kind, seconds, text } => {
+                let mut w = W::new(T_WAIT);
+                w.u64(*req_id).u32(*kind).u32(*seconds).u32(text.len() as u32).u32(0);
+                w.0.extend_from_slice(text.as_bytes());
                 w.finish()
             }
             Frame::StatsReq => {
@@ -929,6 +960,12 @@ impl Frame {
                 Frame::Done(Done { req_id, reason, prompt_tokens, cached_tokens, completion_tokens, queue_us, prefill_us, decode_us, error, tail })
             }
             T_PROGRESS => Frame::Progress { req_id: r.u64()?, computed: r.u32()?, total: r.u32()? },
+            T_WAIT => {
+                let (req_id, kind, seconds) = (r.u64()?, r.u32()?, r.u32()?);
+                let n = r.u32()? as usize;
+                r.u32()?;
+                Frame::Wait { req_id, kind, seconds, text: String::from_utf8_lossy(r.bytes(n)?).into_owned() }
+            }
             T_STATS_REQ => {
                 r.u32()?;
                 r.u32()?;
@@ -1200,6 +1237,12 @@ mod tests {
         assert_eq!(b.len(), 8 + 16);
         assert_eq!(u16::from_le_bytes(b[4..6].try_into().unwrap()), 0x84);
         assert_eq!(Frame::decode(T_PROGRESS, &b[8..], |_| 0).unwrap(), Frame::Progress { req_id: 9, computed: 4096, total: 20000 });
+        let w = Frame::Wait { req_id: 9, kind: WAIT_WINDOW, seconds: 61, text: "number 4097 has no name".into() };
+        let b = w.encode();
+        assert_eq!((b.len(), u16::from_le_bytes(b[4..6].try_into().unwrap())), (8 + 24 + 23, 0x86));
+        assert_eq!(Frame::decode(T_WAIT, &b[8..], |_| 0).unwrap(), w, "the engine's WAIT layout: request, kind, seconds, text length, 0, text");
+        let end = Frame::Wait { req_id: 9, kind: WAIT_NONE, seconds: 100, text: String::new() };
+        assert_eq!(Frame::decode(T_WAIT, &end.encode()[8..], |_| 0).unwrap(), end);
         let b = Frame::StatsReq.encode();
         assert_eq!((b.len(), u16::from_le_bytes(b[4..6].try_into().unwrap())), (8 + 8, 0x05));
         assert_eq!(Frame::decode(T_STATS_REQ, &b[8..], |_| 0).unwrap(), Frame::StatsReq);
@@ -1416,7 +1459,7 @@ mod tests {
 
     #[test]
     fn the_prefix_version_follows_the_engines() {
-        assert_eq!((VERSION, VERSION_PREFIX), (4, 5));
+        assert_eq!((VERSION, VERSION_PREFIX, VERSION_WAIT), (4, 5, 6));
     }
 
     #[test]

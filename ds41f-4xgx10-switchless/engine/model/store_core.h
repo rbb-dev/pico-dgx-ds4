@@ -598,6 +598,7 @@ class StoreCore {
   uint64_t moved_total = 0;  // numbers moved since the start
   bool move_check = false;   // sum every moved pair and stop when one differs (DSGB10_MOVE_CHECK)
   bool move_fault = false;   // fault build: a pair that differs is reported and the move goes on
+  bool fault_vacate_busy = false;  // fault build (DSGB10_VACATE_BUSY=1): vacate answers busy at once, kind kNoName, whatever the cut holds
   int move_skip = 0;         // fault build (DSGB10_MOVE_FAULT on this rank): 1 queue no copy at all; 2 first:img: the first move queues none for image rows, every later one none at all
   uint64_t evict_steps_total = 0;  // eviction steps that gave a piece or a session up since the start
   bool make_room(size_t removed);

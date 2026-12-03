@@ -634,6 +634,7 @@ void Model::Impl::make_store() {
   }
 #ifdef DSGB10_TEST_FAULTS
   if (const char* e = std::getenv("DSGB10_ALLOC_TOP"); e && std::atoi(e) != 0) calloc->set_take_top(true);  // take() hands out the highest free number
+  if (const char* e = std::getenv("DSGB10_VACATE_BUSY"); e && std::atoi(e) != 0) core->fault_vacate_busy = true;  // every cut answers busy (kind no_name): a window that crosses waits
   if (const char* e = std::getenv("DSGB10_MOVE_FAULT")) {  // rank:R[,first:img]: on rank R a move queues no copy (the first one only for image rows with first:img)
     int r = -1;
     if (std::sscanf(e, "rank:%d", &r) == 1 && r == rank) core->move_skip = std::strstr(e, "first:img") ? 2 : 1;

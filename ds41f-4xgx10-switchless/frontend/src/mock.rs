@@ -14,7 +14,7 @@
 //! quoting it, anything else → a reply quoting the user.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, VERSION, VERSION_PREFIX};
+use crate::protocol::{read_frame, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, VERSION, VERSION_PREFIX, VERSION_WAIT};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -35,7 +35,7 @@ pub struct MockConfig {
     /// simulated prefill speed for uncached prompt tokens
     pub prefill_tok_per_s: f64,
     pub max_context: u32,
-    /// The newest protocol version it speaks: `VERSION_PREFIX` answers a front-end of that version with a second HELLO, takes
+    /// The newest protocol version it speaks: `VERSION_PREFIX` or `VERSION_WAIT` answers a front-end of that version with a second HELLO, takes
     /// requests that carry only their suffix and ends every request that ran with the tail; `VERSION` is an engine of the older
     /// version, which closes the connection of a front-end that says another.
     pub version: u32,
@@ -143,12 +143,12 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         match frame {
             Frame::Hello { version } => {
                 note(&cfg, Seen::Hello(version));
-                if version != VERSION && !(version == VERSION_PREFIX && cfg.version >= VERSION_PREFIX) {
+                if version != VERSION && !((version == VERSION_PREFIX || version == VERSION_WAIT) && cfg.version >= version) {
                     eprintln!("mock engine: front-end speaks version {version}");
                     break;
                 }
                 ver = version;
-                if version == VERSION_PREFIX {
+                if version >= VERSION_PREFIX {
                     let _ = tx.send(Frame::HelloEngine(HelloEngine { version, ..hello.clone() }).encode());
                 }
                 greeted = true;
@@ -371,7 +371,7 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
     };
     // a request that carries only its suffix: its prompt is the entry's history up to `n_prefix`, then the suffix
     if let Some((epoch, n_prefix)) = s.prefix {
-        if ver != VERSION_PREFIX {
+        if ver < VERSION_PREFIX {
             done.error = "a prefix on a connection that did not say the version".into();
             let _ = tx.send(Frame::Done(done).encode());
             return;
@@ -504,7 +504,7 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
             Some(old) if lcp(&old.hist, &s.prompt) >= old.n_reported => old.epoch,
             _ => EPOCHS.fetch_add(1, Ordering::Relaxed),
         };
-        done.tail = (ver == VERSION_PREFIX).then_some(DoneTail { epoch, n_hist: hist.len() as u32 });
+        done.tail = (ver >= VERSION_PREFIX).then_some(DoneTail { epoch, n_hist: hist.len() as u32 });
         let n_reported = hist.len();
         if script.forget {
             ss.remove(&s.session_id);
@@ -513,7 +513,7 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
         }
     } else {
         sessions.lock().unwrap().remove(&s.session_id);
-        done.tail = (ver == VERSION_PREFIX).then_some(DoneTail { epoch: 0, n_hist: 0 });
+        done.tail = (ver >= VERSION_PREFIX).then_some(DoneTail { epoch: 0, n_hist: 0 });
     }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     let _ = tx.send(Frame::Done(done).encode());

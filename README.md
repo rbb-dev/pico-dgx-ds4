@@ -921,7 +921,9 @@ running from its admission. Everything else the store holds is cache. The rules 
 free:
 
 - **Nothing running is taken from.** A growth, a copy at a restart point, a window or a read-back that is short only of
-  what running requests hold waits, and the log names those requests. A bookmark or a read-back from the SSD never closes a
+  what running requests hold waits, and the log names those requests. A request that waits says so: in the log when the wait begins,
+  when its reason changes and every 30 seconds, and in its row on the dashboard (WAITING, with the reason); no wait has a limit, and
+  waiting never ends a request. A bookmark or a read-back from the SSD never closes a
   window and takes only what the steps before give.
 - **Cache gives way first**, in one order: free chunks; stored conversations, least recently used first (their pieces go
   back to the allocator; a piece whose quarter is already on the SSDs returns its chunk at once, and with no SSD tier the

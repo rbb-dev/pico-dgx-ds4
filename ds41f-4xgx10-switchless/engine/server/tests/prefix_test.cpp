@@ -373,7 +373,7 @@ int main() {
     size_t base = 0;
     const std::vector<char> plain = submit(fe::kFlagKeep, 1, 10, false, 0, 0);
     const std::vector<char> pre = submit(fe::kFlagKeep | fe::kFlagPrefix, 1, 3, true, 0xfeedull, 700);
-    check(frames::version_ok(4) && frames::version_ok(5) && !frames::version_ok(3) && !frames::version_ok(6), "HELLO: today's version and the next are accepted, no other");
+    check(frames::version_ok(4) && frames::version_ok(5) && frames::version_ok(6) && !frames::version_ok(3) && !frames::version_ok(7), "HELLO: versions 4, 5 and 6 are accepted, no other");
     check(frames::parse_submit_head(plain.data(), plain.size(), fe::kVersion, &h, &px, &base) && base == plain.size() && h.n_prompt == 10,
           "a connection of today's version: a plain SUBMIT parses");
     check(frames::parse_submit_head(plain.data(), plain.size(), fe::kVersionPrefix, &h, &px, &base) && base == plain.size(), "and on the next version too");

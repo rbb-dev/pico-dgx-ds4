@@ -72,7 +72,9 @@ and polls no sampler.
   `restored_tokens` = `restored_tokens_total`, `restore_wait_ns` = `restore_wait_ns_total`,
   `restore_wait_max_ns` as sent. `spill.state` is `on` when `disk_cap_bytes > 0`.
 - A request's `state` is `queued` until the first `PROGRESS`, `prefill` until the first token, then
-  `decode`. `computed` and `to_compute` are its last `PROGRESS` (0 before one); `cached_tokens` is
+  `decode`; it is `waiting` while the engine says it waits for memory (`WAIT`), and then `wait` is `{kind, reason, seconds}` (else null;
+  `kind` is `window`, `pool`, `slot` or `parked`, `seconds` whole seconds): LINES shows WAITING with the seconds, and the reason in the
+  row's tip. `computed` and `to_compute` are its last `PROGRESS` (0 before one); `cached_tokens` is
   `prompt_tokens - to_compute` once a `PROGRESS` came, all of `prompt_tokens` when it decodes without one (the whole
   prompt reused), null while it is queued. LINES shows each request's own state, progress and prefill rate: two long
   prompts can be processed at once. `key_label` is the request's `user` field (32 printable characters at most), else `api`.

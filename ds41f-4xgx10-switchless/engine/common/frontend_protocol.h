@@ -11,6 +11,8 @@ constexpr uint32_t kVersion = 4;
 // The version of a front-end that sends kFlagPrefix and reads DoneTail. The engine accepts both versions on a connection (HelloFe.version);
 // a connection of kVersion sees only the frames without SubmitPrefix and DoneTail (server/frames.h).
 constexpr uint32_t kVersionPrefix = kVersion + 1;
+// The version of a front-end that reads kWait. It gets everything kVersionPrefix gets; an older connection never sees the frame.
+constexpr uint32_t kVersionWait = kVersionPrefix + 1;
 constexpr const char* kDefaultSocket = "/tmp/dsgb10-engine.sock";
 
 enum MsgType : uint16_t {
@@ -27,6 +29,7 @@ enum MsgType : uint16_t {
   kDone = 0x83,         // DoneHeader, [DoneTail], char error[error_len]
   kProgress = 0x84,     // Progress: after each prefill chunk of a request
   kStats = 0x85,        // StatsFrame: the answer to a StatsReq
+  kWait = 0x86,         // Wait, char text[text_len]: a request waits for memory, or no longer does (connections of kVersionWait only)
 };
 
 struct FrameHeader {
@@ -175,6 +178,24 @@ struct Progress {
   uint64_t req_id;
   uint32_t computed;
   uint32_t total;
+};
+
+// What a request that waits for memory waits for, said once when the wait begins, again when its reason changes and every 30 s, and once
+// (kind kWaitNone) when it goes on. `seconds` is how long it has waited. The engine ends no request for waiting. Sent only on a connection
+// of kVersionWait (server/frames.h wait_frame).
+enum WaitKind : uint32_t {
+  kWaitNone = 0,    // the wait is over
+  kWaitWindow = 1,  // the memory of a longer window cannot be made yet
+  kWaitPool = 2,    // the chunk pool has no numbers for its start, its reservation's growth or its return
+  kWaitSlot = 3,    // no line to be had
+  kWaitParked = 4,  // reserved: a request parked on the SSD for room
+};
+struct Wait {
+  uint64_t req_id;
+  uint32_t kind;  // WaitKind
+  uint32_t seconds;
+  uint32_t text_len;
+  uint32_t reserved;  // 0
 };
 
 struct StatsReq {
@@ -347,6 +368,7 @@ static_assert(sizeof(SubmitPrefix) == 16);
 static_assert(sizeof(DoneTail) == 16);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 static_assert(sizeof(Progress) == 16);
+static_assert(sizeof(Wait) == 24);
 static_assert(sizeof(StatsReq) == 8);
 static_assert(sizeof(StatsFrame) == 8 + 8 * kStatsFields);
 static_assert(offsetof(StatsFrame, pool_numbers) == 8);

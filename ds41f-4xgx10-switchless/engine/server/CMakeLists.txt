@@ -84,3 +84,6 @@ add_executable(vit_sched_test tests/vit_sched_test.cpp)
 
 # ride_wire.h: the imager's ride on the wire: one decision on four ranks, readings that must be equal (host only)
 add_executable(ride_wire_test tests/ride_wire_test.cpp)
+
+# wait_note.h: what a request that waits for memory says and when; frames.h's kWait frame and the versions that get it (host only)
+add_executable(wait_note_test tests/wait_note_test.cpp)

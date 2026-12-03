@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{read_frame, Frame, HelloEngine, VERSION, VERSION_PREFIX};
+use crate::protocol::{read_frame, Frame, HelloEngine, VERSION, VERSION_PREFIX, VERSION_WAIT};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener};
@@ -186,8 +186,39 @@ async fn against_an_engine_of_the_older_version_it_keeps_the_older_frames() {
     assert!(s.iter().all(|x| x.2.is_none()), "no prefix on a connection of version 4: {s:?}");
     assert_eq!(s[1].3 as u64, n(&b, &["usage", "prompt_tokens"]), "the whole prompt");
     let seen = r.seen.lock().unwrap().clone();
-    assert_eq!(&seen[..5], &[Seen::Open, Seen::Hello(VERSION_PREFIX), Seen::Closed, Seen::Open, Seen::Hello(VERSION)], "{seen:?}");
+    assert_eq!(
+        &seen[..8],
+        &[Seen::Open, Seen::Hello(VERSION_WAIT), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PREFIX), Seen::Closed, Seen::Open, Seen::Hello(VERSION)],
+        "{seen:?}"
+    );
     assert!(never_two_open(&seen));
+}
+
+/// Against an engine of version 5 the connection says 6, is closed, and the next one says 5: the prefix frames work as before and the
+/// engine is never held by two connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn against_an_engine_of_version_5_it_says_6_once_then_5() {
+    let r = rig("v5", VERSION_PREFIX).await;
+    assert_eq!(r.app.engine.info().unwrap().version, VERSION_PREFIX);
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
+    assert!(submits(&r)[1].2.is_some(), "the second turn names its prefix: version 5's frames");
+    let seen = r.seen.lock().unwrap().clone();
+    assert_eq!(&seen[..5], &[Seen::Open, Seen::Hello(VERSION_WAIT), Seen::Closed, Seen::Open, Seen::Hello(VERSION_PREFIX)], "{seen:?}");
+    assert!(never_two_open(&seen));
+}
+
+/// Against an engine of version 6 the front-end says 6 on its first connection and keeps it: the second HELLO answers version 6.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn against_an_engine_of_version_6_it_says_6_and_keeps_the_connection() {
+    let r = rig("v6", VERSION_WAIT).await;
+    assert_eq!(r.app.engine.info().unwrap().version, VERSION_WAIT, "the second HELLO answered version 6");
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
+    assert!(submits(&r)[1].2.is_some(), "version 6 carries the prefix frames too");
+    assert_eq!(&r.seen.lock().unwrap()[..2], &[Seen::Open, Seen::Hello(VERSION_WAIT)]);
 }
 
 /// An engine that ignores a HELLO it does not know (it neither closes nor answers) is served with the version-4 frames once the second
@@ -217,7 +248,7 @@ async fn an_engine_that_never_answers_version_5_is_served_with_version_4() {
     let info = engine.wait_connected(Duration::from_secs(10)).await.expect("connected");
     assert_eq!(info.version, VERSION);
     assert!(t.elapsed() >= Duration::from_millis(250), "it waited for the second HELLO: {:?}", t.elapsed());
-    assert_eq!(*hellos.lock().unwrap(), vec![VERSION_PREFIX], "it said version 5 once and did not reconnect");
+    assert_eq!(*hellos.lock().unwrap(), vec![VERSION_WAIT], "it said version 6 once and did not reconnect");
     let _ = std::fs::remove_file(&path);
 }
 
