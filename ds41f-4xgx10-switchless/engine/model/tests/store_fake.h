@@ -115,6 +115,13 @@ class FakeDev : public StoreDev {
   void disk_flush() override { ++flushes; }
   void disk_settle(uint64_t) override { ++flushes; }
   void sync() override { ++syncs; }
+  int quiesces = 0;
+  void quiesce() override { ++quiesces; }
+  size_t moved_differ(const Nums& from, const Nums& to) override {
+    size_t d = 0;
+    for (size_t i = 0; i < from.size() && i < to.size(); ++i) d += tag_of(from[i]) != tag_of(to[i]);
+    return d;
+  }
   void disk_sync() override { log("disk_sync"); }
   void disk_keep() override { log("disk_keep"); }
   size_t disk_open(const std::string& base, size_t bytes, size_t, bool reuse) override {

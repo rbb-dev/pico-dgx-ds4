@@ -446,7 +446,19 @@ class Model {
   // policy needs: whether the top `groups` groups of the pool hold no number in use, and the free numbers.
   int64_t prefill_loan_mib() const;
   int prefill_loan_groups() const;
-  bool pool_top_free(int groups) const;
+  bool pool_top_free(int groups) const;  // a take of the top `groups` groups would evict nothing (the move takes who sits there below the cut)
+  bool pool_top_clear(int groups) const;  // the old reading: no taken number in the top groups (a test build's CONFIG test_loan_gate 2)
+  // What a take of `groups` groups needs of the pool: the numbers cut off, the free numbers, the lines' promises still to be taken, and
+  // whether a quarter number sits in the cut (it is not moved). Reads the replicated records only.
+  struct TakeRoom {
+    int64_t removed = 0, free = 0, unheld = 0;
+    bool fixed = false;
+  };
+  TakeRoom take_room(int groups) const;
+  // This rank's plan of the groups the next command grows tenant `id` by, for a setting of `mib` (a shrink: 0; capped at the command's step)
+  int tenant_step_groups(int id, int64_t mib) const;
+  std::string busy_why() const;  // why the last cut answered busy, in words (rank 0's reading; the log's)
+  uint64_t moved_numbers_total() const;  // numbers the pool has moved below a cut since the start
   int64_t pool_free_numbers() const;
   // The server's mark on an OnDemand tenant (rank 0's table: next_victim reads it): nothing is using it now.
   void tenant_mark_idle(int id, bool idle);

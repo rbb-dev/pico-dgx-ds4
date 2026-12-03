@@ -90,6 +90,14 @@ with `DSGB10_VMM_POISON=1`).
   stream so no queued copy reads a row being rewritten); a line's release points its rows at the guard and the conversation
   keeps its chunks. A conversation that comes back to another line costs no copy of its caches: only its rings and carries
   come back, from its end bookmark.
+- **A take moves what is in the way.** A tenant's change (the Engram cache, a window, the prefill loan) takes whole groups off the top of
+  the pool. The pool makes room first, by its ordinary eviction (least recently used stored conversations), then moves every chunk still
+  held at or above the cut to a free chunk below it: the bytes are copied on the device, every name of the chunk changes in the store's
+  records (cache lists, bookmarks, the count, the image link, the flights' image rows) and the lines' rows are rewritten. A conversation on
+  a line, a pinned or a running one, and a running request's image rows no longer hold a change back: nothing in the pool is tied to its
+  number, which is turned into an address only when it is used. The move waits for the whole device first and takes about one decode
+  step to a few; the log line says what moved and how long each part took. `DSGB10_MOVE_CHECK=1` sums every moved pair on the device and
+  stops the rank when a pair differs. Only a quarter slot's number keeps the old rule (the split makes none when the disk tier is on).
 - **A chunk given back.** Every device access to a chunk is queued on the model's stream or a stream joined to it at each
   step, so a chunk given back can be taken again at once. With poison on, a chunk given back holds 0xFD and a taken one 0xFF
   until written.

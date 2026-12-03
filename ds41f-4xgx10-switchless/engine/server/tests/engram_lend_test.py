@@ -43,6 +43,34 @@ instrument independent of the engine's own counters.
   timing   decode and prefill at each size for the timing arm: --sizes 4096,2032,6912; one decode arm (1 and 3 streams) and one
            128K prefill per size, rates printed; compare with the S1 build's record of the same arm (the 4-5 % floor)
              engram_lend_test.py timing --socket S --tokens T.npy --sizes 4096,2032,6912
+  move     (D417, mgllm/ds41/design/d417-relocate/DESIGN.md section 6.2, starts 1 and 2: P0 and G1 and, with --null, G1-null.)
+           A change lands while sessions decode and the numbers it needs are in use: the pool moves them. PROVES, with --save REF.json,
+           the reference: sessions A1..A8 (4,096-token prompts, 1,500 tokens, raw log-probability bits), B1 (an 8,192-token prompt, 64
+           tokens) stored, one-token sessions until B1 has left its line, B1's next turn (its history + 256 tokens, 64 new: ids, bits,
+           `cached`), and C1..C4 (600 tokens); the longest token gap of the window with no change. With --ref REF.json, G1: the same
+           under new session ids with CONFIG engram 2032 -> 4096 at 10 s, -> 2032 at 25 s, -> 4096 at 35 s of the decoders' run:
+           each landing is timed inside the run (STATS asked every 0.25 s) and is within 1.5 s of its CONFIG (+0.5 s resolution); B1 is a
+           conversation left on an idle line (no one-token sessions); the first grow's move line has K > 0 (a running request's numbers),
+           L - K > 0 (an idle line's) and B > 0 (else the run is void: exit 2; S is reported); every rank prints `move check: N numbers,
+           0 differ` once for each moving take (the same count on four ranks, equal to rank 0's move lines); every row releases what it kept; the four ranks' store-check digests equal; every A's bits
+           equal the reference's; B1's next turn equal in ids, bits and `cached`; the longest token gap in a change's window at most the
+           reference window's + 400 ms. With --null (start 2, DSGB10_MOVE_FAULT=rank:2,first:img, check stop off): the first grow must
+           show `D differ` > 0 on rank 2 and 0 on the others and at least one A's bits different from the reference's (a pass that
+           differs nowhere means the sums or the replies cannot see a skipped copy: the row is void). Settings (start 1): the fault
+           build, served settings + DSGB10_ALLOC_TOP=1 DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1 DSGB10_LOAN_GATE=1 (no loan).
+             engram_lend_test.py move --socket S --tokens T.npy --logs rank0.log rank1.log rank2.log rank3.log (--save REF.json | --ref REF.json) [--null]
+  window   (W1, start 1) C1..C4 decode, then a 1,048,600-token request is submitted: "window: factor 32 open" in the log within 3 s of
+           it and before any C ends, no "waits for the window" line, the window's move line has K > 0 (void otherwise) and L > 0, `0 differ`
+           on every rank, the four digests equal; the long request is cancelled (CANCEL, 0x03); the C's bits equal the reference's (--ref REF.json from `move --save`)
+             engram_lend_test.py window --socket S --tokens T.npy --logs rank0.log rank1.log rank2.log rank3.log --ref REF.json
+  landing  (G2 and F1, read from rank 0's journal) after a take the test did not make: CONFIG engram to --mib (when the pool is full: STATS
+           pool_free under --free-under and conversations on lines at least --lines), the pass line of the design's F1: the take landed in
+           1.5 s, its move line has N > 0, L > 0 and E > 0 (else it was not a full landing: exit 2), room + copy + cut at most --budget-ms (400),
+           a `0 differ` line from each of the four ranks, the digests equal, no "take waited for an image" line, at most 5 "paused for a tenant's change" lines since the CONFIG, STATS
+           change_wait_ms 0 and lend_busy_total unchanged after it; with --fillers N (fill_pool.py's count) the first and the last filler answer their
+           next turn. One connection: it is for G2, not for F1 (dsfront holds the engine's connection there)
+             engram_lend_test.py landing --socket S --tokens T.npy --logs rank0.log rank1.log rank2.log rank3.log --mib 4096 [--free-under 900] [--lines 8]
+                 [--budget-ms 400] [--fillers N] [--fill-len 60000]
 """
 import argparse
 import json
@@ -468,6 +496,233 @@ def cmd_timing(a):
     return 0
 
 
+# ---- D417: a change lands while the numbers it needs are in use (the pool moves them) --------------------------------------------------
+
+def _need_logs(a):
+    from move_lib import line_count
+    return [line_count(p) for p in a.logs]
+
+
+A_SIDS = lambda tag: [0x6d760000 + 100 * tag + i for i in range(8)]
+B_SID = lambda tag: 0x6d7600b0 + tag
+C_SIDS = lambda tag: [0x6d7600c0 + 10 * tag + i for i in range(4)]
+
+
+def _a_set(e, T, tag, n_dec=8, new=1500):
+    """A1..A8: eight sessions of 4,096 tokens decoding together (raw log-probability bits kept)"""
+    return [e.submit(sid, [int(x) for x in T[i * 5000:i * 5000 + 4096]], max_new=new, keep=True, n_top=2, stop=()) for i, sid in enumerate(A_SIDS(tag)[:n_dec])]
+
+
+def _b_first(e, T, tag):
+    """B1's first turn: an 8,192-token prompt, 64 new, kept on its line (an idle line afterwards); returns its history"""
+    from move_lib import run_many
+    b = [int(x) for x in T[60000:60000 + 8192]]
+    r = e.submit(B_SID(tag), b, max_new=64, keep=True, n_top=2, stop=())
+    return b + list(run_many(e, [r])[r[0]]['ids'])
+
+
+def _b_next(e, T, tag, hist):
+    """B1's next turn: its history + 256 tokens, 64 new: ids, bits, cached"""
+    from move_lib import run_many
+    r = e.submit(B_SID(tag), hist + [int(x) for x in T[80000:80000 + 256]], max_new=64, keep=True, n_top=2, stop=())
+    return run_many(e, [r])[r[0]]
+
+
+def _c_set(e, T, tag):
+    return [e.submit(sid, [int(x) for x in T[90000 + i * 700:90000 + i * 700 + 600]], max_new=200, keep=False, n_top=2, stop=()) for i, sid in enumerate(C_SIDS(tag))]
+
+
+def _tops(x):
+    x['top'] = [[tuple(p) for p in t] for t in x['top']]
+    return x
+
+
+def cmd_move(a):
+    """P0 (--save): B1's first turn, the eight A's, B1's next turn, C1..C4, no change. G1 (--ref): the same order, the three CONFIGs inside the A's
+    run, each landing timed inside it. Every row frees what it kept."""
+    import json
+    from move_lib import (Landings, bits_equal, check_counts, checks, digests_equal, longest_gap, moves, release_all, run_many, stats_by_name,
+                          wait_logs, wait_size, send_config)
+    T = load_npy_i32(a.tokens)
+    e = Engine(a.socket)
+    tag = 0 if a.save else 1
+    since = _need_logs(a)
+    if a.ref:  # the cache is at 2032 before the run, whatever an earlier row left (the null row follows I1-null at 4096)
+        send_config(e, engram_mib=2032)
+        if wait_size(e, 2032, window=30.0) is None:
+            print('G1 void: the Engram cache did not come to 2032 MiB before the run')
+            return 2
+        since = _need_logs(a)
+    try:
+        hist = _b_first(e, T, tag)
+        reqs = _a_set(e, T, tag)
+        L = Landings(e, [(10, 4096), (25, 2032), (35, 4096)]) if a.ref else None
+        o = run_many(e, reqs, hook=L.hook if L else None, other=L.other if L else None)
+        nb = _b_next(e, T, tag, hist)
+        cs = _c_set(e, T, tag)
+        co = run_many(e, cs)
+        if a.save:
+            flaws = []
+            for name, x, want in ([('A%d' % i, o[r], 1500) for i, (r, _) in enumerate(reqs)] + [('B', nb, 64)] + [('C%d' % i, co[r], 200) for i, (r, _) in enumerate(cs)]):
+                if x.get('reason') not in ('length', 'stop') or len(x['ids']) != want:
+                    flaws.append('%s: %d tokens (%d asked for), reason %s' % (name, len(x['ids']), want, x.get('reason')))
+            if flaws:
+                print('reference NOT saved: ' + '; '.join(flaws))
+                return 2
+            keep = ('ids', 'lp', 'top')
+            ref = {'A': [{k: o[r][k] for k in keep} for r, _ in reqs], 'gap_s': max(longest_gap(o[r]['times']) for r, _ in reqs),
+                   'window_s': max(o[r]['times'][-1] for r, _ in reqs), 'B': {k: nb[k] for k in keep + ('cached',)},
+                   'C': [{k: co[r][k] for k in keep} for r, _ in cs]}
+            json.dump(ref, open(a.save, 'w'))
+            print('reference saved: %d A, window %.1f s, longest gap %.3f s, B1 cached %d' % (len(ref['A']), ref['window_s'], ref['gap_s'], ref['B']['cached']))
+            return 0
+    finally:
+        release_all(e, A_SIDS(tag) + [B_SID(tag)] + C_SIDS(tag))
+    ref = json.load(open(a.ref))
+    for x in ref['A'] + ref['C'] + [ref['B']]:
+        _tops(x)
+    if any(t is None for t in L.sent):
+        print('G1 void: the run ended before every CONFIG was sent (%s)' % L.sent)
+        return 2
+    wait_logs(a.logs)
+    mv = moves(a.logs[0], since[0])
+    eng = [m for m in mv if m['who'].startswith('Engram') and m['n'] > 0]
+    first = eng[:1]
+    if not first or not (first[0]['K'] > 0 and first[0]['L'] - first[0]['K'] > 0 and first[0]['B'] > 0):
+        print('G1 void: the first grow moved no running request, no idle line and no bookmark (K > 0, L - K > 0, B > 0 needed): %s' % (first or 'no move line'))
+        return 2
+    f = first[0]
+    print('first grow: %d numbers (%d on lines, %d of them running requests, %d stored, %d bookmark numbers, %d image rows; %d ghost targets), %d evicted; '
+          'room %.1f wait %.1f copy %.1f check %.1f rows %.1f cut %.1f ms (S is reported, not required)' %
+          tuple(f[k] for k in ('n', 'L', 'K', 'S', 'B', 'R', 'G', 'E', 'room', 'wait', 'copy', 'check', 'rows', 'cut')))
+    ck = [checks(p, s) for p, s in zip(a.logs, since)]
+    if a.null:
+        bad = [c for c in ck[2] if c[2] > 0]
+        others = [c for r in (0, 1, 3) for c in ck[r] if c[2] > 0]
+        check(bool(bad) and not others, 'null: rank 2 reports differing pairs (%d lines) and ranks 0, 1 and 3 none (%d)' % (len(bad), len(others)))
+        differ = [i for i, ((r, _), y) in enumerate(zip(reqs, ref['A'])) if not bits_equal(o[r], y)]
+        check(bool(differ), 'null: at least one A reply differs from the reference (%s)' % differ)
+        return 0
+    ok, n, moved = check_counts(ck, mv)
+    check(ok and all(x[2] == 0 for c in ck for x in c), 'every rank printed `move check ... 0 differ` once for each of rank 0\'s %d moving takes (counts %s)' % (moved, n))
+    eq, counts = digests_equal(a.logs)
+    check(eq, 'the four ranks\' store-check digests are equal line by line (%s lines)' % counts)
+    for i, (at, mib) in enumerate(L.plan):
+        check(L.landed[i] is not None and L.landed[i] <= 1.5 + 0.5, 'the change to %d MiB (CONFIG at %d s) landed %s s after its CONFIG (1.5 s; STATS asked every 0.25 s)' %
+              (mib, at, '%.2f' % L.landed[i] if L.landed[i] is not None else 'never'))
+    for i, ((rid, _), r0) in enumerate(zip(reqs, ref['A'])):
+        check(bits_equal(o[rid], r0), 'A%d: ids and raw log-probability bits equal the reference\'s' % (i + 1))
+    check(bits_equal(nb, ref['B']) and nb['cached'] == ref['B']['cached'], 'B1\'s next turn: ids, bits and cached (%d) equal the reference\'s (%d)' % (nb['cached'], ref['B']['cached']))
+    for i, ((rid, _), r0) in enumerate(zip(cs, ref['C'])):
+        check(bits_equal(co[rid], r0), 'C%d: ids and bits equal the reference\'s' % (i + 1))
+    worst = max(longest_gap(o[r]['times']) for r, _ in reqs)
+    check(worst <= ref['gap_s'] + 0.4, 'the longest token gap %.3f s is at most the reference window\'s %.3f s + 400 ms' % (worst, ref['gap_s']))
+    return 0
+
+
+def cmd_window(a):
+    import json
+    from move_lib import bits_equal, checks, digests_equal, log_has, moves, release_all, run_many, wait_logs
+    T = load_npy_i32(a.tokens)
+    e = Engine(a.socket)
+    since = _need_logs(a)
+    ref = json.load(open(a.ref))
+    for x in ref['C']:
+        _tops(x)
+    big = [int(T[i % len(T)]) for i in range(1048600)]
+    state = {'opened': None, 'cancelled': False, 'last': 0.0}
+    try:
+        cs = _c_set(e, T, 2)
+        t0 = time.time()
+        rl = e.submit(0x6d7600d0, big, max_new=1, keep=False, stop=())
+
+        def hook(t):  # the C's keep decoding while the window opens; the long request is cancelled once it is open
+            if state['opened'] is None and t - state['last'] >= 0.25:
+                state['last'] = t
+                if log_has(a.logs[0], r'window: factor 32 open', since[0]):
+                    state['opened'] = time.time() - t0
+            if state['opened'] is not None and not state['cancelled']:
+                e.send(CANCEL, struct.pack('<Q', rl[0]))
+                state['cancelled'] = True
+        co = run_many(e, cs, hook=hook)
+    finally:
+        release_all(e, C_SIDS(2) + [0x6d7600d0])
+    opened = state['opened']
+    ended = min(max(o['times']) for o in co.values())
+    check(opened is not None and opened <= 3.0 + 0.5, 'window: factor 32 open within 3 s of the request (%s s)' % ('%.1f' % opened if opened is not None else 'never'))
+    check(opened is not None and opened < ended, 'and before any C ended (%.1f s against the first end at %.1f s)' % (opened or -1, ended))
+    check(not log_has(a.logs[0], r'waits for the window', since[0]), 'no "waits for the window" line')
+    wait_logs(a.logs)
+    mv = [m for m in moves(a.logs[0], since[0]) if 'window' in m['who']]
+    if not mv or not (mv[0]['K'] > 0):
+        print('W1 void: the window\'s move line has no running request\'s numbers (K > 0 needed): %s' % (mv or 'no line'))
+        return 2
+    check(mv[0]['L'] > 0, 'the window\'s move line has L > 0 (%d, K %d)' % (mv[0]['L'], mv[0]['K']))
+    ck = [checks(p, s) for p, s in zip(a.logs, since)]
+    check(all(x[2] == 0 for c in ck for x in c) and all(len(c) > 0 for c in ck), '`0 differ` on every rank')
+    eq, counts = digests_equal(a.logs)
+    check(eq, 'the four digests are equal (%s)' % counts)
+    for i, ((rid, _), r0) in enumerate(zip(cs, ref['C'])):
+        check(bits_equal(co[rid], r0), 'C%d: ids and bits equal the reference\'s' % (i + 1))
+    return 0
+
+
+def cmd_landing(a):
+    """G2: a full pool (fill_pool.py), one connection (no decoders: the running requests' bits are G1's). The change must move stored numbers
+    (E > 0 beside L > 0), every rank must print `0 differ`, and the first and the last filler must answer their next turn."""
+    from move_lib import checks, digests_equal, line_count, log_has, moves, release_all, stats_by_name, wait_logs
+    from serve_test import DONE, REASONS
+    e = Engine(a.socket)
+    s0 = stats_by_name(e)
+    if s0['pool_free'] >= a.free_under or s0['conv_on_lines'] < a.lines:
+        print('NOT A FULL LANDING: pool_free %d (needs under %d), conversations on lines %d (needs %d): wait for a fuller pool' %
+              (s0['pool_free'], a.free_under, s0['conv_on_lines'], a.lines))
+        return 2
+    since = [line_count(p) for p in a.logs]
+    pauses0 = sum(1 for ln in open(a.logs[0], errors='replace') if "paused for a tenant's change" in ln)
+    t0 = time.time()
+    config_mib(e, a.mib)
+    sec = None
+    t_end = time.time() + 60
+    while time.time() < t_end:
+        s = stats_by_name(e)
+        if s['engram_pending_mib'] == 0 and abs(s['engram_cache_bytes'] / 1048576.0 - a.mib) <= 1.0:
+            sec = time.time() - t0
+            break
+    wait_logs(a.logs)
+    mv = [m for m in moves(a.logs[0], since[0]) if m['who'].startswith('Engram')][:1]
+    if not mv or not (mv[0]['n'] > 0 and mv[0]['L'] > 0 and mv[0]['E'] > 0):
+        print('NOT A FULL LANDING (L > 0 and E > 0 needed: a take that evicted and moved): %s' % (mv or 'no move line'))
+        return 2
+    m = mv[0]
+    print('landed in %s s (asked to stats); N %d L %d K %d S %d B %d R %d G %d E %d; room %.1f wait %.1f copy %.1f check %.1f rows %.1f cut %.1f ms' %
+          ('%.1f' % sec if sec else '?', m['n'], m['L'], m['K'], m['S'], m['B'], m['R'], m['G'], m['E'], m['room'], m['wait'], m['copy'], m['check'], m['rows'], m['cut']))
+    check(sec is not None and sec <= 1.5 + 0.6, 'landed in 1.5 s of the CONFIG (the stats poll reads in 0.6 s steps: 2.1 s allowed here; the journal\'s stamps are exact)')
+    check(m['room'] + m['copy'] + m['cut'] <= a.budget_ms, 'room + copy + cut %.1f ms at most %d ms' % (m['room'] + m['copy'] + m['cut'], a.budget_ms))
+    ck = [checks(p, s) for p, s in zip(a.logs, since)]
+    check(all(len(c) >= 1 for c in ck) and all(x[2] == 0 for c in ck for x in c), 'a `0 differ` line from each of the four ranks (%s)' % [len(c) for c in ck])
+    eq, counts = digests_equal(a.logs)
+    check(eq, 'the four digests are equal (%s lines)' % counts)
+    check(not log_has(a.logs[0], r'take waited for an image', since[0]), 'no "take waited for an image" line')
+    pauses = sum(1 for ln in open(a.logs[0], errors='replace') if "paused for a tenant's change" in ln) - pauses0
+    check(pauses <= 5, 'at most 5 pause lines since the CONFIG (%d)' % pauses)
+    s2 = stats_by_name(e)
+    check(s2['change_wait_ms'] == 0 and s2['lend_busy_total'] == s0['lend_busy_total'], 'change_wait_ms 0 and lend_busy_total unchanged (%d, %d)' % (s2['change_wait_ms'], s2['lend_busy_total']))
+    # the next turn of the first and of the last filler (fill_pool.py's sessions and prompts): answered, from the pool or from the SSD
+    if a.fillers:
+        T = load_npy_i32(a.tokens)
+        sids = []
+        for i in (0, a.fillers - 1):
+            off = (i * 7919) % max(1, len(T) - a.fill_len)
+            sid = 0x0f170000 + i
+            sids.append(sid)
+            r = e.submit(sid, [int(x) for x in T[off:off + a.fill_len]] + [int(x) for x in T[3000:3008]], max_new=4, keep=True, stop=())
+            o = e.collect(r)
+            check(o['reason'] in ('stop', 'length') and len(o['ids']) > 0, 'filler %d\'s next turn is answered (%s, %d tokens, cached %d)' % (i, o['reason'], len(o['ids']), o['cached']))
+        release_all(e, sids)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -524,9 +779,30 @@ def main():
     common(p, tokens=True)
     p.add_argument('--sizes', default='4096,2032,6912')
     p.add_argument('--decode-tokens', type=int, default=400)
+    p = sub.add_parser('move')
+    common(p, tokens=True)
+    p.add_argument('--logs', nargs=4, required=True)
+    p.add_argument('--save')
+    p.add_argument('--ref')
+    p.add_argument('--null', action='store_true')
+    p = sub.add_parser('window')
+    common(p, tokens=True)
+    p.add_argument('--logs', nargs=4, required=True)
+    p.add_argument('--ref', required=True)
+    p = sub.add_parser('landing')
+    common(p)
+    p.add_argument('--logs', nargs=4, required=True)
+    p.add_argument('--mib', type=int, required=True)
+    p.add_argument('--free-under', type=int, default=900, dest='free_under')
+    p.add_argument('--lines', type=int, default=8)
+    p.add_argument('--budget-ms', type=int, default=400, dest='budget_ms')
+    p.add_argument('--tokens', default='')
+    p.add_argument('--fillers', type=int, default=0, help='the conversations fill_pool.py stored (its last line says): the first and the last answer their next turn')
+    p.add_argument('--fill-len', type=int, default=60000, dest='fill_len')
     a = ap.parse_args()
     rc = {'null': cmd_null, 'flat': cmd_flat, 'resize': cmd_resize, 'load': cmd_load, 'identity': cmd_identity,
-          'check-log': cmd_check_log, 'fault': cmd_fault, 'timing': cmd_timing}[a.cmd](a)
+          'check-log': cmd_check_log, 'fault': cmd_fault, 'timing': cmd_timing, 'move': cmd_move, 'window': cmd_window,
+          'landing': cmd_landing}[a.cmd](a)
     print('%s: %d check(s) failed' % ('FAIL' if fails else 'PASS', fails))
     return 1 if fails else rc
 

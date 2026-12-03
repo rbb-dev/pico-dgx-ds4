@@ -98,7 +98,7 @@ class Engine:
         self.last_frame_bytes = len(hdr) + len(px) + 4 * (len(stop) + len(prompt))
         return rid, n_top or 0
 
-    def collect(self, req, cancel_after=None):
+    def collect(self, req, cancel_after=None, on_tokens=None):
         rid, n_top = req
         out = {'ids': [], 'lp': [], 'top': [], 't_first': None}
         t0 = time.time()
@@ -119,6 +119,8 @@ class Engine:
                         out['top'].append(list(zip(pairs[2 * n_top * i::2][:n_top], pairs[2 * n_top * i + 1::2][:n_top])))
                 if out['t_first'] is None:
                     out['t_first'] = time.time() - t0
+                if on_tokens is not None:
+                    on_tokens(len(out['ids']))
                 if cancel_after is not None and not cancelled and len(out['ids']) >= cancel_after:
                     self.send(CANCEL, struct.pack('<Q', rid))
                     cancelled = True

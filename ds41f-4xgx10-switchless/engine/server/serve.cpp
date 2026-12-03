@@ -672,8 +672,18 @@ class Server {
                   o.kv_split_pass_ms, o.kv_split_budget);
     }
     engram_set_mib_ = engram_goal_mib_ = o.engram_mib;
+#ifdef DSGB10_TEST_FAULTS
+    if (const char* g = std::getenv("DSGB10_LOAN_GATE")) {  // the same values as CONFIG test_loan_gate: 0 the build's rule, 1 not asked for, 2 the old gate
+      test_loan_gate_ = std::max(0, std::min(2, std::atoi(g)));
+      std::printf("serve: the prefill loan's gate is set to %lld at start (DSGB10_LOAN_GATE)\n", (long long)test_loan_gate_);
+    }
+#endif
     loan_mib_ = m.prefill_loan_mib(), loan_groups_ = m.prefill_loan_groups();
     loan_goal_ = loan_mib_ > 0 && m.tenant_group_count(model::lend::kTenantPrefill) > 0 ? 1 : -1;
+#ifdef DSGB10_TEST_FAULTS
+    if (test_loan_gate_ == 1) {}  // a test start with the loan not asked for: no failed ask is recorded (the policy then answers by its gate, not "the last ask failed")
+    else
+#endif
     if (rowsloan::start_backoff(loan_mib_ > 0, m.tenant_group_count(model::lend::kTenantPrefill)))
       loan_backoff_.fail((uint64_t)loan_mib_, now_s(), loan_gen_);  // a start that made no set does not ask again at once
     // a start that made less than was asked for (cut, or the hand-over failed) is not tried again at once
@@ -1978,9 +1988,15 @@ class Server {
       engram_set_mib_ = engram_goal_mib_ = emib;
       ++engram_gen_;  // a size that failed is tried again for a new setting
       engram_next_ = 0;
+      busy_count_ = 0;
       std::printf("serve: the Engram cache goes to %lld MiB at the next run boundary\n", (long long)emib);
     }
 #ifdef DSGB10_TEST_FAULTS
+    if (c.test_loan_gate >= 0 && c.test_loan_gate != test_loan_gate_) {  // the prefill loan's gate: the build's rule, never asked for, or the old reading
+      test_loan_gate_ = c.test_loan_gate;
+      loan_why_said_ = false, loan_check_ = 0;  // the policy says its reason again, at once
+      std::printf("serve: the prefill loan's gate is set to %lld (0 the build's rule, 1 not asked for, 2 the old reading)\n", (long long)test_loan_gate_);
+    }
     if (c.test_tenant_groups >= 0 && c.test_tenant_groups != tenant_set_groups_) {  // the dummy tenant 15, at a run boundary
       tenant_set_groups_ = c.test_tenant_groups;
       tenant_goal_mib_ = tenant_set_groups_ * (int64_t)(m_.group_bytes() >> 20);
@@ -2469,6 +2485,10 @@ class Server {
     s.going_back = s.held > 0 && loan_goal_ == 0;  // asked back: the state is sticky (rows_loan.h)
     s.free_groups = (int)(m_.pool_free_numbers() / model::lend::kGroupNums);
     s.top_free = s.held == 0 && m_.pool_top_free(loan_groups_);
+#ifdef DSGB10_TEST_FAULTS
+    if (test_loan_gate_ == 1) s.top_free = false;  // the loan is not asked for
+    else if (test_loan_gate_ == 2) s.top_free = s.held == 0 && m_.pool_top_clear(loan_groups_);  // the old gate: a taken number in the top refuses
+#endif
     s.backoff = loan_backoff_.blocked((uint64_t)loan_mib_, t, loan_gen_);
     loan_say(s);
     switch (rowsloan::decide(s)) {
@@ -3476,6 +3496,8 @@ class Server {
     sf.keep_days = (uint64_t)(keep_age_s_ / 86400);
     sf.extend = extend_ ? 1 : 0;
     sf.lossy = model::lossy_on() ? 1 : 0, sf.lossy_want = lossy_want_ ? 1 : 0;
+    change_wait_state(t, &sf.change_wait_ms, &sf.change_wait_why);
+    sf.moved_numbers_total = m_.moved_numbers_total();
     sf.ctx_limit = (uint64_t)ctx_limit(), sf.ranks = (uint64_t)model::kRanks;
     if (m_.engram_lend_enabled()) {
       const model::Model::EngramLendInfo li = m_.engram_lend_info();
@@ -3845,20 +3867,56 @@ class Server {
   // failed size is not asked for again for five minutes unless the setting changes; a request that finds the pool's runners in the way
   // is asked again in a second. What a closed window or a finished change owes the pool is settled here too, whatever the Engram cache
   // does: while a change is in flight no window command and no settle runs (the window waits, ensure_window).
-  // The tenant whose change the server would begin at time t (-1: none): the Engram cache's size is not its goal, else tenant 15's.
+  // The tenant whose change the server would begin at time t (-1: none): the first in the queue's order (the Engram cache, the prefill loan,
+  // tenant 15) whose size is not its goal, not backed off and, for a grow, with room (lendpace::next_change). A grow with no room is passed
+  // over: the next tenant's change is looked at (the loan's give-back may be what makes the room), and no run is paused for it.
   int lend_begin_id(double t) {
+    grow_short_ = false;
     if (!m_.engram_lend_enabled() && !m_.tenant_other_enabled()) return -1;
     const int64_t cur = m_.engram_lend_enabled() ? (int64_t)m_.engram_lend_info().mib : engram_goal_mib_;
-    if (cur != engram_goal_mib_ && t >= engram_next_ && !engram_backoff_.blocked((uint64_t)engram_goal_mib_, t, engram_gen_))
-      return model::lend::kTenantEngram;
+    lendpace::Want w[3];
+    w[0].id = model::lend::kTenantEngram;
+    w[0].wanted = cur != engram_goal_mib_ && t >= engram_next_ && !engram_backoff_.blocked((uint64_t)engram_goal_mib_, t, engram_gen_);
+    w[0].grow = engram_goal_mib_ > cur;
     loan_policy(t);
-    if (loan_enabled() && loan_goal_ >= 0 && (loan_goal_ == 1) != loan_held() && (loan_goal_ == 1 || !loan_in_use()) && t >= loan_next_ &&
-        !loan_backoff_.blocked(loan_goal_ ? (uint64_t)loan_mib_ : 0, t, loan_gen_))
-      return model::lend::kTenantPrefill;
-    if (tenant_goal_mib_ >= 0 && tenant_size_mib(15) != tenant_goal_mib_ && t >= tenant_next_ &&
-        !tenant_backoff_.blocked((uint64_t)tenant_goal_mib_, t, tenant_gen_))
-      return 15;
-    return -1;
+    w[1].id = model::lend::kTenantPrefill;
+    w[1].wanted = loan_enabled() && loan_goal_ >= 0 && (loan_goal_ == 1) != loan_held() && (loan_goal_ == 1 || !loan_in_use()) && t >= loan_next_ &&
+                  !loan_backoff_.blocked(loan_goal_ ? (uint64_t)loan_mib_ : 0, t, loan_gen_);
+    w[1].grow = loan_goal_ == 1;
+    w[2].id = 15;
+    w[2].wanted = tenant_goal_mib_ >= 0 && tenant_size_mib(15) != tenant_goal_mib_ && t >= tenant_next_ &&
+                  !tenant_backoff_.blocked((uint64_t)tenant_goal_mib_, t, tenant_gen_);
+    w[2].grow = w[2].wanted && tenant_goal_mib_ > tenant_size_mib(15);
+    const int64_t goals[3] = {engram_goal_mib_, loan_mib_, tenant_goal_mib_};
+    for (int i = 0; i < 3; ++i)
+      if (w[i].wanted && w[i].grow) {
+        w[i].has_room = change_has_room(w[i].id, goals[i], t);
+        grow_short_ = grow_short_ || !w[i].has_room;
+      }
+    if (grow_short_ && !grow_said_) {
+      grow_said_ = true, grow_wait_t0_ = t;
+      std::printf("serve: a change of the pool's memory waits for room in the pool: have %lld of %lld numbers; the imager is making it\n", (long long)room_have_, (long long)room_need_);
+    } else if (!grow_short_ && grow_said_) {
+      grow_said_ = false;
+      std::printf("serve: the change's room is made (%.1f s); it is asked for now\n", t - grow_wait_t0_);
+    }
+    return lendpace::next_change(w, 3);
+  }
+  // Whether a grow of tenant `id` to `mib` MiB has room for the groups its next command takes: no quarter number sits in the cut (a move leaves
+  // those to their holders), and the pool has the numbers counted as give_back counts them: the free numbers beside the reservations, the
+  // reservations of the idle lines and what eviction gives back for their conversations and the stored ones. The answer is kept 250 ms.
+  bool change_has_room(int id, int64_t mib, double t) {
+    if (t < room_at_[id & 15]) return room_ok_[id & 15];
+    bool ok = true;
+    const int g = m_.tenant_step_groups(id, mib);
+    if (g > 0) {
+      const model::Model::TakeRoom tr = m_.take_room(g);
+      const int64_t have = pool_have_for(-1, {}, 0, 0, m_.slot_spare());
+      ok = !tr.fixed && have >= tr.removed;
+      room_have_ = have, room_need_ = tr.removed;
+    }
+    room_at_[id & 15] = t + 0.25, room_ok_[id & 15] = ok;
+    return ok;
   }
   // ---- the split (--kv-split cache; split_pace.h; docs/engine.md) ----
   // A conversation whose request ended is split by commands of its own between runs, and comes back by commands of its own before
@@ -3873,6 +3931,15 @@ class Server {
   uint64_t l2_dropped_total_ = 0;  // conversations given back from L2 to the SSD
   std::deque<std::pair<double, int>> demoted_;  // (time, pieces) of the commands of the last 10 s: the demotion rate (STATS)
   uint64_t lend_busy_total_ = 0;   // window and tenant changes that answered busy (STATS)
+  int busy_count_ = 0;             // busy answers of a change in a row: the next ask waits lendpace::busy_delay(busy_count_)
+  double room_at_[16] = {};        // change_has_room's answer by tenant, and until when it is kept
+  bool room_ok_[16] = {};
+  bool grow_short_ = false;        // the last lend_begin_id passed over a wanted grow for want of room (a waiter for the imager: splitpace::pool_waiter)
+  bool grow_said_ = false;         // the line "waits for room" was printed and its end not yet
+  int64_t room_have_ = 0, room_need_ = 0;
+  double grow_wait_t0_ = 0;
+  double change_since_ = 0;        // when a wanted change was first not landed (STATS change_wait_ms; 0: none wanted)
+  int64_t test_loan_gate_ = 0;     // a test build's CONFIG test_loan_gate (0 the build's rule, 1 the loan is not asked for, 2 the old gate)
   // copy drafting's learner (STATS): proposals made and scored, the first token right, rows verified and accepted, requests whose copies
   // failed, and the shared first-token chance by bucket (1/65535) as the last finished request's last step showed it
   uint64_t copy_proposals_total_ = 0, copy_scored_total_ = 0, copy_first_right_total_ = 0, copy_rows_verified_total_ = 0;
@@ -4009,7 +4076,7 @@ class Server {
   // A conversation is imaged once it has been idle for --kv-split-after-s (default 0, every mode); a request waiting for clean blocks
   // does not wait for the age.
   bool imager_aged(const Session& x) const {
-    return splitpace::pool_waiter(!wait_.empty(), pool_waits_, pf_waits_) || o_.kv_split_after_s <= 0 || now_s() - std::max(x.t_fin, split_start_) >= o_.kv_split_after_s;
+    return splitpace::pool_waiter(!wait_.empty(), pool_waits_, pf_waits_, grow_short_) || o_.kv_split_after_s <= 0 || now_s() - std::max(x.t_fin, split_start_) >= o_.kv_split_after_s;
   }
   bool imager_work() {
     if (m_.image_pending() > 0) return true;
@@ -4168,7 +4235,7 @@ class Server {
       if (h > 0) live.push_back(h);
     // the blocks that can be given back without a write: the spare numbers, and the clean pieces of the conversations no request runs on
     const int64_t ready = m_.slot_spare() + (int64_t)m_.state_giveable(live);
-    const bool waiter = splitpace::pool_waiter(!wait_.empty(), pool_waits_, pf_waits_);
+    const bool waiter = splitpace::pool_waiter(!wait_.empty(), pool_waits_, pf_waits_, grow_short_);
     if (!splitpace::ride_due((splitpace::Mode)o_.kv_split_mode, ready, split_marks_, true, t, split_ride_at_, pausing, r.flipped, (double)o_.kv_split_ride_ms, waiter)) return;
     q.h = imager_pick();
     q.budget = splitpace::ride_pieces(ready, split_marks_, o_.kv_split_ride_pieces, waiter);
@@ -4331,6 +4398,37 @@ class Server {
     std::printf("serve: the run was paused for %s\n", lendpace::why_text(pause_why_));
     pause_why_ = lendpace::Why::None;
   }
+  // STATS: a change that is wanted and has not landed: how long, and why. The tenants are those lend_begin_id looks at; none wanted: 0 and 0.
+  void change_wait_state(double t, uint64_t* ms, uint64_t* why) {
+    *ms = *why = 0;
+    int id = -1;
+    if (m_.tenant_active()) {
+      id = m_.tenant_change_id();
+    } else if (m_.engram_lend_enabled() && (int64_t)m_.engram_lend_info().mib != engram_goal_mib_) {
+      id = model::lend::kTenantEngram;
+    } else if (loan_enabled() && loan_goal_ >= 0 && (loan_goal_ == 1) != loan_held()) {
+      id = model::lend::kTenantPrefill;
+    } else if (tenant_goal_mib_ >= 0 && tenant_size_mib(15) != tenant_goal_mib_) {
+      id = 15;
+    }
+    if (id < 0) {
+      change_since_ = 0;
+      return;
+    }
+    if (change_since_ == 0) change_since_ = t;
+    const bool engram = id == model::lend::kTenantEngram, loan = id == model::lend::kTenantPrefill;
+    int w = 1;  // under way, or about to begin
+    if (!m_.tenant_active()) {
+      const model::lend::Backoff& bo = engram ? engram_backoff_ : loan ? loan_backoff_ : tenant_backoff_;
+      const int64_t goal = engram ? engram_goal_mib_ : loan ? (loan_goal_ == 1 ? loan_mib_ : 0) : tenant_goal_mib_;
+      const uint64_t gen = engram ? engram_gen_ : loan ? loan_gen_ : tenant_gen_;
+      if (bo.blocked((uint64_t)goal, t, gen)) w = 3;
+      else if (busy_count_ > 0 && t < (engram ? engram_next_ : loan ? loan_next_ : tenant_next_)) w = 4;
+      else if (grow_short_) w = 2;
+    }
+    *ms = (uint64_t)std::max(0.0, (t - change_since_) * 1000.0);
+    *why = (uint64_t)w | (uint64_t)(id & 255) << 8;
+  }
   void lend_tick() {
     if (join_active()) return;  // a join in flight is a store change in the tenants' one queue: they wait at most its length
     if (!m_.engram_lend_enabled() && !m_.tenant_other_enabled()) return;
@@ -4346,9 +4444,17 @@ class Server {
       c.rows = model::Model::kLendPoll;
     } else {
       id = lend_begin_id(t);
-      if (id < 0) return;
+      if (id < 0) {
+        if (grow_short_) loan_give_way(t);  // a grow waits for room: the loan's second set, when held and unused, goes back first (its give-back is begun next)
+        return;
+      }
       c.rows = model::Model::kLendBegin;
       c.pos0 = (int32_t)(id == model::lend::kTenantEngram ? engram_goal_mib_ : id == model::lend::kTenantPrefill ? (loan_goal_ == 1 ? loan_mib_ : 0) : tenant_goal_mib_);
+      // a grow takes its numbers from the pool's room: idle lines let their conversations go first (never a window or the Engram cache's own)
+      if (const int g = m_.tenant_step_groups(id, c.pos0); g > 0 && !give_back((int64_t)g * model::lend::kGroupNums, {}, 0, 0, -1, 0, model::lend::tenant_name(id), false)) {
+        room_at_[id & 15] = t + 1.0, room_ok_[id & 15] = false;
+        return;
+      }
     }
     c.tenant = id;
     const bool engram = id == model::lend::kTenantEngram, loan = id == model::lend::kTenantPrefill;
@@ -4365,6 +4471,7 @@ class Server {
     forget_evicted();
     using M = model::Model;
     if (loan && st != M::kLendBusy && st != M::kLendPending) loan_busy_said_ = false;
+    if (st != M::kLendBusy) busy_count_ = 0;  // back to 1 s after any other answer
     if (loan && (st == M::kLendNoRoom || st == M::kLendSame))
       std::printf("serve: prefill rows: the change to %lld MiB was refused (%s); not asked again for 300 s\n", (long long)goal, st == M::kLendNoRoom ? "the pool cannot lend it" : "already that size");
     if (st == M::kLendDone || st == M::kLendFailed) {
@@ -4377,11 +4484,11 @@ class Server {
       win_retry_at_ = 0;  // groups came back to the pool: a consumer that waited for them asks again at once
     } else if (st == M::kLendBusy) {
       ++lend_busy_total_;  // STATS: a tenant change answered busy
-      if (loan && !loan_busy_said_) {
-        loan_busy_said_ = true;
-        std::printf("serve: prefill rows: the pool answered busy (a running request holds numbers the cut takes); asked again every second\n");
-      }
-      next = now_s() + 1.0;  // running requests hold what the cut takes
+      ++busy_count_;
+      const double delay = lendpace::busy_delay(busy_count_);
+      std::printf("serve: the %s's change answered busy though room was counted (a quarter number sits in the cut, or the room went); asked again in %.0f s (%s)\n",
+                  model::lend::tenant_name(id), delay, m_.busy_why().c_str());
+      next = now_s() + delay;
     } else if (st == M::kLendSame || st == M::kLendNoRoom || st == M::kLendFailed) {
       backoff.fail((uint64_t)goal, now_s(), gen);
       if (st == M::kLendFailed) win_retry_at_ = 0;  // its groups are back in the pool, or owed
@@ -4489,7 +4596,7 @@ class Server {
       const reclaim::WindowActions act =
           reclaim::window_actions(holders, [&](uint64_t id) { return idle_id(id, keep, 0, 0); });
       if (!act.running.empty()) return window_wait(req, fac, act.running);  // no command while a running request holds it
-      if (plan.image_numbers > 0) {  // image rows never move: the window waits for those flights to end (finish() ends the wait)
+      if (plan.image_numbers > 0 && reclaim::window_waits_for_rows()) {  // old rules only: image rows are moved with the rest, the window does not wait for them
         win_retry_at_ = now_s() + 1.0;
         if (now_s() - win_note_ > 10) {
           win_note_ = now_s();
@@ -4535,8 +4642,8 @@ class Server {
           g = exact;
           continue;
         }
-        std::printf("serve: BUG: window waits on cache: req %llu, factor %d, %d groups, no running holder\n",
-                    (unsigned long long)req, fac, g);
+        std::printf("serve: BUG: the window of factor %d answered busy though its room was counted: req %llu, %d groups (%s)\n",
+                    fac, (unsigned long long)req, g, m_.busy_why().c_str());
         return window_wait(req, fac, {});
       }
       if (st == model::Model::kWindowFailed && ++win_fails_ >= 3) {

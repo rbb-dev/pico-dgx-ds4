@@ -99,6 +99,34 @@ int main() {
     check(lendpace::setting_now(true, true, false), "and from the idle branch with nothing running");
     check(!lendpace::setting_now(false, false, true) && !lendpace::setting_now(false, true, false), "nothing when the setting is in force");
   }
+  {  // h6: a grow with no room pauses nothing and holds no queue; a busy answer backs off 1, 2, 4 ... 60 s
+    // the server's tenants in queue order: the Engram cache's grow (no room), the prefill loan's give-back, a window's
+    lendpace::Want w[3];
+    w[0].id = 1, w[0].wanted = true, w[0].grow = true, w[0].has_room = false;
+    w[1].id = 4, w[1].wanted = true, w[1].grow = false;
+    w[2].id = 15, w[2].wanted = false;
+    check(lendpace::next_change(w, 3) == 4, "red: a grow with no room is passed over to the loan's give-back, which is chosen");
+    lendpace::State s;
+    s.begin_wanted = lendpace::next_change(w, 1) >= 0;  // only the grow wanted, no room
+    check(!s.begin_wanted && !lendpace::pause_due(s), "red: no pause while the only wanted change is a grow with no room (the watch off)");
+    w[0].has_room = true;
+    check(lendpace::next_change(w, 3) == 1, "the same grow with room is chosen first, in queue order");
+    w[0].grow = false, w[0].has_room = false;
+    check(lendpace::next_change(w, 3) == 1, "a shrink needs no room");
+    // the watch and the clock: ten seconds of a wanted grow with no room, a pause due every second under the old rule, never under the new
+    int pauses = 0;
+    for (int sec = 0; sec < 10; ++sec) {
+      lendpace::Want g;
+      g.id = 1, g.wanted = true, g.grow = true, g.has_room = false;
+      lendpace::State x;
+      x.begin_wanted = lendpace::next_change(&g, 1) >= 0;
+      pauses += lendpace::pause_due(x);
+    }
+    check(pauses == 0, "red: ten seconds of a grow wanted with no room: no pause (the old rule paused every second)");
+    check(lendpace::busy_delay(1) == 1 && lendpace::busy_delay(2) == 2 && lendpace::busy_delay(3) == 4 && lendpace::busy_delay(4) == 8 &&
+              lendpace::busy_delay(5) == 16 && lendpace::busy_delay(6) == 32 && lendpace::busy_delay(7) == 60 && lendpace::busy_delay(40) == 60,
+          "red: busy answers back off 1, 2, 4, 8, 16, 32, 60, 60 ... seconds (the old rule asked every second)");
+  }
   std::printf("%s\n", fails ? "lend_pace_test FAILED" : "lend_pace_test passed");
   return fails ? 1 : 0;
 }

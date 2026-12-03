@@ -79,6 +79,15 @@ void Alloc::claim(uint32_t c, bool lowest) {
 }
 
 uint32_t Alloc::take() {
+  if (top_first_) {  // the fault seam: the highest free number
+    for (size_t w = bits_.size(); w-- > 0;)
+      if (bits_[w]) {
+        const uint32_t c = (uint32_t)(w * 64 + 63 - __builtin_clzll(bits_[w]));
+        claim(c, false);
+        return c;
+      }
+    die("chunks: none of %u free", total());
+  }
   bool found;
   const uint32_t c = pick(false, &found);
   if (!found) die("chunks: none of %u free", total());
@@ -95,8 +104,8 @@ bool Alloc::take_below_zone(uint32_t* c) {
   return true;
 }
 
-uint32_t Alloc::free_below_zone() const {
-  const uint32_t top = std::min(zone_, n_);
+uint32_t Alloc::free_below(uint32_t limit) const {
+  const uint32_t top = std::min(limit, n_);
   uint32_t k = 0;
   for (uint32_t w = 0; (w << 6) < top; ++w) {
     uint64_t m = bits_[w];
@@ -104,6 +113,39 @@ uint32_t Alloc::free_below_zone() const {
     k += (uint32_t)__builtin_popcountll(m);
   }
   return k;
+}
+
+// take()'s four steps with an upper bound: steps 1 and 2 under min(zone, limit), steps 3 and 4 in [zone, limit)
+bool Alloc::take_below(uint32_t limit, uint32_t* c, bool* was_ghost) {
+  uint32_t plain = 0;
+  for (size_t w = lo_ >> 6; w < bits_.size(); ++w)
+    if (const uint64_t m = bits_[w] & ~ghost_bits_[w]) {
+      plain = (uint32_t)(w * 64 + __builtin_ctzll(m));
+      break;
+    }
+  const uint32_t low = std::min(zone_, limit);
+  uint32_t x = 0;
+  if (plain && plain < low) x = plain;                                              // 1
+  if (!x)
+    for (const auto& g : by_stamp_)
+      if (g.second < low) {                                                          // 2
+        x = g.second;
+        break;
+      }
+  if (!x && zone_ < limit) {
+    if (plain && plain < limit) x = plain;                                           // 3 (plain is at or above the zone here)
+    if (!x)
+      for (const auto& g : by_stamp_)
+        if (g.second >= zone_ && g.second < limit) {                                 // 4
+          x = g.second;
+          break;
+        }
+  }
+  if (!x) return false;
+  if (was_ghost) *was_ghost = is_ghost(x);
+  claim(x, ghosts_ == 0);
+  *c = x;
+  return true;
 }
 
 std::vector<uint32_t> Alloc::ghosts_from(uint32_t c) const {

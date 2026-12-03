@@ -50,7 +50,7 @@ NAMES = ['pool_numbers', 'pool_free', 'pool_held', 'pool_shared', 'pool_reserved
          'clean_numbers', 'image_pending', 'split_rides_total', 'returns_read_total', 'image_waits_total', 'split_reader_waits_total',
          'copy_adapt', 'copy_proposals_total', 'copy_scored_total', 'copy_first_right_total', 'copy_rows_verified_total',
          'copy_rows_accepted_total', 'copy_chance_pm_0', 'copy_chance_pm_1', 'copy_chance_pm_2', 'copy_chance_pm_3',
-         'copy_failing_requests_total']
+         'copy_failing_requests_total', 'lossy', 'lossy_want', 'change_wait_ms', 'change_wait_why', 'moved_numbers_total']
 S0 = 0x7374617400000000  # 'stat'
 fails = 0
 

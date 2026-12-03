@@ -1263,7 +1263,11 @@ int main(int argc, char** argv) {
     // the prefill's second set of row buffers (model/rows_lend.cu): tenant 4, device and pinned host memory, whole groups of the pool, taken
     // here while the pool is empty so that no prompt waits for it; the server gives it back under pressure and asks again when room returns
     // (serve.cpp loan_policy). A take that fails on any rank fails on all: every chunk is --prefill-rows rows.
-    if (m.prefill_loan_mib() > 0) {
+    bool loan_at_start = m.prefill_loan_mib() > 0;
+#ifdef DSGB10_TEST_FAULTS
+    if (const char* g = std::getenv("DSGB10_LOAN_GATE"); g && std::atoi(g) == 1) loan_at_start = false;  // a test start: the loan is not asked for (serve.cpp test_loan_gate_)
+#endif
+    if (loan_at_start) {
       int st = m.tenant_lend(model::lend::kTenantPrefill, model::Model::kLendBegin, m.prefill_loan_mib());
       while (st == model::Model::kLendPending) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));

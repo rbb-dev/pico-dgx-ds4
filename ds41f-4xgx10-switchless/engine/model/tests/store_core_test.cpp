@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -242,13 +243,13 @@ struct World {
   sgeom::StoreGeom g;
   std::unique_ptr<StoreCore> core;
   explicit World(uint32_t numbers, bool ring = false, Rule rule = Rule::kNone, int list_len = 48, int max_ctx = 262144,
-                 size_t snap = 3u << 20, size_t end = 5u << 20, bool split = false)
+                 size_t snap = 3u << 20, size_t end = 5u << 20, bool split = false, int slots = 4)
       : alloc(numbers) {
     g.split = split;
-    g.nslots = g.nunits = 4;
+    g.nslots = g.nunits = slots;
     g.list_len = list_len;
     g.max_ctx = max_ctx;
-    for (int s = 0; s < 4; ++s) g.unit_of[s] = s, g.slot_ctx[s] = max_ctx;
+    for (int s = 0; s < slots; ++s) g.unit_of[s] = s, g.slot_ctx[s] = max_ctx;
     g.image_bytes = 2916352, g.snap_bytes = snap, g.end_bytes = end;
     g.has_ring = ring;
     core = std::make_unique<StoreCore>(g, dev, &alloc);
@@ -1933,6 +1934,522 @@ void add_imager_rows(std::vector<Row>& v) {
                400, false});
 }
 
+
+// ---- a tenant's change lands under load: vacate moves what sits in the cut ---------------------------------------------------------
+
+// The serving shape of the host core: 9,152 numbers, 1,083 conversations only on the disk tier (their lists whole, every entry "on the
+// SSD"), 34 stored conversations holding about 6,435 numbers (clean pieces: the imager has written them, nothing is a ghost), 32
+// conversations on lines holding about 2,450, and the rest free. Stored conversations and lines are made in turn, so the top of the
+// pool holds both kinds.
+// whether session x names number c in a list, a window bookmark or the end bookmark
+bool holds_number(const Store::Sess& x, uint32_t c) {
+  for (const Refs& l : x.lists)
+    for (const Ref r : l)
+      if (r.is_number() && r.num() == c) return true;
+  for (const auto& sn : x.snaps)
+    for (const uint32_t n : sn.second)
+      if (n == c) return true;
+  for (const uint32_t n : x.end)
+    if (n == c) return true;
+  return false;
+}
+
+struct Serving {
+  std::unique_ptr<World> w;
+  std::vector<int> line_hs, stored_hs;
+  size_t stored_numbers = 0, line_numbers = 0, ssd_only = 0, ssd_entries = 0;
+};
+
+std::unique_ptr<Serving> serving_world(Rule rule, const std::string& dir, int stored_n = 34, int lines_n = 32, int stored_pos = 620000, int line_pos = 244000,
+                                       int ssd_n = 1083, uint32_t numbers = 9153) {
+  auto sv = std::make_unique<Serving>();
+  sv->w = std::make_unique<World>(numbers, false, rule, 140, 1 << 21, 2906112, 6074368, false, 40);
+  World& w = *sv->w;
+  imager_on(w, false);
+  w.open_disk(3000, dir);
+  const int scratch = 39;
+  int li = 0, si = 0;
+  while (li < lines_n || si < stored_n) {
+    if (si < stored_n && (li >= lines_n || si * lines_n <= li * stored_n)) {
+      const int h = 1000 + si++;
+      w.line(scratch, h, stored_pos);
+      w.core->slot_release(scratch);
+      w.core->drop(h, stored_pos);
+      w.core->image(h, 1 << 20, {});
+      sv->stored_hs.push_back(h);
+    } else {
+      const int h = 100 + li;
+      w.line(li, h, line_pos);
+      sv->line_hs.push_back(h);
+      ++li;
+    }
+  }
+  w.core->settle(w.core->image_seq(), {});
+  Store& st = w.core->store_of();
+  for (const int h : sv->stored_hs) sv->stored_numbers += st.sess.at(h).numbers();
+  for (const int h : sv->line_hs) sv->line_numbers += st.sess.at(h).numbers();
+  for (int i = 0; i < ssd_n; ++i) {  // the disk tier's conversations: every entry of every list on the SSD
+    Store::Sess& x = st.sess[10000 + i];
+    x.saved = 100000;
+    for (int k = 0; k < kKvSlots; ++k) {
+      x.lists[k].assign(nums_for_pos(k, 100000), kOnSsd);
+      x.dl[k].assign(x.lists[k].size(), Pool::kNone);
+      sv->ssd_entries += x.lists[k].size();
+    }
+    ++sv->ssd_only;
+  }
+  return sv;
+}
+
+// H9: make_room + vacate on the serving shape, timed on the host core (the gate of the design: 150 ms). The cut is 13 groups.
+void h9_time(World&, const std::string& dir) {
+  double worst = 0;
+  for (int rep = 0; rep < 3; ++rep) {
+    const std::string d = dir + "/h9-" + std::to_string(rep);
+    mkdir(d.c_str(), 0700);
+    auto sv = serving_world(Rule::kNone, d);
+    World& w = *sv->w;
+    const uint32_t top = w.alloc.numbers() - 13 * 64;
+    std::printf("  H9 shape: %zu stored numbers, %zu on lines, %zu ssd-only (%zu entries), free %u of %u\n", sv->stored_numbers, sv->line_numbers, sv->ssd_only, sv->ssd_entries, w.alloc.free(), w.alloc.total());
+    // the premises: the shape is the one measured on the serving day
+    NEED(sv->ssd_only == 1083 && sv->ssd_entries > 30000, "1,083 conversations only on the disk tier, their lists whole");
+    NEED(sv->stored_numbers > 6435 * 0.95 && sv->stored_numbers < 6435 * 1.05, "the stored conversations hold about 6,435 numbers");
+    NEED(sv->line_numbers > 2450 * 0.95 && sv->line_numbers < 2450 * 1.05, "the conversations on lines hold about 2,450 numbers");
+    NEED(w.alloc.free() < 600, "the pool is nearly full");
+    size_t on_lines = 0, stored = 0;
+    for (uint32_t c = top; c < w.alloc.numbers(); ++c) {
+      if (!w.alloc.taken(c)) continue;
+      for (const auto& [h, x] : w.core->store_of().sess) {
+        if (!holds_number(x, c)) continue;
+        (x.line >= 0 ? on_lines : stored) += 1;
+        break;
+      }
+    }
+    NEED(on_lines > 0 && stored > 0, "the cut holds numbers of a conversation on a line and of a stored one");
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool room = w.core->make_room(13 * 64);
+    const auto t1 = std::chrono::steady_clock::now();
+    const int r = w.core->vacate(top);
+    const auto t2 = std::chrono::steady_clock::now();
+    const double room_ms = 1e3 * std::chrono::duration<double>(t1 - t0).count(), vac_ms = 1e3 * std::chrono::duration<double>(t2 - t1).count();
+    std::printf("  H9 rep %d: make_room %.1f ms, vacate %.1f ms (total %.1f ms): moved %llu numbers (%llu on lines, %llu stored, %llu ghost targets), %llu eviction steps in vacate, "
+                "free after %u\n", rep, room_ms, vac_ms, room_ms + vac_ms, (unsigned long long)w.core->last_move.numbers,
+                (unsigned long long)w.core->last_move.on_lines, (unsigned long long)w.core->last_move.stored,
+                (unsigned long long)w.core->last_move.ghost_targets, (unsigned long long)w.core->last_move.evicted_steps, w.alloc.free());
+    NEED(room && r == 0, "the room was made and the cut is clear");
+    NEED(w.core->last_move.numbers > 0 && w.core->last_move.on_lines > 0, "numbers of lines moved");
+    NEED(!w.alloc.first_taken_from(top), "no taken number at or above the cut");
+    w.inv("the take");
+    worst = std::max(worst, room_ms + vac_ms);
+  }
+  std::printf("  H9: worst make_room + vacate %.1f ms over 3 runs (gate 150 ms)\n", worst);
+  NEED(worst <= 150.0, "make_room + vacate host time is over the 150 ms gate: stop, a designer question");
+}
+
+// numbers 1 .. top - 1 held by nobody's list (the fake hands out the lowest free number: the next holder sits at or above `top`)
+Nums filler_below(World& w, uint32_t top) {
+  Nums f;
+  w.core->take_nums(0, w.alloc.free_below(top), &f);
+  return f;
+}
+void unfill(World& w, Nums& f) { w.core->give_nums(f); }
+
+bool rows_of_holders_ok(World&) { return true; }
+
+// H2a: a holder of a number in the cut that used to block it (a unit's own session, a conversation on an idle line, a pinned one, a
+// running one) is moved: vacate answers 0, every tag is as it was, the unit's rows equal its lists, two cores given the same commands agree
+void h2a_blockers(World& w, const std::string&) {
+  const uint32_t top = 60;
+  const auto make = [&](World& x, int kind) -> int {
+    Nums f = filler_below(x, top);
+    int h = 1;
+    if (kind == 0) {  // a unit's own session: no session named (tools, tests)
+      x.core->slot_reserve(0, 40, 0);
+      x.core->ensure(0, 100000);
+      h = x.core->line_h[0];
+      for (const Refs& l : x.sess(h).lists)
+        for (const Ref c : l) x.dev.wrote(c.num());
+    } else if (kind == 1) {  // a conversation on a line that is idle (no request runs on it)
+      x.line(0, 1, 100000);
+    } else {
+      idle_conversation(x, 0, 1);
+      if (kind == 2) x.core->pin({1}, {}, {});    // pinned by the command
+      else x.core->pin({}, {1}, {});               // running
+    }
+    unfill(x, f);
+    return h;
+  };
+  static const char* names[] = {"a unit's own session", "a conversation on an idle line", "a pinned conversation", "a running conversation"};
+  for (int kind = 0; kind < 4; ++kind) {
+    World a(400), b(400);
+    a.core->test_rule = b.core->test_rule = w.core->test_rule;
+    const int ha = make(a, kind), hb = make(b, kind);
+    const Store::Sess& x = a.sess(ha);
+    NEED(a.alloc.first_taken_from(top) != 0, std::string("premise (") + names[kind] + "): a number of it is at or above the cut");
+    NEED(rules::holder_busy({ha, x.line, x.used}, a.core->store_of().pinned, a.core->store_of().live, a.core->store_of().last),
+         std::string("premise (") + names[kind] + "): it is a holder that blocks a cut");
+    const std::vector<uint64_t> before = tags_of(a, ha);
+    NEED(a.core->vacate(top) == 0 && b.core->vacate(top) == 0, std::string(names[kind]) + ": vacate answers 0");
+    NEED(a.alloc.first_taken_from(top) == 0, std::string(names[kind]) + ": no taken number at or above the cut");
+    NEED(tags_of(a, ha) == before, std::string(names[kind]) + ": every tag as before");
+    a.inv(names[kind]);  // the unit's rows equal its lists (and the counts hold)
+    NEED(a.core->digest() == b.core->digest() && a.core->wide_digest(a.core->digest()) == b.core->wide_digest(b.core->digest()),
+         std::string(names[kind]) + ": two cores given the same commands have equal digests");
+    NEED(a.core->last_move.numbers > 0, std::string(names[kind]) + ": numbers moved");
+  }
+}
+
+// H2b: a number two lists name (a fork's base and the fork): one copy, both lists renamed, the count 2
+void h2b_shared(World& w, const std::string&) {
+  const uint32_t top = 60;
+  Nums f = filler_below(w, top);
+  w.line(0, 1, 100000);
+  w.core->slot_reserve(1, 40, 0), w.core->slot_attach(1, 2);
+  w.core->load(1, 40000, 1, 1);  // B forks A at 40,000: the full numbers are shared
+  unfill(w, f);
+  size_t shared_above = 0, distinct_above = 0;
+  for (uint32_t c = top; c < w.alloc.numbers(); ++c)
+    if (w.alloc.taken(c)) ++distinct_above, shared_above += w.core->refs[c] == 2;
+  NEED(shared_above > 0, "premise: a number at or above the cut is named by two lists");
+  w.dev.calls.clear();
+  NEED(w.core->vacate(top) == 0, "vacate answers 0");
+  size_t copies = 0;
+  for (const std::string& c : w.dev.calls) copies += c.rfind("copy_entries", 0) == 0;
+  NEED(copies == distinct_above, "one copy for each number, a shared one once");
+  bool still2 = false;
+  for (const Ref c : w.sess(1).lists[0])
+    if (c.is_number() && w.core->refs[c.num()] == 2) still2 = true;
+  NEED(still2 && w.core->last_move.numbers == distinct_above, "the shared numbers keep their count of 2 under their new names");
+  w.inv("the move");  // refs[c] equals the lists naming c: a list left at the old name fails here
+  NEED(w.alloc.first_taken_from(top) == 0, "nothing taken at or above the cut");
+}
+
+// H2c: a window bookmark and the end bookmark above the cut, each with its image: numbers replaced, tags kept, a later eviction writes nothing
+void h2c_bookmarks(World& w, const std::string& dir) {
+  const uint32_t top = 60;
+  auto x = std::make_unique<World>(400, false, w.core->test_rule, 140, 1 << 21, 2906112, 6074368);
+  imager_on(*x, false);
+  x->open_disk(400, dir);
+  Nums f = filler_below(*x, top);
+  bookmarked_conversation(*x, 1, 40960, 16384);
+  unfill(*x, f);
+  x->core->image(1, 1000, {});
+  x->core->settle(x->core->image_seq(), {});
+  size_t snaps_above = 0, end_above = 0;
+  for (const auto& sn : x->sess(1).snaps)
+    for (const uint32_t c : sn.second) snaps_above += c >= top;
+  for (const uint32_t c : x->sess(1).end) end_above += c >= top;
+  NEED(snaps_above > 0 && end_above > 0 && !x->sess(1).dsnaps.empty() && x->sess(1).dend != Pool::kNone,
+       "premise: window bookmark numbers and the end bookmark's are at or above the cut, each with an image");
+  const std::vector<uint64_t> before = bookmark_tags(*x);
+  NEED(x->core->vacate(top) == 0, "vacate answers 0");
+  size_t above = 0, count = 0;
+  for (const auto& sn : x->sess(1).snaps)
+    for (const uint32_t c : sn.second) above += c >= top, ++count;
+  for (const uint32_t c : x->sess(1).end) above += c >= top, ++count;
+  NEED(above == 0 && count > 0 && !x->sess(1).out(), "the bookmarks hold numbers below the cut, none was evicted");
+  NEED(bookmark_tags(*x) == before, "every bookmark's tags as before");
+  x->inv("the move");
+  const size_t calls0 = x->dev.calls.size();
+  int steps = 0;
+  while (steps < 400 && x->core->evict_piece(1, 9)) ++steps;
+  size_t writes = 0;
+  for (size_t i = calls0; i < x->dev.calls.size(); ++i) {
+    const std::string& c = x->dev.calls[i];
+    writes += c.rfind("image_out", 0) == 0 || c.rfind("bk_out", 0) == 0 || c.rfind("image_quarter", 0) == 0 || c.rfind("image_bookmark", 0) == 0;
+  }
+  NEED(steps > 0 && writes == 0, "a later eviction writes nothing: the images stand");
+  x->inv("evicted");
+}
+
+// H2d: a flight's image rows above the cut: vacate answers 0, the ledger names numbers below it, every row's tag as before, no session's
+// list is touched, two cores agree
+void h2d_image_rows(World& w, const std::string&) {
+  const uint32_t top = 60;
+  const auto make = [&](World& x, std::vector<uint64_t>* tags) {
+    idle_conversation(x, 0, 1);  // an unrelated stored conversation below the cut
+    Nums f = filler_below(x, top);
+    x.core->img_take(7, 1000, -1);  // 1000 rows: five numbers
+    unfill(x, f);
+    for (const uint32_t c : x.core->img_find(7)->nums) tags->push_back(x.dev.wrote(c));
+  };
+  World a(400), b(400);
+  a.core->test_rule = b.core->test_rule = w.core->test_rule;
+  std::vector<uint64_t> ta, tb;
+  make(a, &ta), make(b, &tb);
+  NEED(a.core->holders_from(top).image_numbers == 5, "premise: the flight holds five numbers at or above the cut");
+  Nums lists_before;
+  for (const Refs& l : a.sess(1).lists)
+    for (const Ref c : l) lists_before.push_back(c.v);
+  NEED(a.core->vacate(top) == 0 && b.core->vacate(top) == 0, "vacate answers 0");
+  const imgrows::Ledger::Rows* r = a.core->img_find(7);
+  bool below = r != nullptr && r->nums.size() == 5;
+  std::vector<uint64_t> after;
+  if (r)
+    for (const uint32_t c : r->nums) below = below && c < top, after.push_back(a.dev.tag_of(c));
+  NEED(below, "the ledger names numbers below the cut");
+  NEED(after == ta, "every row's tag as before");
+  Nums lists_after;
+  for (const Refs& l : a.sess(1).lists)
+    for (const Ref c : l) lists_after.push_back(c.v);
+  NEED(lists_after == lists_before, "no session's list was touched");
+  a.inv("the move");
+  NEED(a.core->digest() == b.core->digest() && a.core->wide_digest(a.core->digest()) == b.core->wide_digest(b.core->digest()), "two cores' digests are equal");
+  NEED(a.core->last_move.image_rows == 5, "five image rows' numbers moved");
+}
+
+// H2e: imager on; a settled clean piece above the cut: after the move its image names the new number; marked, it is taken back from its
+// ghost with its tag and nothing is read
+void h2e_image_link(World& w, const std::string& dir) {
+  const uint32_t top = 60;
+  auto x = imager_world(w, dir, 400, true);
+  Nums f = filler_below(*x, top);
+  x->line(0, 1, 100000);  // on its line while it is imaged and moved: its pieces are clean and held, nothing is marked
+  unfill(*x, f);
+  x->core->image(1, 1000, {});
+  x->core->settle(x->core->image_seq(), {});
+  const std::vector<uint64_t> before = tags_of(*x, 1);
+  NEED(x->core->has_clean(x->sess(1)) && x->alloc.ghosts() == 0 && x->alloc.first_taken_from(top) != 0, "premise: clean pieces, no ghost, held at or above the cut");
+  NEED(x->core->vacate(top) == 0, "vacate answers 0");
+  x->inv("the move");
+  size_t linked = 0;
+  for (const Refs& l : x->sess(1).lists)
+    for (const Ref c : l)
+      if (c.is_number()) {
+        const size_t off = x->core->store_of().ndisk[c.num()];
+        linked += off != Pool::kNone && x->core->link_proven(c.num(), off);
+      }
+  NEED(linked == 34, "every moved clean piece's image names its new number");
+  x->core->slot_release(0);
+  NEED(x->core->settle(x->core->image_seq(), {}) == 34 && x->alloc.ghosts() == 34, "marked: 34 ghosts, the pieces are on the SSD");
+  const uint64_t reads0 = x->core->split_counts.returns_read;
+  x->core->unspill(1, 0);
+  x->inv("the return");
+  NEED(x->core->split_counts.returns_read == reads0 && x->core->split_counts.revives == 34, "taken back from the ghosts: nothing read from the SSD");
+  NEED(tags_of(*x, 1) == before, "with the tags it had");
+}
+
+// H2f: a queued image job of a moved block is void at its settle, and the piece is imaged again at its new number; every key of job_of is a taken number
+void h2f_jobs(World& w, const std::string& dir) {
+  const uint32_t top = 60;
+  auto x = imager_world(w, dir, 400, false);
+  Nums f = filler_below(*x, top);
+  idle_conversation(*x, 0, 1);
+  unfill(*x, f);
+  NEED(x->core->image(1, 1000, {}) == 34 && !x->core->store_of().job_of.empty(), "premise: 34 pieces queued, not settled");
+  NEED(x->core->vacate(top) == 0, "vacate answers 0");
+  for (const auto& kv : x->core->store_of().job_of) NEED(x->alloc.taken(kv.first) && kv.first < top, "a job_of key is a taken number below the cut");
+  const uint64_t voids0 = x->core->split_counts.image_voids;
+  x->core->settle(x->core->image_seq(), {});
+  x->inv("settled");
+  NEED(x->core->split_counts.image_voids - voids0 == 34, "the 34 jobs of the moved blocks are void");
+  NEED(x->core->image_todo(1) == 34, "the pieces are to be imaged again, at their new numbers");
+  for (const auto& kv : x->core->store_of().job_of) NEED(x->alloc.taken(kv.first), "every key of job_of is a taken number");
+}
+
+// H2g: too few free numbers below the cut: stored pieces go, least recently used first, never a pinned or on-line one; none left: 1 and nothing moved;
+// a ghost taken as a target is no ghost any more
+void h2g_room(World& w, const std::string& dir) {
+  {  // stored conversations give the room, the oldest first; the line's conversation and the pinned one are never evicted
+    const uint32_t top = 100;
+    auto x = imager_world(w, dir, 140, false);
+    idle_conversation(*x, 0, 1);  // S1, the oldest
+    idle_conversation(*x, 0, 2);  // S2
+    idle_conversation(*x, 0, 3);  // S3: its last numbers (100..102) are in the cut
+    x->line(1, 4, 100000);        // L on a line, all of it in the cut
+    for (int h = 1; h <= 3; ++h) x->core->image(h, 1000, {});
+    x->core->settle(x->core->image_seq(), {});
+    x->core->pin({3}, {}, {});
+    NEED(x->alloc.free() < 8 && x->alloc.free_below(top) == 0 && x->alloc.first_taken_from(top) != 0, "premise: the pool is full below the cut and the cut is held");
+    const size_t s3 = x->sess(3).in_pool(), l = x->sess(4).in_pool();
+    const std::vector<uint64_t> lt = tags_of(*x, 4);
+    NEED(x->core->vacate(top) == 0, "vacate answers 0");
+    NEED(x->sess(1).in_pool() < 34 && x->sess(3).in_pool() == s3 && x->sess(4).in_pool() == l, "the oldest stored conversation gave the room; the pinned and the on-line ones kept every piece");
+    NEED(x->sess(1).in_pool() <= x->sess(2).in_pool(), "least recently used first");
+    NEED(tags_of(*x, 4) == lt && x->alloc.first_taken_from(top) == 0, "the line's tags as before, nothing taken at or above the cut");
+    x->inv("room made");
+  }
+  {  // no stored conversation left to give: 1, nothing moved
+    const uint32_t top = 100;
+    auto x = imager_world(w, dir + "x", 140, false);
+    x->line(0, 1, 100000), x->line(1, 2, 100000), x->line(2, 3, 100000), x->line(3, 4, 100000);  // four lines fill the pool
+    const size_t free0 = x->alloc.free();
+    const std::vector<uint64_t> t1 = tags_of(*x, 4);
+    const uint64_t d0 = x->core->digest();
+    NEED(x->alloc.free_below(top) < x->alloc.numbers() - top && x->alloc.first_taken_from(top) != 0, "premise: more taken in the cut than free below it");
+    NEED(x->core->vacate(top) == 1, "no stored conversation to give: 1");
+    NEED(x->core->moved_total == 0 && x->alloc.free() == free0 && tags_of(*x, 4) == t1 && x->core->digest() == d0, "nothing moved");
+    x->inv("refused");
+  }
+  {  // a ghost taken as a target is no ghost any more, and the conversation it was returns the rest from its ghosts
+    const uint32_t top = 50;
+    auto x = imager_world(w, dir + "y", 140, true);
+    idle_conversation(*x, 0, 1);
+    const std::vector<uint64_t> before = tags_of(*x, 1);
+    x->core->image(1, 1000, {});
+    x->core->settle(x->core->image_seq(), {});  // 34 ghosts at 1 .. 34
+    x->line(1, 2, 100000);                      // numbers 35 .. 68
+    NEED(x->alloc.ghosts() == 34 && x->alloc.first_taken_from(top) != 0, "premise: 34 ghosts below the cut, a line's numbers across it");
+    NEED(x->core->vacate(top) == 0, "vacate answers 0");
+    NEED(x->core->last_move.ghost_targets > 0 && x->alloc.ghosts() == 34 - x->core->last_move.ghost_targets, "the ghosts taken as targets are ghosts no more");
+    x->inv("ghost targets");
+    x->core->unspill(1, 0);
+    x->inv("the return");
+    NEED(tags_of(*x, 1) == before, "the conversation returns with its tags: the taken ghosts were read from their images");
+  }
+}
+
+// H2h: a quarter number in the cut that a pinned conversation holds, and a taken number nothing names: 1, nothing moved
+void h2h_refused(World& w, const std::string&) {
+  {
+    World x(400, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);
+    idle_conversation(x, 0, 1);
+    NEED(x.core->split(1, 64) == 34, "premise: the conversation is split (34 quarter slots, 9 quarter numbers)");
+    uint32_t top = 0;
+    for (uint32_t c = 1; c < x.alloc.numbers(); ++c)
+      if (x.alloc.taken(c) && x.core->store_of().slots.is_open(c)) top = std::max(top, c);
+    NEED(top > 0, "premise: a quarter number is open");
+    x.core->pin({1}, {}, {});
+    const uint64_t d0 = x.core->digest();
+    NEED(x.core->vacate(top) == 1, "a quarter number a pinned conversation holds: 1");
+    NEED(x.core->moved_total == 0 && x.core->digest() == d0, "nothing moved");
+  }
+  {
+    World x(400);
+    idle_conversation(x, 0, 1);
+    const uint32_t stray = x.alloc.take();  // taken, no list names it
+    NEED(x.core->refs.size() <= stray || x.core->refs[stray] == 0, "premise: a taken number with refs 0");
+    const uint64_t d0 = x.core->digest();
+    NEED(x.core->vacate(stray) == 1, "a taken number nothing names: 1");
+    NEED(x.core->moved_total == 0 && x.core->digest() == d0 && x.alloc.taken(stray), "nothing moved");
+  }
+}
+
+// M5 / M6: the fault seam (move_skip 2: the first move queues no copy of an image row's number, every later move none at all) and the move's
+// count of numbers that belong to running requests
+void h2i_seam(World& w, const std::string&) {
+  {  // the first move: only the image rows' targets lack their tags; the line's are copied
+    const uint32_t top = 120;
+    Nums f = filler_below(w, top);
+    w.line(0, 1, 100000);
+    w.core->img_take(7, 1000, -1);
+    unfill(w, f);
+    const std::vector<uint64_t> line_before = tags_of(w, 1);
+    std::vector<uint64_t> img_before;
+    for (const uint32_t c : w.core->img_find(7)->nums) img_before.push_back(w.dev.wrote(c));
+    NEED(w.core->holders_from(top).image_numbers == 5 && w.alloc.first_taken_from(top) != 0, "premise: a line and a flight's five numbers are in the cut");
+    w.core->move_skip = 2;
+    NEED(w.core->vacate(top) == 0, "the first move: vacate answers 0");
+    NEED(tags_of(w, 1) == line_before, "the first move: the line's numbers hold their tags (their copies were queued)");
+    size_t same = 0, i = 0;
+    for (const uint32_t c : w.core->img_find(7)->nums) same += w.dev.tag_of(c) == img_before[i++];
+    NEED(same == 0, "the first move: no image row's target has its tag (the seam skipped exactly those copies)");
+  }
+  {  // a later move queues no copy at all
+    const uint32_t top = 200;
+    Nums f = filler_below(w, top);
+    w.line(1, 2, 100000);
+    unfill(w, f);
+    const std::vector<uint64_t> before = tags_of(w, 2);
+    NEED(w.alloc.first_taken_from(top) != 0, "premise: the second line is in the new cut");
+    NEED(w.core->vacate(top) == 0, "the second move: vacate answers 0");
+    const std::vector<uint64_t> after = tags_of(w, 2);
+    size_t same = 0;
+    for (size_t i = 0; i < after.size(); ++i) same += after[i] == before[i] && before[i] != 0;
+    NEED(same == 0, "the second move: no number of the line has its tag");
+  }
+}
+
+// M6 / H15: K counts the moved numbers of the lines whose slot holds a reservation (a request in flight, in a run or between two), and
+// only those; the command's live list names none of them
+void h2j_running(World& w, const std::string&) {
+  const uint32_t top = 120;
+  Nums f = filler_below(w, top);
+  w.line(0, 1, 100000);  // a request in flight
+  w.line(1, 2, 100000);  // on a line, idle
+  w.core->slot_reserve(0, 40, 0);
+  w.core->slot_unreserve(1);
+  unfill(w, f);
+  w.core->pin({}, {}, {});  // the command names no request live, as at a run boundary
+  NEED(w.alloc.first_taken_from(top) != 0, "premise: lines are in the cut");
+  size_t first = 0, second = 0;
+  for (const Refs& l : w.sess(1).lists)
+    for (const Ref c : l) first += c.is_number() && c.num() >= top;
+  for (const Refs& l : w.sess(2).lists)
+    for (const Ref c : l) second += c.is_number() && c.num() >= top;
+  NEED(first > 0 && second > 0, "premise: both lines have numbers in the cut");
+  NEED(w.core->vacate(top) == 0, "vacate answers 0");
+  const auto& m = w.core->last_move;
+  NEED(m.on_lines > 0 && m.running == first && m.running < m.on_lines, "K counts the numbers of the line with a reservation only (K < L)");
+}
+
+// H13: a number of the cut with one more ref than names: nothing moves, and the reason is said
+void h13_names(World& w, const std::string&) {
+  const uint32_t top = 120;
+  Nums f = filler_below(w, top);
+  w.line(0, 1, 100000);
+  unfill(w, f);
+  uint32_t c = 0;
+  for (const Refs& l : w.sess(1).lists)
+    for (const Ref r : l)
+      if (!c && r.is_number() && r.num() >= top) c = r.num();
+  NEED(c != 0, "premise: a list number is in the cut");
+  ++w.core->refs[c];
+  const std::vector<uint64_t> before = tags_of(w, 1);
+  const uint64_t d0 = w.core->digest();
+  const uint32_t moved0 = (uint32_t)w.core->moved_total;
+  NEED(w.core->vacate(top) == 1, "vacate answers 1: the number has a name fewer than its refs");
+  NEED(w.core->moved_total == moved0 && w.core->digest() == d0 && tags_of(w, 1) == before && w.alloc.taken(c), "nothing moved");
+  const auto& y = w.core->last_vacate;
+  NEED(y.kind == StoreCore::VacateWhy::kNames && y.number == c && y.refs == y.names + 1 && y.handle == 1, "last_vacate says names, the number, refs and names");
+  --w.core->refs[c];
+  NEED(w.core->vacate(top) == 0 && w.core->last_vacate.kind == 0, "with the count right it moves, and no reason is left");
+}
+
+// H14: the other reasons a vacate answers 1 are told
+void h14_why(World& w, const std::string&) {
+  {
+    World x(400);
+    idle_conversation(x, 0, 1);
+    const uint32_t stray = x.alloc.take();
+    NEED(x.core->vacate(stray) == 1 && x.core->last_vacate.kind == StoreCore::VacateWhy::kNoName && x.core->last_vacate.number == stray, "a taken number nothing names: no_name");
+  }
+  {
+    World x(400, false, w.core->test_rule, 48, 262144, 3u << 20, 5u << 20, true);
+    idle_conversation(x, 0, 1);
+    NEED(x.core->split(1, 64) == 34, "premise: the conversation is split");
+    uint32_t top = 0;
+    for (uint32_t c = 1; c < x.alloc.numbers(); ++c)
+      if (x.alloc.taken(c) && x.core->store_of().slots.is_open(c)) top = std::max(top, c);
+    NEED(top > 0, "premise: a quarter number is open");
+    x.core->pin({1}, {}, {});
+    NEED(x.core->vacate(top) == 1 && x.core->last_vacate.kind == StoreCore::VacateWhy::kQuarterBusy && x.core->last_vacate.handle == 1, "a pinned holder of a quarter slot: quarter_busy");
+  }
+}
+
+void add_d417_host_rows(std::vector<Row>& v) {
+  v.push_back({"H2a: holders that blocked a cut (own session, idle line, pinned, running) are moved; rows equal lists", Rule::kNoMove, h2a_blockers, 400, false});
+  v.push_back({"H2a (rows): the lines' rows are rewritten after a move", Rule::kMoveKeepsRows, h2a_blockers, 400, false});
+  v.push_back({"H2b: a number two lists name is copied once and renamed in both", Rule::kMoveOneHolder, h2b_shared, 400, false});
+  v.push_back({"H2c: window and end bookmarks above the cut move with their images", Rule::kNoMove, h2c_bookmarks, 400, false});
+  v.push_back({"H2d: a flight's image rows above the cut move; the ledger follows", Rule::kNoMove, h2d_image_rows, 400, false});
+  v.push_back({"H2d (ledger): the flight names the new numbers", Rule::kMoveSkipsLedger, h2d_image_rows, 400, false});
+  v.push_back({"H2e: a moved clean piece's image names its new number; marked, taken back with its tag", Rule::kMoveDropsLink, h2e_image_link, 400, false});
+  v.push_back({"H2f: a queued image job of a moved block is void at its settle; the piece is imaged again", Rule::kNone, h2f_jobs, 400, false});
+  v.push_back({"H2g: room below the cut by the pool's eviction; none left: 1 and nothing moved; ghost targets", Rule::kVictimMru, h2g_room, 140, false});
+  v.push_back({"H2i: the fault seam skips the first move's image rows only, then every copy", Rule::kNone, h2i_seam, 400, false});
+  v.push_back({"H2j: the move counts the numbers of running requests apart", Rule::kNone, h2j_running, 400, false});
+  v.push_back({"H15: K counts the lines of requests in flight, not the command's live list", Rule::kMoveRunningFromLive, h2j_running, 400, false});
+  v.push_back({"H13: a number whose names differ from its refs is not moved", Rule::kMoveTrustsRefs, h13_names, 400, false});
+  v.push_back({"H14: the reasons of a busy answer are told", Rule::kNone, h14_why, 400, false});
+  v.push_back({"H2h: a quarter number a pinned conversation holds, and an unnamed taken number: 1, nothing moved", Rule::kNone, h2h_refused, 400, false});
+}
+
+void add_d417_rows(std::vector<Row>& v) {
+  add_d417_host_rows(v);
+  v.push_back({"H9: make_room + vacate on the serving shape, host time under the gate", Rule::kNone, h9_time, 10, false});
+}
+
 std::vector<Row> rows() {
   std::vector<Row> v;
   v.push_back({"take and give with refs: a fork shares numbers, freeing it gives back only its own", Rule::kGiveIgnoresRefs,
@@ -2328,6 +2845,7 @@ std::vector<Row> rows() {
   add_g4j_rows(v);
   add_s4s_rows(v);
   add_imager_rows(v);
+  add_d417_rows(v);
   return v;
 }
 

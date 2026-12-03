@@ -886,11 +886,17 @@ pub fn engram_json(s: &EngineStats, rate: Option<f64>) -> Value {
         && s.engram_lend_ok_total == 0 && s.engram_lend_failed_total == 0 {
         return Value::Null;
     }
+    let wait_s = s.change_wait_ms / 1000;
+    let why = s.change_wait_why & 255;
     json!({"cache_bytes": s.engram_cache_bytes, "size_mib": engram_mib(s), "groups": s.engram_groups,
            "pending_mib": s.engram_pending_mib, "lookups": s.engram_lookups, "hits": s.engram_hits, "hit_rate_1m": rate,
            "evictions": s.engram_evictions, "lend_ok": s.engram_lend_ok_total, "lend_failed": s.engram_lend_failed_total,
-           "owed_groups": s.lent_owed_groups, "huge_pct": s.engram_huge_pct})
+           "owed_groups": s.lent_owed_groups, "huge_pct": s.engram_huge_pct,
+           "wait_s": wait_s, "wait_why": why, "wait_marker": wait_s >= WAIT_MARKER_S && why != 0})
 }
+
+/// Seconds a tenant's change waits before the Engram tile shows its marker (the reason is the marker's hover text).
+pub const WAIT_MARKER_S: u64 = 5;
 
 /// The numbers one group of the pool holds (the engine's `kGroupNums`): a tenant's groups times this times a number's bytes
 /// is its memory on one Spark.
@@ -1621,6 +1627,12 @@ mod tests {
                    (Some(3), Some(1), Some(2), Some(97)));
         assert_eq!(e["hit_rate_1m"].as_f64(), Some(0.9));
         assert_eq!(engram_json(&s, None)["hit_rate_1m"], Value::Null, "no lookups in the last minute: no rate");
+        // h7: the wait's marker shows at 5 seconds, not at 4, and only with a reason; the tenant's id is the next byte of the code
+        let w = |ms: u64, why: u64| engram_json(&EngineStats { change_wait_ms: ms, change_wait_why: why, ..s }, None);
+        assert_eq!((w(4999, 2)["wait_s"].as_u64(), w(4999, 2)["wait_marker"].as_bool()), (Some(4), Some(false)), "4 s: no marker");
+        assert_eq!((w(5000, 2)["wait_s"].as_u64(), w(5000, 2)["wait_marker"].as_bool(), w(5000, 2 | 1 << 8)["wait_why"].as_u64()), (Some(5), Some(true), Some(2)), "5 s: the marker, the reason's low byte");
+        assert_eq!(w(60_000, 0)["wait_marker"].as_bool(), Some(false), "no reason: no marker");
+        assert_eq!(w(0, 0)["wait_s"].as_u64(), Some(0), "none wanted");
         // an engine that sends none of it (34 fields): the block is null, so the page hides the tile
         assert_eq!(engram_json(&EngineStats { engram_lookups: 0, ..EngineStats::default() }, None), Value::Null);
         // the setting: the cache's size now, in MiB; and a change is checked and sent

@@ -235,7 +235,7 @@ What the encoder holds on each Spark, by the path in use:
 |---|---|---|
 | rank 0, a line outside the store | the media worker, `--media-mib` 512 MiB (its container's cap) | the encoder container, `--encoder-mib` 1,260 MiB |
 | every rank, outside the store | its quarter of the tower, 232.80 MiB of device memory; 6 MiB of pinned memory (used on rank 0) | nothing |
-| every rank, inside the store | the work area, 128 chunks (356 MiB), from the start on; a running request's image rows (204 a chunk) | a running request's image rows (204 a chunk) |
+| every rank, inside the store | the work area, 128 chunks (356 MiB), from the start on; a running request's image rows (204 a chunk; a flight's rows may change numbers while it runs, the ledger follows) | a running request's image rows (204 a chunk) |
 | what a request carries | its pixels, 588 bytes a patch, in the front-end and in rank 0's frame | its rows, 10 KiB each, from the encoder to the front-end to rank 0, then broadcast to ranks 1 to 3 |
 
 So rank 0 no longer holds the whole tower, PyTorch or the rows' copies, and nothing on this path can grow past its line while the

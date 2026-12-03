@@ -22,7 +22,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from serve_test import Engine, SUBMIT, F_KEEP, F_PREFIX, load_npy_i32  # noqa: E402
+from serve_test import Engine, SUBMIT, F_KEEP, F_LOGPROBS, F_PREFIX, load_npy_i32  # noqa: E402
 
 F_IMAGES, F_PIXELS = 8, 32
 IMAGE_ID = 129264
@@ -36,18 +36,22 @@ def pad8(n):
     return (n + 7) & ~7
 
 
-def pixel_submit(e, session, text_ids, images, prefix=None, bad=None):
+def pixel_submit(e, session, text_ids, images, prefix=None, bad=None, max_new=8, top=0, gaps=None, tail=None):
     """images: [(h, w, bytes)]. The prompt is the text ids with each image's span of IMAGE_ID ids after them."""
     rid = e.next_id
     e.next_id += 1
-    flags = F_KEEP | F_PIXELS | (F_IMAGES if bad == 'both' else 0) | (F_PREFIX if prefix else 0)
+    flags = F_KEEP | F_PIXELS | (F_IMAGES if bad == 'both' else 0) | (F_PREFIX if prefix else 0) | (F_LOGPROBS if top else 0)
     prompt = list(text_ids)
     spans = b''
-    for h, w, _ in images:
+    for i, (h, w, _) in enumerate(images):
+        if gaps:  # text before image i (gaps[i] ids): the images sit apart instead of one after the other
+            prompt += list(gaps[i])
         rows = rows_of(h, w) + (1 if bad == 'rows' else 0)
         spans += struct.pack('<IIQ', len(prompt), rows, 0x1234)
         prompt += [IMAGE_ID] * rows
-    hdr = struct.pack('<QQQQffIIIIIIII', rid, session, 0, 0, 0.0, 1.0, 0, 8, flags, 0, 0, 1, len(prompt), 0)
+    if tail:  # text ids after the last image: the engine refuses a span that ends at the prompt's end
+        prompt += list(tail)
+    hdr = struct.pack('<QQQQffIIIIIIII', rid, session, 0, 0, 0.0, 1.0, 0, max_new, flags, top, 0, 1, len(prompt), 0)
     px = struct.pack('<QII', prefix[0], prefix[1], 0) if prefix else b''
     grids = b''.join(struct.pack('<HH', h, w) for h, w, _ in images)
     grids += b'\0' * (pad8(len(grids)) - len(grids))
@@ -58,7 +62,7 @@ def pixel_submit(e, session, text_ids, images, prefix=None, bad=None):
     if bad == 'bytes':
         data = data[:-1]
     e.send(SUBMIT, hdr + px + struct.pack('<I', 1) + struct.pack('<%dI' % len(prompt), *prompt) + struct.pack('<I', len(images)) + spans + grids + data)
-    return rid, 0
+    return rid, top
 
 
 def main():

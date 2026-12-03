@@ -306,6 +306,40 @@ int main() {
     };
     check(run(-1) == run(-1) && run(3) != run(-1), "slot digests: equal on equal commands, different when a command is skipped");
   }
+  {  // take_below / free_below: take()'s order under a limit (a tenant's cut: a move never takes a number at or above it)
+    Alloc a(20);
+    std::vector<uint32_t> v;
+    check(a.take(19, &v), "h1: 19 taken");
+    a.set_zone(10);
+    a.give(7), a.give(15), a.give(16);
+    a.give_ghost(3, 5), a.give_ghost(12, 2), a.give_ghost(18, 1);
+    check(a.free() == 6 && a.ghosts() == 3, "h1 premise: three plain and three ghosts free, ghosts at 3, 12 and 18");
+    check(a.free_below(10) == 2 && a.free_below(13) == 3 && a.free_below(1) == 0 && a.free_below(20) == 6 && a.free_below(3) == 0 && a.free_below(4) == 1,
+          "h1: free_below counts the free numbers (ghosts too) under the limit");
+    check(a.free_below(a.zone()) == a.free_below_zone(), "h1: free_below_zone is free_below(zone)");
+    uint32_t c = 0;
+    bool gh = true;
+    check(a.take_below(13, &c, &gh) && c == 7 && !gh, "h1 step 1: the lowest plain free number below the zone");
+    check(a.take_below(13, &c, &gh) && c == 3 && gh, "h1 step 2: then the oldest ghost below the zone");
+    check(a.take_below(13, &c, &gh) && c == 12 && gh, "h1 step 4: no plain free number in [zone, limit): the oldest ghost in it");
+    const uint64_t d = a.digest();
+    const uint32_t f = a.free();
+    check(!a.take_below(13, &c) && a.free() == f && a.digest() == d, "h1: nothing under the limit: false, nothing taken (15, 16 and 18 are above it)");
+    check(a.take_below(16, &c, &gh) && c == 15 && !gh, "h1 step 3: the lowest plain free number in [zone, limit)");
+    check(!a.take_below(16, &c), "h1: 16 is not below 16, and the ghost 18 is above it");
+    check(a.take_below(19, &c) && c == 16 && a.take_below(19, &c, &gh) && c == 18 && gh && a.free() == 0, "h1: a higher limit reaches them, plain first");
+    Alloc b(20);
+    b.take(19, &v);
+    b.set_zone(10);
+    b.give(4), b.give(12), b.give_ghost(2, 1);
+    check(b.take_below(3, &c) && c == 2 && !b.take_below(3, &c) && b.free() == 2, "h1: a limit under the zone: the ghost 2 only, then none although 4 and 12 are free");
+    check(b.take_below(8, &c) && c == 4 && !b.take_below(8, &c) && b.take_below(13, &c) && c == 12, "h1: and in order as the limit rises");
+    Alloc n(12);
+    n.take(11, &v);
+    n.give(9), n.give_ghost(6, 1);
+    check(n.zone() == Alloc::kNoZone && n.take_below(8, &c) && c == 6 && !n.take_below(8, &c) && n.take_below(10, &c) && c == 9,
+          "h1: with no zone the limit alone: plain below it, then ghosts below it, nothing above");
+  }
   std::printf("chunks_test: %s\n", g_fail ? "FAILED" : "PASSED");
   return g_fail ? 1 : 0;
 }

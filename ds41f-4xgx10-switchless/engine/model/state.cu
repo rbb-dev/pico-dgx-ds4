@@ -176,6 +176,31 @@ class EngineDev : public StoreDev {
     file->wait(seq);
   }
   void sync() override { CUDA_CHECK(cudaStreamSynchronize(m.st)); }
+  void quiesce() override { CUDA_CHECK(cudaDeviceSynchronize()); }
+  // each pair's five sums (the four quarters' and the whole piece's: the split's own kernels, already warm) read on the model's stream,
+  // kBatch / 2 pairs to a round; the count of pairs whose sums differ
+  size_t moved_differ(const Nums& from, const Nums& to) override {
+    need_scratch();
+    size_t d = 0;
+    constexpr size_t kPairs = kBatch / 2;
+    for (size_t i0 = 0; i0 < from.size(); i0 += kPairs) {
+      const size_t n = std::min(kPairs, from.size() - i0);
+      for (size_t j = 0; j < n; ++j) {
+        qm::piece_sums(piece_of(from[i0 + j]), (int)attn::kChunkEntries, d_tmp + (2 * j) * 5, m.st);
+        qm::piece_sums(piece_of(to[i0 + j]), (int)attn::kChunkEntries, d_tmp + (2 * j + 1) * 5, m.st);
+      }
+      std::vector<uint64_t> now(n * 10);
+      CUDA_CHECK(cudaMemcpyAsync(now.data(), d_tmp, now.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost, m.st));
+      CUDA_CHECK(cudaStreamSynchronize(m.st));
+      for (size_t j = 0; j < n; ++j)
+        for (int w = 0; w < 5; ++w)
+          if (now[(2 * j) * 5 + w] != now[(2 * j + 1) * 5 + w]) {
+            ++d;
+            break;
+          }
+    }
+    return d;
+  }
   void disk_sync() override { file->sync(); }
   void disk_keep() override { file->keep(); }
   size_t disk_open(const std::string& base, size_t bytes, size_t staging, bool reuse) override {
@@ -603,6 +628,18 @@ void Model::Impl::make_store() {
 #endif
   store_dev = std::make_unique<EngineDev>(*this);
   core = std::make_unique<StoreCore>(g, *store_dev, calloc.get());
+  {  // every build, off unless asked for: every moved pair is summed on the device and the rank stops when one differs (the same on four ranks)
+    const char* mc = std::getenv("DSGB10_MOVE_CHECK");
+    core->move_check = mc && std::atoi(mc) != 0;
+  }
+#ifdef DSGB10_TEST_FAULTS
+  if (const char* e = std::getenv("DSGB10_ALLOC_TOP"); e && std::atoi(e) != 0) calloc->set_take_top(true);  // take() hands out the highest free number
+  if (const char* e = std::getenv("DSGB10_MOVE_FAULT")) {  // rank:R[,first:img]: on rank R a move queues no copy (the first one only for image rows with first:img)
+    int r = -1;
+    if (std::sscanf(e, "rank:%d", &r) == 1 && r == rank) core->move_skip = std::strstr(e, "first:img") ? 2 : 1;
+    core->move_fault = true;  // a pair that differs is reported on every rank and the move goes on
+  }
+#endif
 #ifdef DSGB10_TEST_FAULTS
   if (const char* e = std::getenv("DSGB10_JOIN_SHORT")) core->fault_join_take = std::atoi(e);  // the N-th take of a join is refused once
 #endif
@@ -934,7 +971,8 @@ void Model::state_join(int h, int upto, int max_numbers) {
 // The split's buffers, made at the start before the free-memory read the store is sized from, so that the read already lacks them
 // (pool_rules.h kSplit is a Counted line of the start table, class Fixed). A no-op without --kv-split cache.
 void Model::split_prepare() {
-  if (d_->opt.kv_split || d_->opt.imager) static_cast<EngineDev&>(*d_->store_dev).prepare();
+  const char* mc = std::getenv("DSGB10_MOVE_CHECK");  // the move check's sums use the split's scratch: made here, never inside a command
+  if (d_->opt.kv_split || d_->opt.imager || (mc && std::atoi(mc) != 0)) static_cast<EngineDev&>(*d_->store_dev).prepare();
 }
 void Model::state_join_plan(int h, int upto, int* back, int* exch) const { d_->core->join_plan(h, upto, back, exch); }
 Model::SplitStats Model::split_stats() const {

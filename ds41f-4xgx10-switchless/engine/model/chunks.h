@@ -24,6 +24,9 @@ class Alloc {
   //   tie);  3. the lowest free number that is not a ghost, in the zone;  4. the oldest ghost in the zone.
   // With no ghost and no zone that is the lowest free number.
   uint32_t take();
+  // Fault seam (DSGB10_ALLOC_TOP, a fault build): take() hands out the highest free number, so a test's conversations and image rows sit at the
+  // top of an empty pool. take_below is not changed.
+  void set_take_top(bool on) { top_first_ = on; }
   // n numbers, lowest first, appended to *out: all of them, or none and false.
   bool take(uint32_t n, std::vector<uint32_t>* out);
   // c back to the free set; dies on a number that is not taken (a double give, or the guard).
@@ -38,13 +41,17 @@ class Alloc {
   void revive(uint32_t c);
   // step 1 or 2 of take() only: false, nothing taken, when no free number is below the zone
   bool take_below_zone(uint32_t* c);
+  // take()'s order, never a number at or above `limit`: the lowest plain free number below the zone, the oldest ghost below the
+  // zone, then the same two in [zone, limit). False, nothing taken, when none is to be had under `limit`.
+  bool take_below(uint32_t limit, uint32_t* c, bool* was_ghost = nullptr);  // *was_ghost: the number came from the ghosts
+  uint32_t free_below(uint32_t limit) const;  // free numbers (ghosts too) below `limit`
   // the numbers at or above `from` are the zone (kNoZone: none)
   static constexpr uint32_t kNoZone = 0xFFFFFFFFu;
   void set_zone(uint32_t from) { zone_ = from; }
   uint32_t zone() const { return zone_; }
   uint32_t ghosts() const { return ghosts_; }
   uint32_t free_plain() const { return free_ - ghosts_; }  // free numbers that are not ghosts
-  uint32_t free_below_zone() const;                         // free numbers (ghosts too) below the zone
+  uint32_t free_below_zone() const { return free_below(zone_); }  // free numbers (ghosts too) below the zone
   std::vector<uint32_t> ghosts_from(uint32_t c) const;      // the ghosts at or above c, lowest first
   // the ghosts and the zone, mixed: 0 when there is no ghost and no zone, so a store that never splits mixes nothing
   uint64_t split_digest() const;
@@ -74,6 +81,7 @@ class Alloc {
   std::vector<uint64_t> stamp_;                // a ghost's stamp, by number
   std::set<std::pair<uint64_t, uint32_t>> by_stamp_;  // the ghosts, oldest first
   uint64_t ghost_digest_ = 0;
+  bool top_first_ = false;
 };
 
 // The quarter slots (the split's unit): a number taken for quarters holds four slots, s = (c << 2) | q, each a quarter of the

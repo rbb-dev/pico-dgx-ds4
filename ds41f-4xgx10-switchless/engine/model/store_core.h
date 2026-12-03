@@ -240,6 +240,10 @@ class StoreDev {
   virtual void disk_settle(uint64_t seq) = 0;
   // the model's stream is idle
   virtual void sync() = 0;
+  // every stream of the device is idle (a move reads and writes numbers that the model's side stream and the imager's stream may be using)
+  virtual void quiesce() = 0;
+  // the count of pairs (from[i], to[i]) whose four slices' sums differ (the five piece sums of each copy: the four quarters' and the whole piece's, read on the device)
+  virtual size_t moved_differ(const Nums& from, const Nums& to) = 0;
   // the file synced; the file stays at exit
   virtual void disk_sync() = 0;
   virtual void disk_keep() = 0;
@@ -358,6 +362,13 @@ class StoreCore {
     kSettleUnchecked,     // a job whose block was cut is settled as if valid
     kUnspillNoOpReturn,   // a fork site calls unspill though nothing at or below its point is out (three returns for a fork)
     kUnspillReturnsAlone, // a rank whose session is not out returns before the read-back's collective
+    kNoMove,              // vacate does not move: a holder on a line, a pinned or a running one, or an image flight's rows, answers busy
+    kMoveKeepsRows,       // a move leaves the lines' rows as they were
+    kMoveOneHolder,       // a move renames a shared number in one list only
+    kMoveDropsLink,       // a move does not carry the number's image link
+    kMoveSkipsLedger,     // a move leaves the flights' image rows at their old numbers
+    kMoveTrustsRefs,      // a move does not count the names of the numbers in the cut against their refs
+    kMoveRunningFromLive, // a move counts a request in flight by the command's live list, not by its line's reservation
   };
 #ifdef STORE_CORE_TEST_RULES
   TestRule test_rule = TestRule::kNone;
@@ -541,8 +552,39 @@ class StoreCore {
   void img_free(int key);
   bool evict_step(int h);
   bool evict_piece(int v, int h, bool allow_plain = false);  // allow_plain: a plain piece is imaged and waited for first (a broken count's fallback, a planned stop)
+  // Makes the numbers at or above `from` free by moving what holds them to free numbers below it (see the .cpp). 0: done; 1: nothing
+  // moved: a quarter number holds one, or no room could be made below the cut.
   int vacate(uint32_t from);
+  // The last vacate that moved anything: what moved, and the time of each step (ms).
+  struct MoveInfo {
+    uint64_t numbers = 0, running = 0, on_lines = 0, stored = 0, bookmarks = 0, image_rows = 0, ghost_targets = 0, evicted_steps = 0;
+    size_t differ = 0;
+    double room_ms = 0, wait_ms = 0, copy_ms = 0, check_ms = 0, rows_ms = 0;
+  };
+  MoveInfo last_move;
+  // Why the last vacate answered 1 (kind 0: it did not): the number and the holder that named the reason, as far as there is one.
+  struct VacateWhy {
+    enum Kind { kNone = 0, kQuarterBusy, kQuarterStuck, kNoName, kQuarterNumber, kNames, kNoRoom, kBusyHolder, kVictimNone, kVictimStuck };
+    int kind = kNone;
+    uint32_t from = 0, number = 0;  // the cut's first number, the number the reason names
+    int handle = 0, line = -1;
+    uint32_t refs = 0, names = 0;
+    uint64_t taken = 0, free_below = 0;  // kNoRoom: the numbers in the cut, the free numbers below it
+  };
+  VacateWhy last_vacate;
+  uint64_t moved_total = 0;  // numbers moved since the start
+  bool move_check = false;   // sum every moved pair and stop when one differs (DSGB10_MOVE_CHECK)
+  bool move_fault = false;   // fault build: a pair that differs is reported and the move goes on
+  int move_skip = 0;         // fault build (DSGB10_MOVE_FAULT on this rank): 1 queue no copy at all; 2 first:img: the first move queues none for image rows, every later one none at all
+  uint64_t evict_steps_total = 0;  // eviction steps that gave a piece or a session up since the start
   bool make_room(size_t removed);
+  // What a take of `removed` numbers off the top (from `top` up) needs of the pool: the reservations still to be taken beyond what the
+  // lines hold (and the image rows' not yet taken), and whether a quarter number is in the cut (a move leaves those to their holders).
+  int64_t unheld() const;
+  bool quarter_from(uint32_t top) const;
+  // Whether that take would evict nothing: the free numbers cover the numbers cut off and the promises, and no quarter number is in the cut.
+  // (A holder on a line, a pinned or a running one no longer matters: a move takes it below the cut.)
+  bool take_free(size_t removed, uint32_t top) const;
   void alloc_shrink(size_t top);
   void alloc_grow(size_t nums);
   void set_factor(int h, int factor);

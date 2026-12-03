@@ -173,6 +173,14 @@ int main() {
   check(!all_wait(false, false, false, false, false), "nothing waits: not all wait");
   check(all_wait(true, true, false, false, false), "the stall (a stalled rotation, no prompt queued): kept");
   check(pool_waiter(false, 0, true) && !pool_waiter(false, 0, false), "red: pool_waiter: a prompt that waits at its start is a waiter");
+  check(pool_waiter(false, 0, false, true) && !pool_waiter(false, 0, false, false), "red: pool_waiter: a tenant's grow that waits for room is a waiter (the imager rides past the high mark for it)");
+  {  // with a grow waiting, rides go on at the raised size past the high mark, in every mode
+    const Marks m{480, 120};
+    check(ride_due(kTiered, m.high + 100, m, true, 10, 0, false, false, kRideMs, pool_waiter(false, 0, false, true)) &&
+              !ride_due(kTiered, m.high + 100, m, true, 10, 0, false, false, kRideMs, pool_waiter(false, 0, false, false)),
+          "red: a grow that waits for room makes the imager ride past the high mark; with none waiting it does not");
+    check(ride_pieces(m.high + 100, m, 4, pool_waiter(false, 0, false, true)) == kRideRaised, "red: and a ride then queues the raised 64 pieces");
+  }
   // the pause rule, one pure function
   {
     PauseIn o;

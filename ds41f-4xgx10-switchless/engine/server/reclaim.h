@@ -169,8 +169,7 @@ int detach_until(std::vector<Line> lines, int skip_slot, Short short_by, Detach 
   return n;
 }
 
-// A session that holds a number at or above a window's top (Model::window_plan); slot < 0: it is on no line, so the model
-// evicts it.
+// A session that holds a number at or above a window's top (Model::window_plan); slot < 0: it is on no line.
 struct Holder {
   uint64_t id = 0;
   int slot = -1;
@@ -179,23 +178,30 @@ struct WindowActions {
   std::vector<int> detach;        // slots of idle holders: each detached before the window command
   std::vector<uint64_t> running;  // holders a running request uses: the window waits for them, with no command
 };
-// What a window plan asks of the server: the holders on lines that no running request uses are detached, the others are
-// named. `idle(id)` is the server's test, with no own or base exemption: the request's own conversation and its base give
-// way to the window like any other (the model evicts them last).
+// What a window plan asks of the server. Nothing: the pool moves what sits above the window's top (a line's cache, a stored
+// conversation's, a bookmark's, an image flight's rows) below it, so no holder is detached and none waited for. `idle(id)` is the
+// server's test of a holder. PICO_OLD_RULES: the holders on lines that no running request uses are detached, the others are named.
 template <class Idle>
 WindowActions window_actions(const std::vector<Holder>& holders, Idle idle) {
   WindowActions a;
+#ifdef PICO_OLD_RULES
   for (const Holder& h : holders) {
     if (h.slot < 0) continue;
-#ifdef PICO_OLD_RULES
-    (void)idle;
-    a.running.push_back(h.id);  // without the rule: a holder on a line is busy; the request's own and its base are pinned
-#else
     if (idle(h.id)) a.detach.push_back(h.slot);
     else a.running.push_back(h.id);
-#endif
   }
+#else
+  (void)holders, (void)idle;
+#endif
   return a;
+}
+// Whether a window waits for the image flights that hold numbers above its top: they move with the rest. PICO_OLD_RULES: it waits.
+inline bool window_waits_for_rows() {
+#ifdef PICO_OLD_RULES
+  return true;
+#else
+  return false;
+#endif
 }
 
 // The windows (factors 32 and 64) as the close sees them.

@@ -6,6 +6,7 @@
 //      (ranks 1 to 3 must not return before the collective while rank 0 waits in it).
 //   C  the named control `kUnspillReturnsAlone` (the return before the collective): B ends with rank 0 alone at the barrier.
 #include <stdlib.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -191,6 +192,56 @@ static bool all_equal(const std::vector<uint64_t>& v) {
   return true;
 }
 
+
+// H4: a full pool with a flight's image rows and a conversation of lines' kind (idle here) in the cut, a take with evictions and moves on four
+// cores in the same commands: the digests and the wide digests are equal after it. `odd_stamps`: this rank's two ghosts carry the other stamp
+// order (the row's own control: a rank that disagrees there must differ).
+struct MoveResult {
+  uint64_t digest = 0, wide = 0;
+  uint64_t moved = 0, image_rows = 0, evicted = 0;
+  bool ok = false;
+};
+
+static MoveResult h4_move(int rank, bool odd_stamps, const std::string& dir) {
+  mkdir(dir.c_str(), 0700);
+  Meet meet;
+  Rank R(rank, meet, dir, StoreCore::TestRule::kNone);
+  R.core->g.has_ring = false;  // no collective is made by a take: the four cores are driven one after the other
+  R.core->g.mark = false;
+  const uint32_t top = 380;
+  const auto make = [&](int slot, int h, int upto) {
+    R.core->slot_reserve(slot, 10, 0), R.core->slot_attach(slot, h);
+    R.core->ensure(slot, upto);
+    for (const Refs& l : R.core->store_of().sess.at(h).lists)
+      for (const Ref c : l) R.dev.wrote(c.num());
+    R.core->save(h, 0, upto, slot);
+    R.core->slot_release(slot);
+  };
+  make(0, 2, 20000);  // S, the older stored conversation, below the cut: it gives the room
+  R.core->image(2, 1000, {});
+  R.core->settle(R.core->image_seq(), {});
+  Nums f;
+  R.core->take_nums(0, R.alloc.free_below(top), &f);  // the rest of the numbers below the cut
+  make(1, 1, 20000);                                  // B, stored, in the cut
+  R.core->img_take(7, 1000, -1);                      // a flight's five numbers, in the cut
+  Nums back(f.begin() + 100, f.begin() + 108);
+  R.core->give_nums(back);                            // eight plain free numbers below the cut
+  for (int i = 0; i < 2; ++i) {                       // and two ghosts
+    const uint32_t c = f[120 + i];
+    R.core->refs[c] = 0;
+    const uint64_t stamps[2] = {odd_stamps ? 9u : 5u, odd_stamps ? 5u : 9u};
+    R.alloc.give_ghost(c, stamps[i]);
+  }
+  MoveResult r;
+  const uint64_t ev0 = R.core->evict_steps_total;
+  r.ok = R.alloc.first_taken_from(top) != 0 && R.core->holders_from(top).image_numbers == 5 && R.alloc.free() < R.alloc.numbers() - top;
+  r.ok = r.ok && R.core->make_room(R.alloc.numbers() - top) && R.core->vacate(top) == 0 && !R.alloc.first_taken_from(top);
+  r.moved = R.core->last_move.numbers, r.image_rows = R.core->last_move.image_rows, r.evicted = R.core->evict_steps_total - ev0;
+  r.digest = R.core->digest();
+  r.wide = R.core->wide_digest(r.digest);
+  return r;
+}
+
 int main() {
   g_die_handler = die_throws;
   char t[] = "/tmp/four_rank_test.XXXXXX";
@@ -265,6 +316,17 @@ int main() {
     check(c.error[1].empty() && c.error[2].empty() && c.error[3].empty(), "C: ranks 1 to 3 returned before the collective, without a word");
   }
 #endif
+  {  // H4: a take with evictions and moves, on four cores in the same commands
+    MoveResult m[4];
+    for (int k = 0; k < 4; ++k) m[k] = h4_move(k, false, dir + "/h4-" + std::to_string(k));
+    bool ok = true, eq = true;
+    for (int k = 0; k < 4; ++k) ok = ok && m[k].ok, eq = eq && m[k].digest == m[0].digest && m[k].wide == m[0].wide;
+    check(ok && m[0].moved > 0 && m[0].image_rows == 5 && m[0].evicted > 0,
+          "H4: premise: the flight's image rows and a stored conversation were in the cut, the room took evictions, " + std::to_string(m[0].moved) + " numbers moved (" + std::to_string(m[0].image_rows) + " image rows), " + std::to_string(m[0].evicted) + " eviction steps");
+    check(eq, "H4: the four cores' digests and wide digests are equal after the take");
+    const MoveResult odd = h4_move(3, true, dir + "/h4-odd");
+    check(odd.ok && odd.wide != m[0].wide, "H4 control: a rank given the other ghost stamp order differs (the wide digest)");
+  }
   std::printf(g_fail ? "four_rank_test FAILED %d\n" : "four_rank_test passed\n", g_fail);
   return g_fail != 0;
 }

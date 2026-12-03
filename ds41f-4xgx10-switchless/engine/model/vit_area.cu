@@ -133,6 +133,12 @@ struct VitBody {
 
 }  // namespace
 
+int Model::Impl::vit_step_groups(int64_t mib) {
+  VitBody b{*this};
+  const tenant::BodyPlan p = b.plan((uint64_t)std::max<int64_t>(mib, 0) << 20, 1 << 20);
+  return p.status == lend::kPlanGrow ? std::min(p.groups - tenants.groups_of(lend::kTenantWork), tenant::kStepGroups) : 0;
+}
+
 int Model::Impl::vit_tenant_lend(int phase, int64_t mib, bool capped) {
   VitBody b{*this};
   return phase == kLendBegin ? drv.begin(lend::kTenantWork, b, (uint64_t)std::max<int64_t>(mib, 0) << 20, capped) : drv.poll(b);

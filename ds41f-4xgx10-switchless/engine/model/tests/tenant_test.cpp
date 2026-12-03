@@ -232,6 +232,111 @@ struct Fixture {
   }
 };
 
+// ---- a take over the real store core (H3, H11): the pool's side of the lender is a StoreCore over a fake device ----
+
+// A pool of `numbers` numbers, the store core over it, and the lender's backend: make_room and vacate are the core's, the cut and the
+// growth are the allocator's. Sessions are made the way the engine makes them (a line takes its numbers, writes them, saves).
+struct CoreRank {
+  model::detail::FakeDev dev;
+  model::chunks::Alloc alloc;
+  model::sgeom::StoreGeom g;
+  std::unique_ptr<model::detail::StoreCore> core;
+  explicit CoreRank(uint32_t numbers, model::detail::StoreCore::TestRule rule = model::detail::StoreCore::TestRule::kNone) : alloc(numbers) {
+    g.nslots = g.nunits = 8;
+    g.list_len = 140;
+    g.max_ctx = 1 << 21;
+    for (int s = 0; s < 8; ++s) g.unit_of[s] = s, g.slot_ctx[s] = 1 << 21;
+    g.image_bytes = 2916352, g.snap_bytes = 3u << 20, g.end_bytes = 5u << 20;
+    core = std::make_unique<model::detail::StoreCore>(g, dev, &alloc);
+    core->test_rule = rule;
+  }
+  // session h on slot `slot` with `upto` positions, written and saved; reserved `resv` numbers (what a request of it promised)
+  void line(int slot, int h, int upto, int resv = 30) {
+    core->slot_reserve(slot, resv, 0);
+    core->slot_attach(slot, h);
+    core->ensure(slot, upto);
+    for (const model::detail::Refs& l : core->store_of().sess.at(h).lists)
+      for (const model::detail::Ref c : l) dev.wrote(c.num());
+    core->save(h, 0, upto, slot);
+  }
+  void idle(int slot, int h, int upto) {
+    line(slot, h, upto);
+    core->slot_release(slot);
+  }
+  std::vector<uint64_t> tags(int h) {
+    std::vector<uint64_t> t;
+    for (const model::detail::Refs& l : core->store_of().sess.at(h).lists)
+      for (const model::detail::Ref c : l) t.push_back(dev.tag_of(c.num()));
+    return t;
+  }
+  size_t numbers() const { return alloc.numbers(); }
+  bool vacate(size_t top) { return core->vacate((uint32_t)top) != 0; }
+  bool make_room(size_t removed) { return core->make_room(removed); }
+  bool release(size_t top, int) {
+    core->alloc_shrink(top);
+    return true;
+  }
+  bool grow_all(size_t more) {
+    core->alloc_grow(alloc.numbers() + more);
+    return true;
+  }
+};
+
+// H3: on a full pool a take evicts the least recently used stored conversations for room, moves the rest below the cut and lands;
+// kBusy only when the room cannot be made, and nothing left the pool then. With the wrong rule `kNoMove` a holder on a line answers busy.
+void h3_take(model::detail::StoreCore::TestRule rule, bool* landed, bool* refused_ok) {
+  using L = lend::Lender<CoreRank>;
+  {  // eleven stored conversations (the oldest first), then two on lines at the top: 442 of the 448 numbers held
+    CoreRank r(449, rule);
+    for (int i = 0; i < 11; ++i) r.idle(7, 100 + i, 100000);
+    r.line(0, 1, 100000), r.line(1, 2, 100000);
+    const std::vector<uint64_t> t1 = r.tags(1), t2 = r.tags(2), t11 = r.tags(110);
+    const size_t s1 = r.core->store_of().sess.count(100) ? r.core->store_of().sess.at(100).in_pool() : 0;
+    check(r.alloc.free() == 6 && r.alloc.first_taken_from(385) != 0 && s1 == 34, "h3 premise: the pool is full, two conversations on lines hold numbers in the top 64");
+    lend::Ledger led;
+    L L1(r, led);
+    const int st = L1.take(1, 40);
+    *landed = st == lend::kOk && r.numbers() == 385 && led.groups == 1;
+    if (*landed) {
+      const bool oldest_gone = !r.core->store_of().sess.count(100) || r.core->store_of().sess.at(100).in_pool() == 0;
+      check(oldest_gone && r.core->store_of().sess.at(110).in_pool() == 34, "h3: the least recently used stored conversation went for the room, the newest kept every piece");
+      check(r.tags(1) == t1 && r.tags(2) == t2 && r.tags(110) == t11, "h3: the lines' and the stored conversations' tags are as they were");
+      check(r.core->last_move.on_lines > 0, "h3: numbers of the lines moved below the cut");
+    }
+  }
+  {  // no stored conversation to give: the room cannot be made, busy, nothing left the pool, nothing moved
+    CoreRank r(449, rule);
+    for (int i = 0; i < 7; ++i) r.line(i, 1 + i, 170000);
+    r.line(7, 8, 100000);
+    check(r.alloc.free() < 64 && r.core->store_of().sess.size() == 8, "h3 premise: eight conversations on lines fill the pool: no stored conversation to give, fewer free numbers than the cut");
+    const uint64_t d0 = r.core->digest();
+    const size_t n0 = r.numbers();
+    lend::Ledger led;
+    L L1(r, led);
+    const int st = L1.take(1, 40);
+    *refused_ok = st == lend::kBusy && r.numbers() == n0 && led.groups == 0 && r.core->moved_total == 0 && r.core->digest() == d0;
+  }
+}
+
+
+// H11's pool: a line and a flight's image rows in the top 64 numbers of a 640-number pool, free numbers below them that are exactly the
+// numbers cut off (64) and the line's promise (6). Returns the take_free reading, then (a number taken) the reading one short.
+void h11_reading(model::detail::StoreCore::TestRule rule, bool* exact, bool* one_short, bool* premise) {
+  CoreRank r(641, rule);
+  model::detail::Nums filler;
+  r.core->take_nums(0, 576, &filler);        // 1 .. 576
+  r.line(0, 1, 100000, 40);                  // 577 .. 610, promised 40: 6 more to be taken
+  r.core->img_take(7, 1000, -1);             // 611 .. 615: five numbers of image rows
+  model::detail::Nums back(filler.begin(), filler.begin() + 45);
+  r.core->give_nums(back);                   // 45 free numbers below the cut
+  *premise = r.alloc.first_taken_from(577) != 0 && r.core->holders_from(577).image_numbers == 5 && r.core->unheld() == 6 && r.alloc.free() == 70;
+  *exact = r.core->take_free(64, 577);
+  model::detail::Nums one;
+  r.core->take_nums(0, 1, &one);
+  *one_short = r.core->take_free(64, 577);
+}
+
+
 }  // namespace
 
 int main() {
@@ -629,6 +734,27 @@ int main() {
     check(core.digest(t2) != core.digest(t), "its groups in flight change it too");
   }
 
+
+  // ---- H3 and H11: the take over the real core ----
+  {
+    bool landed = false, refused = false;
+    h3_take(model::detail::StoreCore::TestRule::kNone, &landed, &refused);
+    check(landed, "h3: a take on a full pool evicts the least recently used stored conversations, moves the rest below the cut and lands");
+    check(refused, "h3: busy only when the room cannot be made: nothing left the pool and nothing moved");
+    bool l2 = true, r2 = true;
+    h3_take(model::detail::StoreCore::TestRule::kNoMove, &l2, &r2);
+    check(!l2, "red (kNoMove): a conversation on a line in the cut answers busy: the take does not land");
+  }
+  {
+    bool exact = false, one_short = true, premise = false;
+    h11_reading(model::detail::StoreCore::TestRule::kNone, &exact, &one_short, &premise);
+    check(premise, "h11 premise: a line and image rows in the top groups, free numbers = the cut + the promises exactly");
+    check(exact, "h11: pool_top_free reads true: the free numbers cover the cut and the promises, whoever sits in the top");
+    check(!one_short, "h11: false one number short");
+    bool e2 = true, s2 = false, p2 = false;
+    h11_reading(model::detail::StoreCore::TestRule::kNoMove, &e2, &s2, &p2);
+    check(p2 && !e2, "red (kNoMove's reading): no taken number in the top: false with the line there");
+  }
   std::printf("%s tenant_test: %d failed\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }

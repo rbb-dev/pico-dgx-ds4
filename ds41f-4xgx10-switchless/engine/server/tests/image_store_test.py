@@ -31,6 +31,23 @@ Subcommands (each exits 0 on pass, 1 on a failure, 2 when the run did not reach 
       The first-token time of one 382-row image prompt (8K tokens), 5 repeats: median and spread, to compare against the
       installed build's (not slower beyond the 5 % floor).
 
+  move     [--pixels] (D417, mgllm/ds41/design/d417-relocate/DESIGN.md section 6.2, I1 and I1b; start 1's fault build, served settings +
+           DSGB10_ALLOC_TOP=1 DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1 DSGB10_LOAN_GATE=1; and start 2's null control, with --null)
+      A flight's image rows move while the request is read. Engram back to 2032 MiB first. One request: a 60,000-token prompt (longer than the
+      32,768 rows the server reads in one piece, so the loop turns between chunks) with SIX image spans of 1,100 rows, one every 2,000 positions
+      from 48,000 (each rank reads only its quarter of a chunk, so every rank's share holds moved rows; with --pixels: six 768 x 768 images, 55 x 55
+      patches, 382 rows each, synthetic pixel bytes, encoded by the engine just before their chunk), 64 new tokens, greedy with top-2 log-probabilities. The test sends CONFIG engram 4096 at the first PROGRESS frame and polls STATS.
+        --save REF.json   the same request with no change: the reference (I-ref / Ib-ref)
+        --ref REF.json    the run: premises (else exit 2, void): the cache landed while the last PROGRESS position was below 48,000, and rank
+                          0's move line has R >= 33 numbers of image rows (6 x 2 for pixels); pass (no 1.5 s line: a command waits for the chunk
+                          in flight, the premise is the landing's proof): `0 differ` once for each moving take on every rank, the four store-check digests equal, ids and raw bits equal the reference's, STATS image_numbers 0 after
+        --null            start 2 (DSGB10_MOVE_FAULT=rank:2,first:img): exits 0 when it SAW the fault twice over: rank 2 prints D differ = R and the
+                          other ranks 0, and the reply's bits differ from the reference's; non-zero when not seen, void or crashed (a reply that does not differ: the chunk did not read the rows at
+                          their new numbers or the test cannot see it: void, exit 2)
+        --logs R0 R1 R2 R3  the four ranks' logs (the lines are counted from the run's start)
+      image_store_test.py --socket S --tokens T.npy move --logs rank0.log rank1.log rank2.log rank3.log --save I-ref.json
+      image_store_test.py --socket S --tokens T.npy move --logs rank0.log rank1.log rank2.log rank3.log --ref I-ref.json [--pixels] [--null]
+
 Engine settings (engine-test.sh takes them as one string; as image_link_test.py and resume_test.py):
   replies / leak / cancel / pair / ttft:  engine-test.sh BIN "--slots 4 --big-slots 0 --pool-tokens 1507328 --disk-gib 0" image_store_test.py ...
   resume:  engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 400000 --disk-gib 0" image_store_test.py resume --log ~/dsgb10/logs/...
@@ -105,6 +122,16 @@ def check(cond, what):
     fails += not cond
 
 
+def reference_flaw(name, ids, reason, want):
+    """A reference a later run is compared against must hold the reply asked for: `want` tokens (None: some) and the reason length or stop.
+    Returns what is wrong with it, or ''."""
+    if reason not in ('length', 'stop'):
+        return '%s ended with reason %s' % (name, reason)
+    if not ids or (want is not None and len(ids) != want):
+        return '%s has %d tokens, %s asked for' % (name, len(ids), want if want is not None else 'some')
+    return ''
+
+
 def need(cond, what):
     print('  %s: %s' % ('ok' if cond else 'NOT REACHED', what))
     sys.stdout.flush()
@@ -128,7 +155,7 @@ def rows_bytes(n, seed):
     return b''.join(base[2 * ((r * 7) % 4096):2 * ((r * 7) % 4096) + 2 * DIM] for r in range(n))
 
 
-def image_submit(e, session, text, spans, seed, max_new=24, keep=True, base=0):
+def image_submit(e, session, text, spans, seed, max_new=24, keep=True, base=0, tail=64):
     """text: token ids; spans: [(position, rows)] in the prompt where image ids go. The prompt is text[0:p0] + ids + text..."""
     prompt, pos, ti = [], 0, 0
     sp = []
@@ -138,7 +165,7 @@ def image_submit(e, session, text, spans, seed, max_new=24, keep=True, base=0):
         ti += take
         sp.append((len(prompt), rows))
         prompt += [IMAGE_ID] * rows
-    prompt += text[ti:ti + 64]
+    prompt += text[ti:ti + tail]
     rid = e.next_id
     e.next_id += 1
     flags = (F_KEEP if keep else 0) | F_LOGPROBS | F_IMAGES
@@ -282,6 +309,11 @@ def t_replies(a, e, T):
         print('  %-20s %s, %d tokens, prefill %.0f ms %s' % (k, o['reason'], len(o['ids']), o['prefill_us'] / 1e3, o['error']))
         need(not o['error'], '%s ran without an error' % k)
     if a.save:
+        for k, o in cases.items():
+            why = reference_flaw(k, o['ids'], o['reason'], None)
+            if why:
+                print('NOT SAVED: ' + why)
+                sys.exit(2)
         json.dump({k: {'ids': o['ids'], 'lp': o['lp'], 'top': o['top']} for k, o in cases.items()}, open(a.save, 'w'))
         print('  saved %s: run the same on the S3 build with --ref' % a.save)
         return
@@ -506,11 +538,116 @@ def t_ttft(a, e, T):
         check(med <= r * 1.05, 'median %.1f ms against the reference %.1f ms (floor 5 %%)' % (med, r))
 
 
+def stats_q(e):
+    """a fresh STATS as {name: value}, the request frames that arrive before it kept for frame() (Conn.numbers' way, all fields)"""
+    time.sleep(0.6)
+    e.send(STATS_REQ, struct.pack('<II', 0, 0))
+    while True:
+        t, p = Engine.frame(e)
+        if t == STATS:
+            n = struct.unpack('<II', p[:8])[1]
+            return dict(zip(NAMES, struct.unpack('<%dQ' % n, p[8:8 + 8 * n])))
+        e.q.append((t, p))
+
+
+def t_move(a, e, T):
+    """I1 / I1b. Six image spans every 2,000 positions from 48,000 (each rank reads only its quarter of a chunk, so the rows must be spread
+    over every rank's share); the cache grows to 4096 MiB at the first PROGRESS frame, which must be a landing before position 48,000."""
+    from move_lib import bits_equal, check_counts, checks, digests_equal, moves, release_all, send_config, wait_logs, line_count
+    since = [line_count(p) for p in a.logs]
+    send_config(e, engram_mib=2032)
+    t_end = time.time() + 30
+    while time.time() < t_end:
+        s = stats_q(e)
+        if s['engram_pending_mib'] == 0 and abs(s['engram_cache_bytes'] / 1048576.0 - 2032) <= 1:
+            break
+    need(abs(s['engram_cache_bytes'] / 1048576.0 - 2032) <= 1, 'the Engram cache is at 2032 MiB before the request')
+    since = [line_count(p) for p in a.logs]
+    session = S0 + 700 + (3 if a.pixels else 1)
+    first_at, step, n_img = 48000, 2000, 6
+    if a.pixels:
+        from pixel_client import pixel_submit
+        img = bytes((i * 31 + 7) & 255 for i in range(588 * 55 * 55))
+        gaps = [[int(x) for x in T[(i * 9000) % 50000:(i * 9000) % 50000 + (first_at if i == 0 else step - 382)]] for i in range(n_img)]
+        req = pixel_submit(e, session, [], [(55, 55, img)] * n_img, max_new=64, top=2, gaps=gaps,
+                           tail=[int(x) for x in T[60000:60064]])
+        min_r = 2 * n_img
+    else:
+        text = [int(x) for x in T[:62000]]
+        req = image_submit(e, session, text, [(first_at + step * i, 1100) for i in range(n_img)], 21, max_new=64, keep=False, tail=900)
+        min_r = 33
+    rid, n_top = req[0], 2
+    out = {'ids': [], 'lp': [], 'top': []}
+    sent_at, last_pos, landed_s, pos_at_land, done = None, 0, None, None, None
+    try:
+        while done is None:
+            t, p = e.frame()
+            if t == PROGRESS:
+                r, computed, total = struct.unpack('<QII', p[:16])
+                last_pos = computed
+                if r == rid and sent_at is None and (a.ref or a.null):
+                    send_config(e, engram_mib=4096)
+                    sent_at = time.time()
+                    while landed_s is None and time.time() - sent_at < 30:
+                        s = stats_q(e)
+                        if s['engram_pending_mib'] == 0 and abs(s['engram_cache_bytes'] / 1048576.0 - 4096) <= 1:
+                            landed_s = time.time() - sent_at
+                            pos_at_land = max([last_pos] + [struct.unpack('<QII', q[:16])[1] for tt, q in e.q if tt == PROGRESS])
+            elif t == TOKENS:
+                r, n, fl = struct.unpack('<QII', p[:16])
+                if r != rid:
+                    continue
+                out['ids'] += struct.unpack('<%dI' % n, p[16:16 + 4 * n])
+                off = 16 + 4 * n
+                if fl & 1:
+                    out['lp'] += struct.unpack('<%df' % n, p[off:off + 4 * n])
+                    off += 4 * n
+                if fl & 2:
+                    pairs = struct.unpack('<' + 'If' * (n * n_top), p[off:off + 8 * n * n_top])
+                    for i in range(n):
+                        out['top'].append([list(x) for x in zip(pairs[2 * n_top * i::2][:n_top], pairs[2 * n_top * i + 1::2][:n_top])])
+            elif t == DONE:
+                if struct.unpack('<Q', p[:8])[0] == rid:
+                    done = p
+    finally:
+        e.release(session)  # a row frees what it kept: the next row's sessions and rows must find the top free
+    if a.save:
+        why = reference_flaw('the reply', out['ids'], REASONS[struct.unpack('<QI', done[:12])[1]], 64)
+        if why:
+            print('NOT SAVED: ' + why)
+            sys.exit(2)
+        json.dump(out, open(a.save, 'w'))
+        print('reference saved: %d tokens' % len(out['ids']))
+        return
+    ref = json.load(open(a.ref))
+    need(landed_s is not None and pos_at_land is not None and pos_at_land < first_at, 'premise: the cache landed (%s s after its CONFIG) while the last PROGRESS position (%s) was below %d' % (landed_s, pos_at_land, first_at))
+    wait_logs(a.logs)
+    mv = [m for m in moves(a.logs[0], since[0]) if m['who'].startswith('Engram')][:1]
+    need(bool(mv) and mv[0]['R'] >= min_r, 'premise: rank 0\'s move line has R >= %d image-row numbers (%s)' % (min_r, mv[0]['R'] if mv else 'no line'))
+    ck = [checks(p, s) for p, s in zip(a.logs, since)]
+    if a.null:
+        rank2 = [c for c in ck[2] if c[2] > 0]
+        others = [c for r in (0, 1, 3) for c in ck[r] if c[2] > 0]
+        check(bool(rank2) and rank2[0][2] == mv[0]['R'] and not others, 'null: rank 2 prints D differ = R (%s) and the other ranks 0 (%d lines)' % (rank2[0][2] if rank2 else None, len(others)))
+        need(not bits_equal(out, ref), 'null: the reply differs from the reference\'s (else the test cannot see a skipped copy)')
+        return
+    # no 1.5 s line: a command waits for the chunk in flight while a prompt is read alone; the landing's proof is the premise above
+    ok, n, moved = check_counts(ck, [m for m in moves(a.logs[0], since[0]) if m['who'].startswith('Engram')])
+    check(ok and all(x[2] == 0 for c in ck for x in c), '`0 differ` on every rank, once for each of rank 0\'s %d moving takes (counts %s)' % (moved, n))
+    eq, counts = digests_equal(a.logs)
+    check(eq, 'the four store-check digests are equal (%s lines)' % counts)
+    check(bits_equal(out, ref), 'ids and raw bits equal the reference\'s (%d tokens)' % len(out['ids']))
+    check(wait_numbers(e, 0, 20) == 0, 'image_numbers is 0 after the request')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', required=True)
     ap.add_argument('--tokens', required=True)
-    ap.add_argument('cmd', choices=['replies', 'leak', 'cancel', 'resume', 'pair', 'ttft'])
+    ap.add_argument('cmd', choices=['replies', 'leak', 'cancel', 'resume', 'pair', 'ttft', 'move'])
+    ap.add_argument('--pixels', action='store_true')
+    ap.add_argument('--null', action='store_true')
+    ap.add_argument('--logs', nargs=4, default=[])
     ap.add_argument('--save')
     ap.add_argument('--ref')
     ap.add_argument('--nodes', default='')
@@ -528,7 +665,7 @@ def main():
     if a.cmd == 'replies' and not (a.save or a.ref):
         ap.error('replies needs --save or --ref')
     try:
-        {'replies': t_replies, 'leak': t_leak, 'cancel': t_cancel, 'resume': t_resume, 'pair': t_pair, 'ttft': t_ttft}[a.cmd](a, e, T)
+        {'replies': t_replies, 'leak': t_leak, 'cancel': t_cancel, 'resume': t_resume, 'pair': t_pair, 'ttft': t_ttft, 'move': t_move}[a.cmd](a, e, T)
     except NotReached as x:
         print('image_store_test %s: NOT REACHED (%s)' % (a.cmd, x))
         sys.exit(2)

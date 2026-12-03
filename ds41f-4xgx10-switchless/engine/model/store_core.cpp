@@ -712,6 +712,7 @@ bool StoreCore::evict_step(int h) {
   }
 #endif
   if (victim < 0) return STORE_CORE_COUNT(step_none), sc.ret(false);
+  ++evict_steps_total;
   if (!s.has_disk) {  // nowhere to put a piece: the session goes whole
     STORE_CORE_COUNT(step_whole);
     free_session(victim);
@@ -2917,40 +2918,253 @@ size_t StoreCore::img_numbers() const { return store_s ? store_s->img.numbers() 
 
 // ---- the pool's cut and growth, and the numbers a window needs vacated ---------------------------------------------
 
-// Makes the numbers at or above `from` free: the conversations that hold them go, a piece at a time (to the disk tier, or whole
-// without one), the command's evict-last sessions after the others, then the least recently used. 0: done; 1: a line, a pinned or
-// a running conversation holds one, or an image flight's rows do (they are read by address and never move: the caller waits for
-// the flight), or no piece is left to give. Pieces already evicted stay evicted.
+// The numbers at or above `from` that hold a quarter slot, in a list or a split bookmark
+static bool holds_slot_from(const Store::Sess& x, uint32_t from) {
+  for (const Refs& l : x.lists)
+    for (const Ref c : l)
+      if (c.is_slot() && c.holder() >= from) return true;
+  for (const auto& q : x.qsnaps)
+    for (const Ref r : q.second)
+      if (r.holder() >= from) return true;
+  for (const Ref r : x.qend)
+    if (r.holder() >= from) return true;
+  return false;
+}
+
+// Makes the numbers at or above `from` free. What sits in the cut moves to free numbers below it: the bytes are copied on the device and
+// every name of the number changes in the store's records (cache lists, bookmarks, the count, the image link, the flights' rows), the
+// lines' rows are rewritten. Room below the cut is made first by the pool's ordinary eviction (least recently used stored conversations),
+// so no conversation is evicted for where its pieces happen to sit. A move changes no content and no promise: a free number below the
+// cut is taken for each number given back above it. 0: done; 1: nothing moved: a quarter number is in the cut (an idle holder's
+// pieces go first), or no room could be made below it. Pieces already evicted stay evicted.
 int StoreCore::vacate(uint32_t from) {
   store_trace::Scope sc(store_trace::Kind::vacate, this);
   sc.arg_u("from", from);
   Store& s = store_of();
-  if (image_numbers_from(s.img, from)) return sc.ret(1);
-  for (;;) {
-    if (!calloc->first_taken_from(from)) return sc.ret(0);
-    rules::VictimPick pick;
-    bool busy = false;
-    for (const auto& [k, x] : s.sess) {
-      if (!holds_from(x, from)) continue;
-      if (rules::holder_busy({k, x.line, x.used}, s.pinned, s.live, s.last)) busy = true;
-      else pick.offer(k, x.used, in(s.last, k));
-    }
-    const int victim = pick.victim;
-    if (busy || victim < 0) return sc.ret(1);
-    if (!s.has_disk) {
-      free_session(victim);
-      s.evicted.push_back(victim);
-    } else if (!evict_piece(victim, 0)) {
-      return sc.ret(1);
+  last_move = MoveInfo();
+  last_vacate = VacateWhy();
+  // A busy answer says why: `kind` and what names it, kept for the server's line.
+  const auto fail = [&](int kind, uint32_t number = 0, int handle = 0, int line = -1, uint32_t nrefs = 0, uint32_t nnames = 0) {
+    last_vacate = VacateWhy();
+    last_vacate.kind = kind, last_vacate.from = from, last_vacate.number = number, last_vacate.handle = handle, last_vacate.line = line;
+    last_vacate.refs = nrefs, last_vacate.names = nnames;
+    return sc.ret(1);
+  };
+  if (rule(TestRule::kNoMove)) {  // the wrong rule: a holder on a line, a pinned or a running one, or a flight's rows block the cut
+    if (image_numbers_from(s.img, from)) return fail(VacateWhy::kBusyHolder);
+    for (;;) {
+      if (!calloc->first_taken_from(from)) return sc.ret(0);
+      rules::VictimPick pick;
+      bool busy = false;
+      int busy_h = 0, busy_line = -1;
+      for (const auto& [k, x] : s.sess) {
+        if (!holds_from(x, from)) continue;
+        if (rules::holder_busy({k, x.line, x.used}, s.pinned, s.live, s.last)) busy = true, busy_h = k, busy_line = x.line;
+        else pick.offer(k, x.used, in(s.last, k));
+      }
+      const int victim = pick.victim;
+      if (busy) return fail(VacateWhy::kBusyHolder, 0, busy_h, busy_line);
+      if (victim < 0) return fail(VacateWhy::kVictimNone);
+      if (!s.has_disk) {
+        free_session(victim);
+        s.evicted.push_back(victim);
+      } else if (!evict_piece(victim, 0)) {
+        return fail(VacateWhy::kVictimStuck, 0, victim);
+      }
     }
   }
+  // 2. quarter numbers in the cut (the served engine makes none): an idle holder gives its pieces up, a busy one answers 1
+  for (;;) {
+    rules::VictimPick pick;
+    bool busy = false;
+    int busy_h = 0, busy_line = -1;
+    for (const auto& [k, x] : s.sess) {
+      if (!holds_slot_from(x, from)) continue;
+      if (rules::holder_busy({k, x.line, x.used}, s.pinned, s.live, s.last)) busy = true, busy_h = k, busy_line = x.line;
+      else pick.offer(k, x.used, in(s.last, k));
+    }
+    if (pick.victim < 0 && !busy) break;
+    if (busy || pick.victim < 0) return fail(VacateWhy::kQuarterBusy, 0, busy_h, busy_line);
+    if (!s.has_disk) {
+      free_session(pick.victim);
+      s.evicted.push_back(pick.victim);
+    } else if (!evict_piece(pick.victim, 0)) {
+      return fail(VacateWhy::kQuarterStuck, 0, pick.victim);
+    }
+  }
+  // 3. the taken numbers in the cut, ascending
+  Nums M;
+  VacateWhy bad;  // why list_cut answered false
+  const auto list_cut = [&]() -> bool {
+    M.clear();
+    for (uint32_t c = from; c < calloc->numbers(); ++c)
+      if (calloc->taken(c)) M.push_back(c);
+    for (const uint32_t c : M) {
+      if (c >= refs.size() || !refs[c]) {
+        bad = VacateWhy(), bad.kind = VacateWhy::kNoName, bad.number = c;
+        return false;
+      }
+      if (s.slots.is_open(c)) {
+        bad = VacateWhy(), bad.kind = VacateWhy::kQuarterNumber, bad.number = c, bad.refs = refs[c];
+        return false;
+      }
+    }
+    if (M.empty() || rule(TestRule::kMoveTrustsRefs)) return true;
+    // Every name of every number in the cut is counted: the move renames lists, bookmarks and image rows only, so a number with a
+    // name outside them (or fewer names than refs) would be freed while something still holds it.
+    struct Named {
+      uint32_t n = 0;
+      int handle = 0, line = -1;
+    };
+    std::unordered_map<uint32_t, Named> names;
+    names.reserve(M.size() * 2);
+    for (const uint32_t c : M) names.emplace(c, Named());
+    const auto name = [&](uint32_t c, int h, int line) {
+      const auto it = names.find(c);
+      if (it == names.end()) return;
+      if (!it->second.n++) it->second.handle = h, it->second.line = line;
+    };
+    for (const auto& [h, x] : s.sess) {
+      for (const Refs& l : x.lists)
+        for (const Ref r : l)
+          if (r.is_number()) name(r.num(), h, x.line);
+      for (const auto& sn : x.snaps)
+        for (const uint32_t c : sn.second) name(c, h, x.line);
+      for (const uint32_t c : x.end) name(c, h, x.line);
+    }
+    s.img.each([&](int key, const imgrows::Ledger::Rows& r) {
+      for (const uint32_t c : r.nums) name(c, key, -1);
+    });
+    for (const uint32_t c : M) {
+      const Named& k = names.at(c);
+      if (k.n != refs[c]) {
+        bad = VacateWhy(), bad.kind = VacateWhy::kNames, bad.number = c, bad.handle = k.handle, bad.line = k.line;
+        bad.refs = refs[c], bad.names = k.n;
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!list_cut()) return fail(bad.kind, bad.number, bad.handle, bad.line, bad.refs, bad.names);
+  if (M.empty()) return sc.ret(0);
+  // 4. room below the cut: the pool's own eviction; nothing has moved when it cannot
+  const double t_room = wall_s();
+  while (calloc->free_below(from) < M.size()) {
+    if (!evict_step(0)) {
+      fail(VacateWhy::kNoRoom);
+      last_vacate.taken = M.size(), last_vacate.free_below = calloc->free_below(from);
+      return sc.ret(1);
+    }
+    ++last_move.evicted_steps;
+    if (!list_cut()) return fail(bad.kind, bad.number, bad.handle, bad.line, bad.refs, bad.names);
+    if (M.empty()) return sc.ret(0);
+  }
+  last_move.room_ms = 1e3 * (wall_s() - t_room);
+  // 5. every stream of the device is idle before a number is read or written under another name
+  const double t_wait = wall_s();
+  dev.quiesce();
+  last_move.wait_ms = 1e3 * (wall_s() - t_wait);
+  // 6. the copies
+  const double t_copy = wall_s();
+  imgrows::Ledger::Map map;
+  Nums targets;
+  for (const uint32_t c : M) {
+    uint32_t c2 = 0;
+    bool was_ghost = false;
+    if (!calloc->take_below(from, &c2, &was_ghost)) die("model: no free number below %u for a move of %zu numbers", from, M.size());
+    last_move.ghost_targets += was_ghost;
+    if (refs.size() < calloc->numbers()) refs.resize(calloc->numbers(), 0);
+    if (s.ndisk.size() < calloc->numbers()) s.ndisk.resize(calloc->numbers(), Pool::kNone);
+    if (s.twin_s.size() < calloc->numbers()) s.twin_s.resize(calloc->numbers(), 0);
+    refs[c2] = 1;
+    cut_twin(c2);
+    bool skip_copy = false;
+    if (move_skip == 1 || (move_skip == 2 && (moved_total > 0 || s.img.holds(c)))) skip_copy = true;  // the fault seam: a copy never queued
+    if (!skip_copy) dev.copy_entries(c2, c, sgeom::kChunkEntries);
+    refs[c2] = refs[c];
+    const size_t off = c < s.ndisk.size() ? s.ndisk[c] : Pool::kNone;
+    if (off != Pool::kNone && !rule(TestRule::kMoveDropsLink)) {  // before any cut of c: the image stays this content's
+      s.ndisk[c2] = off;
+      s.dnum[off] = c2;
+      s.ndisk[c] = Pool::kNone;
+    }
+    map[c] = c2;
+    targets.push_back(c2);
+  }
+  // 7. every name of a moved number
+  std::set<int> renamed_lines;
+  std::set<uint32_t> counted, counted_run;  // counted_run: numbers of a line whose slot holds a reservation (a request in flight, in a run or between two)
+  std::vector<char> flying(nunits > 0 ? nunits : 1, 0);  // by line: some slot of it holds a reservation
+  for (int sl = 0; sl < nslots; ++sl)
+    if (resv[sl] > 0 && unit_of[sl] >= 0 && unit_of[sl] < (int)flying.size()) flying[unit_of[sl]] = 1;
+  std::set<uint32_t> once;  // kMoveOneHolder: a shared number is renamed in the first list that names it only
+  const auto count = [&](uint32_t c, uint64_t MoveInfo::*kind) {
+    if (counted.insert(c).second) ++(last_move.*kind);
+  };
+  for (auto& [h, x] : s.sess) {
+    for (Refs& l : x.lists)
+      for (Ref& r : l) {
+        if (!r.is_number()) continue;
+        const auto it = map.find(r.num());
+        if (it == map.end()) continue;
+        if (rule(TestRule::kMoveOneHolder) && !once.insert(it->first).second) continue;
+        count(it->first, x.line >= 0 ? &MoveInfo::on_lines : &MoveInfo::stored);
+        if (x.line >= 0 && (rule(TestRule::kMoveRunningFromLive) ? in(s.live, h) : (x.line < (int)flying.size() && flying[x.line])) && counted_run.insert(it->first).second) ++last_move.running;
+        r = Ref(it->second);
+        if (x.line >= 0) renamed_lines.insert(h);
+      }
+    for (auto& sn : x.snaps)
+      for (uint32_t& c : sn.second)
+        if (const auto it = map.find(c); it != map.end()) count(c, &MoveInfo::bookmarks), c = it->second;
+    for (uint32_t& c : x.end)
+      if (const auto it = map.find(c); it != map.end()) count(c, &MoveInfo::bookmarks), c = it->second;
+  }
+  if (!rule(TestRule::kMoveSkipsLedger)) last_move.image_rows = s.img.repoint(map);
+  // 8. the copies are done before a row or a freed number changes
+  dev.sync();
+  last_move.copy_ms = 1e3 * (wall_s() - t_copy);
+  // 9. the check
+  if (move_check) {
+    const double t_check = wall_s();
+    last_move.differ = dev.moved_differ(M, targets);
+    last_move.check_ms = 1e3 * (wall_s() - t_check);
+    std::printf("rank %d: move check: %zu numbers, %zu differ\n", rank, M.size(), last_move.differ);
+    std::fflush(stdout);
+    if (last_move.differ && !move_fault) die("model: a moved number differs from its copy on rank %d (%zu of %zu)", rank, last_move.differ, M.size());
+  }
+  // 10. the old numbers go back by hand (give_nums would erase dnum[off], now the new number's)
+  const double t_rows = wall_s();
+  for (const uint32_t c : M) {
+    cut_twin(c);
+    refs[c] = 0;
+    if (g.poison) dev.fill(c, 0xFD);
+    calloc->give(c);
+  }
+  if (!rule(TestRule::kMoveKeepsRows))
+    for (const int h : renamed_lines) write_rows(s.sess.at(h).line, &s.sess.at(h));
+  last_move.rows_ms = 1e3 * (wall_s() - t_rows);
+  // 11.
+  last_move.numbers = M.size();
+  moved_total += M.size();
+  return sc.ret(0);
+}
+
+int64_t StoreCore::unheld() const {
+  return rules::unheld_sum(nslots, [&](int s) { return resv[s]; }, [&](int s) { return held(s); }, [&](int s) { return resv_img[s]; });
+}
+
+bool StoreCore::quarter_from(uint32_t top) const { return store_s && !store_s->slots.open_from(top).empty(); }
+
+bool StoreCore::take_free(size_t removed, uint32_t top) const {
+  if (rule(TestRule::kNoMove)) return !calloc->first_taken_from(top) && (!store_s || image_numbers_from(store_s->img, top) == 0);  // the reading that waited for the top to be clear
+  return !quarter_from(top) && rules::window_room((int64_t)calloc->free(), (int64_t)removed, unheld());
 }
 
 bool StoreCore::make_room(size_t removed) {
   store_trace::Scope sc(store_trace::Kind::make_room, this);
   sc.arg_u("removed", removed);
-  const int64_t unheld = rules::unheld_sum(nslots, [&](int s) { return resv[s]; }, [&](int s) { return held(s); }, [&](int s) { return resv_img[s]; });
-  while (!rules::window_room((int64_t)calloc->free(), (int64_t)removed, unheld))
+  const int64_t unheld_n = unheld();
+  while (!rules::window_room((int64_t)calloc->free(), (int64_t)removed, unheld_n))
     if (!evict_step(0)) return sc.ret(false);
   return sc.ret(true);
 }

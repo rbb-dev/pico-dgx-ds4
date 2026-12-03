@@ -59,9 +59,10 @@ inline int max_total_groups(size_t numbers, size_t whole) {
 // The pool's side of a take and a give-back. Every call is a collective on the real engine (every rank, the same answer),
 // the test's fake is one rank.
 //   numbers()            the pool's numbers now
-//   vacate(top)          makes the numbers at or above `top` free (evicting what holds them): false, or true when a running
-//                        request holds one (busy)
-//   make_room(removed)   the lines' reservations stay covered with `removed` numbers gone: false when they cannot
+//   make_room(removed)   the lines' reservations stay covered with `removed` numbers gone (the pool's own eviction of stored
+//                        conversations makes the room): false when they cannot
+//   vacate(top)          makes the numbers at or above `top` free by moving what holds them below it (the room is made already):
+//                        false, or true when it could not (busy: a quarter number holds one, or the room is not there)
 //   release(top, g)      the numbers at or above `top` leave the allocator and their chunks the driver; false when the
 //                        driver's handles that went are not the ones the arithmetic says (the numbers are back then)
 //   grow_all(n)          n more numbers on every rank, or none of them anywhere: false when any rank could not
@@ -70,8 +71,9 @@ class Lender {
  public:
   Lender(B& b, Ledger& l) : b_(b), l_(l) {}
 
-  // `g` more groups out of the pool. kNoRoom: it could not hold one conversation of `whole` numbers; kBusy: running requests
-  // hold what the cut takes, nothing left the pool (the conversations evicted on the way stay evicted); kFailed: the
+  // `g` more groups out of the pool. kNoRoom: it could not hold one conversation of `whole` numbers; kBusy: the stored
+  // conversations cannot give the room, or a quarter number is in the cut; nothing left the pool (the conversations evicted on
+  // the way stay evicted); kFailed: the
   // driver's accounting did not match, the groups are back (or owed).
   int take(int g, size_t whole) {
     const size_t now = b_.numbers();
@@ -80,8 +82,13 @@ class Lender {
     if (cut + 2 > base || base - cut < whole + 2) return kNoRoom;
     const size_t top = cut_top(n0, (size_t)(l_.groups + g));
     if (top < now) {
+#ifdef PICO_OLD_RULES
       if (b_.vacate(top)) return kBusy;
       if (!b_.make_room(now - top)) return kBusy;
+#else
+      if (!b_.make_room(now - top)) return kBusy;
+      if (b_.vacate(top)) return kBusy;
+#endif
       if (!b_.release(top, g)) {
         if (!l_.groups) l_.n0 = n0;
         l_.groups += g;

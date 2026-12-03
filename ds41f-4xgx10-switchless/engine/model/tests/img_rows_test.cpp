@@ -123,6 +123,21 @@ int main() {
     check(!model::rules::covers(100, reserved, 20, none), "a bookmark may not take the numbers a request's rows are reserved");
     check(model::rules::covers(100, reserved, 10, none), "one that leaves them covered may");
   }
+  {  // repoint: a moved number's name changes in every flight that holds it
+    Alloc a(64);
+    ir::Ledger L;
+    const auto take = [&](size_t n, ir::Nums* out) { return a.take((uint32_t)n, out); };
+    check(L.take(1, 500, take) == ir::Take::kTaken && L.take(2, 300, take) == ir::Take::kTaken && L.take(3, 100, take) == ir::Take::kTaken,
+          "h10 premise: three flights hold 3, 2 and 1 numbers (1..3, 4..5, 6)");
+    check(L.find(1)->nums == ir::Nums({1, 2, 3}) && L.find(2)->nums == ir::Nums({4, 5}) && L.find(3)->nums == ir::Nums({6}), "h10 premise: their numbers");
+    ir::Ledger::Map map;
+    map[2] = 40, map[3] = 41, map[5] = 42;  // 2 and 3 are in flight 1, 5 in flight 2; flight 3's 6 is not in the map
+    const size_t n = L.repoint(map);
+    check(n == 3, "h10: the count replaced is the numbers renamed");
+    check(L.find(1)->nums == ir::Nums({1, 40, 41}) && L.find(2)->nums == ir::Nums({4, 42}), "h10: the flights that hold a moved number name the new one");
+    check(L.find(3)->nums == ir::Nums({6}), "h10: a flight sharing no number with the map is untouched");
+    check(L.repoint(ir::Ledger::Map()) == 0 && L.numbers() == 6, "h10: an empty map renames nothing");
+  }
   std::printf(g_fail ? "img_rows_test: %d FAILED\n" : "img_rows_test: all passed\n", g_fail);
   return g_fail ? 1 : 0;
 }

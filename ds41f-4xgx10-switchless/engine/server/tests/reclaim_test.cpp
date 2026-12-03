@@ -107,15 +107,14 @@ int main() {
     // a stored conversation on no line, a running request (20, slot 1), a queued long prompt (22, slot 6)
     const std::vector<reclaim::Holder> holders = {{241, 3}, {248, 5}, {21, 2}, {300, -1}, {20, 1}, {22, 6}};
     const reclaim::WindowActions a = reclaim::window_actions(holders, idle);
-    check(a.detach == std::vector<int>({3, 5, 2}), "idle holders on lines, the own conversation and a paused flight among them, are detached");
-    check(a.running == std::vector<uint64_t>({20, 22}), "the running request and the queued long prompt are named, never detached");
-    // only idle holders: the window command may go
+    check(a.detach.empty(), "h5: no holder on a line is detached for a window: the pool moves what sits above its top");
+    check(a.running.empty(), "h5: no running request and no queued long prompt is waited for");
+    check(!reclaim::window_waits_for_rows(), "h5: a window does not wait for the image flights that hold numbers above its top");
     const std::vector<reclaim::Holder> idle_only = {{241, 3}, {248, 5}};
     const reclaim::WindowActions b = reclaim::window_actions(idle_only, idle);
-    check(b.running.empty() && b.detach.size() == 2, "idle blockers only: nothing to wait for");
-    // the long prompt alone, whose own conversation holds the tail: the window waits on it
+    check(b.running.empty() && b.detach.empty(), "h5: idle blockers only: nothing to detach, nothing to wait for");
     const reclaim::WindowActions c = reclaim::window_actions({{22, 6}}, idle);
-    check(c.detach.empty() && c.running == std::vector<uint64_t>({22}), "a queued long prompt whose conversation holds the tail: the window waits, no command");
+    check(c.detach.empty() && c.running.empty(), "h5: a queued long prompt whose conversation holds the tail: the window does not wait for it");
   }
 
   // ---- the window close: the least recently used open window no request needs
@@ -171,13 +170,13 @@ int main() {
     eq(reclaim::run_snaps(1020, 0, 1024, 7), 0, "no tokens, no bookmark");
   }
 
-  // ---- the lines of 32 idle sessions, a window wanted: every holder on a line detaches, in at most 33 passes
+  // ---- the lines of 32 idle sessions, a window wanted: no holder detaches (the pool moves what sits above the top)
   {
     World w;  // nothing in flight
     std::vector<reclaim::Holder> holders;
     for (int i = 0; i < 32; ++i) holders.push_back({(uint64_t)(500 + i), i});
     const reclaim::WindowActions a = reclaim::window_actions(holders, [&](uint64_t id) { return !w.run(id); });
-    eq((long long)a.detach.size(), 32, "32 idle lines holding the tail: 32 detaches planned");
+    eq((long long)a.detach.size(), 0, "h5: 32 idle lines holding the tail: no detach planned, the pool moves them");
     check(a.running.empty(), "and nobody to wait for");
   }
 

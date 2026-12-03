@@ -1178,7 +1178,11 @@ function engramTile() {
       if (!e) { t.set('-', '', st.memory ? 'off' : 'not reported'); return; }
       const mm = st.memory, groupDef = mm ? ` (a group is ${whole.format(Number(mm.group_numbers))} chunks of ${mib2.format(Number(mm.number_bytes) / 2 ** 20)} MiB: ${whole.format(Number(mm.group_numbers) * Number(mm.number_bytes) / 2 ** 20)} MiB)` : '';
       const rate = e.hit_rate_1m == null ? 'no lookups in the last minute' : `${one.format(100 * Number(e.hit_rate_1m))} % found in the last minute`;
-      const going = Number(e.pending_mib) > 0 ? ` · changing to ${whole.format(Number(e.pending_mib))} MiB` : '';
+      // the size in force, an arrow and the target while a change is not landed; after 5 s of waiting a marker, the reason as its hover text
+      const arrow = Number(e.pending_mib) > 0 ? ` · ${whole.format(Number(e.size_mib))} → ${whole.format(Number(e.pending_mib))} MiB` : '';
+      const WHY = { 1: 'the change is under way', 2: 'the pool has no room for it yet: it waits for stored conversations to give their memory back', 3: 'the change was refused or failed: it is asked again after 5 minutes', 4: 'the pool answered busy: it is asked again after a short pause' };
+      const going = arrow + (e.wait_marker ? ` · waiting ${whole.format(Number(e.wait_s))} s` : '');
+      if (e.wait_marker && WHY[Number(e.wait_why)]) t.qual.setAttribute('title', WHY[Number(e.wait_why)]); else t.qual.removeAttribute('title');
       const failed = Number(e.lend_failed);
       t.qual.classList.toggle('warn', failed > 0);
       t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %', e.hit_rate_1m == null ? '' : 'hit, 1 min', e.hit_rate_1m == null ? `no lookups, last minute${going}` : `${countText(e.lookups)} rows since start${going}`,

@@ -103,6 +103,7 @@ target_include_directories(lend_test PRIVATE ${CMAKE_SOURCE_DIR})
 # invariant, every tenant's room, a body failing on one rank, the one queue of store changes, the order tenants give way in, the
 # digest's tenant terms; host only, no GPU. Built with -DPICO_OLD_RULES its red cases fail
 add_executable(tenant_test tests/tenant_test.cpp chunks.cpp vmm.cpp store_core.cpp store_trace.cpp)
+target_compile_definitions(tenant_test PRIVATE STORE_CORE_TEST_RULES)
 target_include_directories(tenant_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # The pool on a GB10 (stop the engine first): a graph captured over a reserved range replays after more is mapped;

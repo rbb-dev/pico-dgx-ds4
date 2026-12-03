@@ -56,6 +56,42 @@ inline bool pause_due(const State& s) {
   return pause_why(s) != Why::None;
 }
 
+// A tenant's change the server could begin: wanted (its goal differs, not backed off), a grow or not, and a grow has room (the
+// pool's free numbers and what eviction and the idle lines give cover the groups the next command takes).
+struct Want {
+  int id = -1;
+  bool wanted = false;
+  bool grow = false;
+  bool has_room = true;
+};
+
+// The tenant whose change is begun now: the first in the queue's order that is wanted and, when it is a grow, has room; -1: none. A grow
+// with no room is skipped, so the next tenant's change (the prefill loan's give-back) is looked at and a run is not paused for a change
+// that cannot begin. PICO_OLD_RULES: the first wanted one, room or not (a grow with no room holds the queue and pauses the run).
+inline int next_change(const Want* w, int n) {
+  for (int i = 0; i < n; ++i) {
+#ifdef PICO_OLD_RULES
+    if (w[i].wanted) return w[i].id;
+#else
+    if (w[i].wanted && (!w[i].grow || w[i].has_room)) return w[i].id;
+#endif
+  }
+  return -1;
+}
+
+// The seconds before a change that answered busy is asked again: `count` busy answers in a row (1 for the first): 1, 2, 4 ... 60.
+// Back to the first after any other answer or a new setting. PICO_OLD_RULES: every second.
+inline double busy_delay(int count) {
+#ifdef PICO_OLD_RULES
+  (void)count;
+  return 1.0;
+#else
+  double d = 1.0;
+  for (int i = 1; i < count && d < 60.0; ++i) d *= 2.0;
+  return d < 60.0 ? d : 60.0;
+#endif
+}
+
 constexpr double kPublishEveryS = 0.5;
 
 // Whether STATS is published now: from the top of the loop, from a decode run's steps (`in_run`), and at once (`forced`) when a tenant's

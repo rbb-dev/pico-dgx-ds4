@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace model::imgrows {
@@ -100,6 +101,21 @@ class Ledger {
     size_t n = 0;
     for (const auto& kv : m_) n += kv.second.nums.size();
     return n;
+  }
+  // A moved number's name changes in every flight that holds it (the bytes were copied under the new one): the count replaced.
+  using Map = std::unordered_map<uint32_t, uint32_t>;
+  size_t repoint(const Map& old_to_new) {
+    size_t n = 0;
+    for (auto& kv : m_)
+      for (uint32_t& c : kv.second.nums)
+        if (const auto it = old_to_new.find(c); it != old_to_new.end()) c = it->second, ++n;
+    return n;
+  }
+  bool holds(uint32_t c) const {  // some flight names number c
+    for (const auto& kv : m_)
+      for (const uint32_t n : kv.second.nums)
+        if (n == c) return true;
+    return false;
   }
   size_t flights() const { return m_.size(); }
   template <class F>

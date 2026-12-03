@@ -4,13 +4,45 @@ the full range) and --log: (0) HELLO and a short prompt at factor 16; (a) a prom
 continued past 1M becomes a new session at factor 32, equals a cold run bit for bit, and its sibling reuses the old
 session; (c) a response that reaches its window crosses and completes; (d) Extend context off refuses a prompt over the window.
 
+(e) A FORKED conversation crosses 1M mid-reply, on a fresh start (the default --only leaves it out; it needs its own start).
+A: a conversation of --a-len (1,040,000) positions, kept, one new token: its window bookmarks within 8,192 of its end are all kept
+(thinned by serve.cpp keep_snap), among them the one at --fork-at (1,034,240, a multiple of --snap-every 1024). B: A's tokens up to
+that bookmark and --b-len (1,048,300) positions in all, so under 1,048,576, with base = A and max_new --b-reply (800): the engine
+forks A at the bookmark (`state: session N forks M at 1034240: ... numbers shared`, the lists of the two share numbers by count)
+and B's reply crosses to factor 32 about 276 tokens in. Pass: B completes with all its tokens (reason length), its log has no
+`window waits on cache` line, the window of factor 32 is open within 10 s of the crossing line, and B's tokens and log-probabilities
+equal a cold run of the same prompt (C: a new session, no base: the comparison mode b makes). Stall: B has not completed
+--stall-s (120) s after the crossing line: the test prints "stalled at the crossing" and the log's BUG lines (they name the holder:
+`; cut at N: case C (...)`; with the imager on, as served, case 4 naming the victim), cancels B, releases what it kept and exits 1.
+(e2) the control: the same B read cold (no A, no fork) crossing alike; it should land on today's build. Its pass checks are
+B's, with no `forks` line and no C (B is the cold run).
+(e3) the proof that no fork is needed: D (--d-len 60,000 tokens, kept, idle) is made first and, with DSGB10_ALLOC_TOP, sits at the
+top of the pool; then B is read COLD (no A, no fork) and crosses: predicted to stall on today's build like (e), and to land where
+vacate can give a piece that has no image. Equality with the cold run is not asked (no C: B is cold).
+A at 1,040,000 + 1 token leaves its list of kv source 3 with number 127 unwritten (a line maps 4,096 positions ahead), at the top
+under ALLOC_TOP: the RED is predicted to hold the whole --stall-s. If the window opens after a few BUG lines instead, the cause
+was plain pieces the idle rescue then imaged: report which.
+RED and GREEN are void (exit 2, not 0 or 1) without BOTH the `forks` and the `crosses` log lines of the request (e3: `crosses`).
+--green (D417's build, DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1): CONFIG engram_mib --engram-mib (4096; the start's is 2032) at B's
+token --engram-at (100), before the crossing, so numbers move while the fork's are still shared with A (refs 2) under a running request:
+the log must show `move check: N numbers, 0 differ` (N > 0) before the crossing line and again after it (the window's), none with
+a nonzero differ; --rank-logs L1,L2,L3 checks ranks 1-3's logs the same way. B equals C before the crossing (token index
+W16 - --b-len) as a check, and after it as a report (a restart from a bookmark is its own question).
+Both need a start whose factor-32 window is not open yet (the first crossing that lands leaves it open, so a later one needs
+no cut): run (e) on one start and (e2) on another (or the other order after a restart); the test refuses (exit 2) when the log
+already shows the window open. The engine serves one front-end connection at a time: stop dsfront first.
+Start: --max-ctx 4194304 --log engine.log; for the RED a fault build (-DDSGB10_TEST_FAULTS=ON) started with DSGB10_ALLOC_TOP=1
+(take() hands out the highest free number, so the conversations sit in the cut); the GREEN needs the build that moves them.
+
   python3 engine/server/tests/factor_test.py --socket S --tokens T.npy --log engine.log [--only 0,a,b,c,d]
+  python3 engine/server/tests/factor_test.py --socket S --tokens T.npy --log engine.log --only e     (or e2, e3; add --green on D417's build)
 """
 import argparse
 import os
 import re
 import struct
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -79,6 +111,143 @@ def set_extend(e, on):
     return False
 
 
+def log_from(path, off):
+    """the log's lines from byte offset `off` on"""
+    with open(path, errors='replace') as f:
+        f.seek(off)
+        return f.read().splitlines()
+
+
+def wait_line(path, off, pattern, wait_s):
+    """the first line from `off` on matching pattern, waiting up to wait_s for it (None: none came)"""
+    pat = re.compile(pattern)
+    t_end = time.time() + wait_s
+    while True:
+        for line in log_from(path, off):
+            if pat.search(line):
+                return line
+        if time.time() >= t_end:
+            return None
+        time.sleep(0.5)
+
+
+MOVE = re.compile(r'move check: (\d+) numbers, (\d+) differ')
+
+
+def move_lines(lines):
+    """(numbers, differ) of every `move check` line"""
+    return [(int(m.group(1)), int(m.group(2))) for m in (MOVE.search(x) for x in lines) if m]
+
+
+def void(what, e=None, rid=None):
+    print('  VOID: %s: the run proves nothing (exit 2)' % what)
+    if e is not None and rid is not None:
+        e.send(0x03, struct.pack('<Q', rid))  # CANCEL
+    return 2
+
+
+def fork_crossing(e, a, T, log, name):
+    """(e) / (e2) / (e3): see the header. Returns 0 (checks done: `fails` counts), 1 (stalled), 2 (void)."""
+    global fails
+    fork, d_first = name == 'e', name == 'e3'
+    print('(%s) %s crosses 1M mid-reply (prompt %d, max_new %d)' % (
+        name, {'e': 'a forked conversation', 'e2': 'a cold-read conversation', 'e3': 'a cold-read conversation beside an idle stored one'}[name],
+        a.b_len, a.b_reply))
+    off = os.path.getsize(log)
+    with open(log, errors='replace') as f:
+        text = f.read()
+    if re.search(r'window: factor 32 open in', text) and not re.search(r'window: factor 32 closed in', text):
+        print('  SKIP: the log already shows the factor-32 window open: a crossing needs no cut then. Restart the engine for (%s).' % name)
+        return 2
+    A, B, C, D = S0 + 8, S0 + 9, S0 + 10, S0 + 11
+    PA = tile(T, a.a_len, 7)
+    tail = tile(T, a.b_len - a.fork_at, 99)
+    if tail[0] == PA[a.fork_at]:  # B must differ from A at the fork point itself, or the common prefix runs on
+        tail = tile(T, a.b_len - a.fork_at, 101)
+    check(tail[0] != PA[a.fork_at], 'B differs from A at position %d' % a.fork_at)
+    PB = PA[:a.fork_at] + tail if fork else tile(T, a.b_len, 99)
+    check(a.b_len < W16 < a.b_len + a.b_reply, 'B starts under 1,048,576 and its reply crosses it (%d + %d)' % (a.b_len, a.b_reply))
+    kept = []
+    try:
+        if fork:
+            ridA, oA = submit(e, A, PA, max_new=1, n_top=1)
+            kept.append(A)
+            show('A (kept)', oA)
+            check(not oA['error'] and oA['completion'] == 1, 'A answered: %s' % oA['reason'])
+        if d_first:
+            ridD, oD = submit(e, D, tile(T, a.d_len, 3), max_new=1, n_top=1)
+            kept.append(D)
+            show('D (kept, idle)', oD)
+            check(not oD['error'] and oD['completion'] == 1, 'D answered: %s' % oD['reason'])
+        rq = e.submit(B, PB, max_new=a.b_reply, base=A if fork else 0, stop=(), n_top=1)
+        kept.append(B)
+        rid = rq[0]
+        res, grown = {}, []
+
+        def on_tokens(n):
+            if a.green and fork and not grown and n >= a.engram_at:
+                grown.append(n)
+                e.send(CONFIG, struct.pack('<II', 3, 10) + struct.pack('<10q', *([-1] * 9 + [a.engram_mib])))
+
+        th = threading.Thread(target=lambda: res.setdefault('o', e.collect(rq, on_tokens=on_tokens)), daemon=True)
+        th.start()
+        forks = wait_line(log, off, r'state: session \d+ forks \d+ at %d: ' % a.fork_at, 600) if fork else None
+        if fork and forks is None:
+            return void('no `forks A at %d` line' % a.fork_at, e, rid)
+        print('  log: %s' % forks) if forks else None
+        cross = wait_line(log, off, r'serve: req %d crosses from factor 16 to 32' % rid, 900)
+        if cross is None:
+            return void('no `crosses from factor 16 to 32` line for B', e, rid)
+        t_cross = time.time()
+        while th.is_alive() and time.time() - t_cross < a.stall_s:
+            th.join(1.0)
+        lines = log_from(log, off)
+        bug = [x for x in lines if re.search(r'window waits on cache: req %d\b' % rid, x)]
+        if th.is_alive():
+            print('  FAIL: stalled at the crossing: B had not completed %d s after the crossing line' % a.stall_s)
+            for x in bug[:3]:
+                print('    ' + x)
+            print('    (%d BUG lines for B in all)' % len(bug))
+            fails += 1
+            e.send(0x03, struct.pack('<Q', rid))  # CANCEL
+            th.join(60)
+            return 1
+        o = res['o']
+        show('B (crossing)', o)
+        check(not o['error'] and o['reason'] == 'length' and o['completion'] == a.b_reply,
+              'B completed with %d tokens, reason %s, error "%s"' % (o['completion'], o['reason'], o['error']))
+        check(not bug, 'no `window waits on cache` line for B (%d)' % len(bug))
+        opened = wait_line(log, off, r'window: factor 32 open in', 10)
+        check(opened is not None, 'the window of factor 32 opened (within 10 s of the crossing line, or earlier): %s' % (opened or 'no line'))
+        if a.green and fork:
+            check(bool(grown), 'the Engram grow (CONFIG engram_mib %d) went out at B\'s token %s' % (a.engram_mib, grown[0] if grown else '-'))
+            logs = [lines] + [log_from(p, 0) for p in a.rank_logs.split(',') if p]
+            for r, ls in enumerate(logs):
+                ci = next((i for i, x in enumerate(ls) if re.search(r'serve: req %d crosses' % rid, x)), len(ls)) if r == 0 else None
+                mv = move_lines(ls)
+                check(bool(mv) and all(d == 0 for _, d in mv) and any(n > 0 for n, _ in mv),
+                      'rank %d: %d move check lines, all 0 differ, with numbers moved (%s)' % (r, len(mv), mv[:6]))
+                if r == 0 and ci < len(ls):
+                    before, after = move_lines(ls[:ci]), move_lines(ls[ci:])
+                    check(any(n > 0 for n, _ in before), 'rank 0: numbers moved before the crossing (the Engram grow, fork shared)')
+                    check(any(n > 0 for n, _ in after), 'rank 0: numbers moved after the crossing (the window)')
+        if fork:
+            check(o['cached'] >= a.fork_at - 2048, 'B reused A: cached %d of %d' % (o['cached'], len(PB)))
+            ridC, oC = submit(e, C, PB, max_new=a.b_reply, stop=(), n_top=1)  # cold, another session, no base
+            kept.append(C)
+            show('the same prompt, cold (C)', oC)
+            check(oC['cached'] == 0, 'C read cold (cached %d)' % oC['cached'])
+            k = max(0, W16 - a.b_len)  # the tokens before the crossing, and after (a restart from a bookmark is its own question)
+            check(list(o['ids'][:k]) == list(oC['ids'][:k]) and list(o['lp'][:k]) == list(oC['lp'][:k]),
+                  'B equals the cold run before the crossing: %d tokens and log-probabilities bit for bit' % k)
+            same = list(o['ids'][k:]) == list(oC['ids'][k:]) and list(o['lp'][k:]) == list(oC['lp'][k:])
+            print('  report: after the crossing (%d tokens) B %s the cold run' % (len(o['ids']) - k, 'equals' if same else 'DIFFERS from'))
+        return 0
+    finally:
+        for sid in kept:
+            e.release(sid)
+
+
 def submit(e, *a, **k):
     rq = e.submit(*a, **k)
     return rq[0], e.collect(rq)
@@ -96,6 +265,16 @@ def main():
     ap.add_argument('--near', type=int, default=1046000, help="(c)'s prompt, shortly under 1M")
     ap.add_argument('--over', type=int, default=1050000, help="(d)'s prompt, past 1M")
     ap.add_argument('--reply', type=int, default=6000, help="(c)'s max_new: takes it past 1,048,576")
+    ap.add_argument('--a-len', type=int, default=1040000, help="(e)'s A: positions of the conversation that is forked")
+    ap.add_argument('--fork-at', type=int, default=1034240, help="(e)'s fork point: one of A's window bookmarks (a multiple of --snap-every, within 8,192 of A's end)")
+    ap.add_argument('--b-len', type=int, default=1048300, help="(e)'s B: its prompt, under 1,048,576")
+    ap.add_argument('--b-reply', type=int, default=800, help="(e)'s B: max_new, taking it past 1,048,576")
+    ap.add_argument('--d-len', type=int, default=60000, help="(e3)'s D: the idle stored conversation")
+    ap.add_argument('--green', action='store_true', help="(e): D417's build: move-check lines and an Engram grow before the crossing")
+    ap.add_argument('--engram-mib', type=int, default=4096, help='(e --green): CONFIG engram_mib at --engram-at')
+    ap.add_argument('--engram-at', type=int, default=100, help="(e --green): B's token count at which the Engram grows")
+    ap.add_argument('--rank-logs', default='', help='(e --green): ranks 1-3 logs, comma-separated')
+    ap.add_argument('--stall-s', type=int, default=120, help="(e): B must complete within this many seconds of its crossing line")
     a = ap.parse_args()
     only = set(a.only.split(','))
     T = [int(x) for x in load_npy_i32(a.tokens)]
@@ -165,6 +344,11 @@ def main():
             check(time.time() - t0 < 60, 'it came back at once (%.1f s)' % (time.time() - t0))
         finally:
             check(set_extend(e, True), 'STATS shows extend 1 again')
+
+    for m in ('e', 'e2', 'e3'):
+        if m in only:
+            if fork_crossing(e, a, T, a.log, m) == 2:
+                return 2
 
     print('%s (%d failures)' % ('FAIL' if fails else 'PASS', fails))
     return 1 if fails else 0

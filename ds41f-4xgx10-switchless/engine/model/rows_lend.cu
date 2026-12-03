@@ -197,6 +197,13 @@ struct RowsBody {
 
 // The lent set's change: whole or not at all, so one command whatever its groups (the take of 24 groups is ~140 ms of the engine thread,
 // measured per group at 5.7 ms; stepping it would make the proof's net-zero reading wrong between the steps).
+// The groups the set's take would grow it by (the whole set or none; this command is not capped), by this rank's plan.
+int Model::Impl::rows_step_groups(int64_t mib) {
+  RowsBody b{*this};
+  const tenant::BodyPlan p = b.plan((uint64_t)std::max<int64_t>(mib, 0) << 20, 1 << 20);
+  return p.status == lend::kPlanGrow ? p.groups - tenants.groups_of(lend::kTenantPrefill) : 0;
+}
+
 int Model::Impl::rows_tenant_lend(int phase, int64_t mib) {
   RowsBody b{*this};
   return phase == kLendBegin ? drv.begin(lend::kTenantPrefill, b, (uint64_t)std::max<int64_t>(mib, 0) << 20, false) : drv.poll(b);

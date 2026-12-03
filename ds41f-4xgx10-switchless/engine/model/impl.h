@@ -304,6 +304,17 @@ struct Model::Impl {
     const char* reason = "";  // why the last change failed
   } el;
   int tenant_lend(int id, int phase, int64_t mib, bool capped = true);  // capped: one command moves at most tenant::kStepGroups
+  int tenant_lend_run(int id, int phase, int64_t mib, bool capped);    // the command itself; tenant_lend follows it with the zone
+  // This rank's plan of the groups the next command grows tenant `id` by (a shrink or no change: 0), at most tenant::kStepGroups for a capped
+  // tenant. Reads only this rank's own state: no collective.
+  int tenant_step_groups(int id, int64_t mib);
+  int rows_step_groups(int64_t mib);  // rows_lend.cu
+  int vit_step_groups(int64_t mib);   // vit_area.cu
+  // The log line of a take that moved or evicted anything (lend_ops.h), and what it is made of.
+  const char* lend_who = "the pool";
+  double lend_room_ms = 0, lend_cut_ms = 0;
+  uint64_t lend_evict0 = 0;
+  void lend_line(bool landed);
   int engram_lend(int phase, int64_t mib);
   int fault_tenant = 1;  // the tenant a command is running for: DSGB10_LEND_FAIL's `tenant:N` is matched against it
 #ifdef DSGB10_TEST_FAULTS

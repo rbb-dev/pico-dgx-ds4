@@ -29,8 +29,8 @@ Every conversation is a session of the store, a line is a slot (the dashboard sa
 
 | Holder | What it holds | Gives way |
 |---|---|---|
-| a running request's conversation | its list of chunks and its reservation | never |
-| a running request's image rows | chunks, inside its reservation (204 rows a chunk) | never; freed when the request ends |
+| a running request's conversation | its list of chunks and its reservation | never; its chunks move to other numbers when a tenant's change needs their place |
+| a running request's image rows | chunks, inside its reservation (204 rows a chunk) | never; freed when the request ends; moved to another chunk when a tenant's change needs the chunk's place |
 | a conversation on no running request | its pieces: cache entries and bookmarks | to the SSD tier or dropped, least recently used first |
 | a ghost ([split.md](split.md)) | nothing: a free chunk whose bytes are still intact | taken like a free chunk, after the plain ones |
 | a window past 1M | groups lent out | closed on demand, when no request needs it |

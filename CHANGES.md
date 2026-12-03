@@ -31,6 +31,20 @@ conversation that moves between a running line and the store copies nothing, and
   memory per line: TG equal, outputs bit-equal; a fork of a 40K-token conversation and its base hold 58 chunks, where two copies
   would hold about 98.
 
+**A tenant's change lands under load.** A change of the Engram cache's size, a window or the prefill loan takes whole groups off the top of
+the pool. The pool first makes room by its ordinary eviction, then copies what sits in the cut to free chunks below it and renames it in
+the store's records: list entries, window bookmarks, end bookmarks, image rows and the lines' rows. Before anything moves, every name of
+every chunk in the cut is matched against its count; a busy answer says which chunk, its holder and why. A change that has no room is not
+asked for, and STATS says why it waits (`change_wait_ms`, `change_wait_why`, `moved_numbers_total`; 105 fields). `DSGB10_MOVE_CHECK=1`
+sums every moved pair and stops a rank whose pair differs. Fault-build seams: `DSGB10_ALLOC_TOP=1`, `DSGB10_MOVE_FAULT=rank:R[,first:img]`,
+CONFIG `test_loan_gate` (`DSGB10_LOAN_GATE` in the tests' settings).
+- Measured on four Sparks: a conversation forked at a bookmark crosses to factor 32 in 0.48 s and its whole reply equals a cold read bit
+  for bit; an Engram grow on a full pool with seven replies running moves 50 and then 291 chunks (17-18 of running requests), 0 differing
+  on four ranks, and every reply ends normally.
+- Tests: `model/tests/store_core_test.cpp` (rows H2a-H2j and H9), `tenant_test.cpp` (H3, H11), `chunks_test.cpp`, `img_rows_test.cpp`,
+  `four_rank_test.cpp`, `server/tests/{reclaim,lend_pace,split_pace}_test.cpp`; on four Sparks `factor_test.py e|e2|e3`,
+  `engram_lend_test.py move|window|landing`, `image_store_test.py move`, `prefill_loan_test.py top`, `fill_pool.py`.
+
 **What the host keeps, checked at every start.** The engine counts every other user of memory at its cap (its own heap, the
 front-end, the media worker, request frames, the server's token ids), sizes the store from what is left after
 `--pool-free-gib`, and prints the account at every start. It refuses to start when the store could not hold one conversation of

@@ -186,7 +186,7 @@ struct StatsReq {
 // i64 fields that follow, then the fields in this order; a field < 0, or one not sent, keeps its value. The engine checks
 // each against its flag's range and ignores one out of range; the next Stats frame shows what it runs.
 constexpr uint32_t kConfigVersion = 3;
-constexpr uint32_t kConfigFields = 16;
+constexpr uint32_t kConfigFields = 17;
 struct Config {
   uint32_t version;  // kConfigVersion
   uint32_t n_fields;
@@ -203,13 +203,14 @@ struct Config {
   int64_t engram_mib_spark[4];  // reserved: the Engram cache's size of Spark 0-3 (-1 keeps it); not read by this engine
   int64_t test_tenant_groups;   // fault builds only (DSGB10_TEST_FAULTS): the groups of the dummy tenant 15; a normal build never reads it
   int64_t lossy;                // the expert re-route (lossy, faster with several users): 0 off, 1 on; applied between two steps, requests in flight or not
+  int64_t test_loan_gate;       // fault builds only (DSGB10_TEST_FAULTS), rank 0's policy: 0 the build's rule for the prefill loan's gate, 1 the loan is not asked for, 2 it is asked by the old gate (no taken number in the top groups)
 };
 
 // The engine's own counters for the dashboard: version, the number of u64 fields that follow, then the fields in this
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 102;
+constexpr uint32_t kStatsFields = 105;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -316,6 +317,10 @@ struct StatsFrame {
   // the expert re-route (CONFIG lossy): what is in force, and what was asked for (they differ while it waits for no request in flight)
   uint64_t lossy;       // 1 on, 0 off
   uint64_t lossy_want;  // 1 on, 0 off
+  // a tenant's change that has not landed (the Engram cache's size, a window, the prefill loan): how long, and why
+  uint64_t change_wait_ms;   // milliseconds since a wanted change was first not under way or landed; 0: none wanted
+  uint64_t change_wait_why;  // low byte: 1 under way, 2 no room now, 3 refused or failed (asked again after 300 s), 4 answered busy; next byte: the tenant's id
+  uint64_t moved_numbers_total;  // numbers the pool has moved below a cut for a tenant's change since the start
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -354,8 +359,10 @@ static_assert(offsetof(StatsFrame, tenant_models_groups) == 8 + 8 * 62);
 static_assert(offsetof(StatsFrame, kv_split) == 8 + 8 * 63);
 static_assert(offsetof(StatsFrame, copy_failing_requests_total) == 8 + 8 * 99);
 static_assert(offsetof(StatsFrame, lossy) == 8 + 8 * 100);
-static_assert(offsetof(StatsFrame, lossy_want) + sizeof(StatsFrame::lossy_want) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, change_wait_ms) == 8 + 8 * 102);
+static_assert(offsetof(StatsFrame, moved_numbers_total) + sizeof(StatsFrame::moved_numbers_total) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
+static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);
 
 }  // namespace fe

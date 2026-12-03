@@ -166,7 +166,16 @@ inline bool all_wait(bool rot, bool rot_stalled_, bool pfq, bool reading, bool p
   return !reading && (!rot || rot_stalled_) && (!pfq || pf_waits) && (rot_stalled_ || pf_waits);
 }
 // Whoever waits for the pool: a request in wait_, or a flight put back for the pool in the last pass.
-inline bool pool_waiter(bool wait, int pool_waits, bool pf_waits = false) { return wait || pool_waits > 0 || pf_waits; }
+// A tenant's grow that waits for room is one too: the imager makes the room (rides go on past the high mark), then the grow lands in one command.
+// PICO_OLD_RULES: the three terms only.
+inline bool pool_waiter(bool wait, int pool_waits, bool pf_waits = false, bool grow_waits = false) {
+#ifdef PICO_OLD_RULES
+  (void)grow_waits;
+  return wait || pool_waits > 0 || pf_waits;
+#else
+  return wait || pool_waits > 0 || pf_waits || grow_waits;
+#endif
+}
 
 constexpr double kRideMs = 250;   // --kv-split-ride-ms: the most often a ride is made
 constexpr int kRidePieces = 4;    // --kv-split-ride-pieces: pieces a ride queues

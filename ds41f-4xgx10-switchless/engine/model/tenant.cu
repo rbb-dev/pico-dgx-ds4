@@ -314,6 +314,16 @@ struct DummyBody {
 // Phase kLendBegin starts tenant `id`'s change to `mib` MiB, kLendPoll finishes it once every rank's body has. The same status on
 // every rank (Model::LendStatus; tenant.h's Status has the same values).
 int Model::Impl::tenant_lend(int id, int phase, int64_t mib, bool capped) {
+  const int groups0 = lent.groups;
+  lend_who = lend::tenant_name(id);
+  const int st = tenant_lend_run(id, phase, mib, capped);
+  // The lend zone follows the cut: after the driver's last agreement of the command, on the replicated ledger's groups, so every rank
+  // makes the collective or none does (never from a rank-0 read).
+  if (lent.groups != groups0) split_zone_update();
+  return st;
+}
+
+int Model::Impl::tenant_lend_run(int id, int phase, int64_t mib, bool capped) {
   if (!host_ring || !calloc || !tenants.find(id)) return kLendIdle;
   struct Ctx {  // DSGB10_LEND_FAIL's `tenant:N` is matched against the tenant this command runs for
     int& t;
@@ -354,12 +364,101 @@ bool Model::tenant_other_enabled() const {
     if (d_->tenants.at(i).id > lend::kTenantEngram) return true;
   return false;
 }
+// Whether a take of the top `groups` groups would evict nothing: the free numbers cover the cut and the lines' promises, and no quarter
+// number is in the cut. Who sits in the cut does not matter: the take moves them below it.
 bool Model::pool_top_free(int groups) const {
+  const Impl& I = *d_;
+  if (!I.calloc || groups <= 0 || (size_t)groups * lend::kGroupNums >= I.calloc->numbers()) return false;
+  const size_t removed = (size_t)groups * lend::kGroupNums;
+  return I.core->take_free(removed, (uint32_t)(I.calloc->numbers() - removed));
+}
+// The old reading of the gate (a test build's CONFIG test_loan_gate 2): no taken number in the top groups.
+bool Model::pool_top_clear(int groups) const {
   const Impl& I = *d_;
   if (!I.calloc || groups <= 0 || (size_t)groups * lend::kGroupNums >= I.calloc->numbers()) return false;
   const uint32_t top = (uint32_t)(I.calloc->numbers() - (size_t)groups * lend::kGroupNums);
   return !I.calloc->first_taken_from(top) && I.core->holders_from(top).image_numbers == 0;
 }
+Model::TakeRoom Model::take_room(int groups) const {
+  const Impl& I = *d_;
+  TakeRoom r;
+  if (!I.calloc || groups <= 0) return r;
+  r.removed = (int64_t)groups * lend::kGroupNums;
+  r.free = (int64_t)I.calloc->free();
+  r.unheld = I.core->unheld();
+  r.fixed = (size_t)r.removed < I.calloc->numbers() && I.core->quarter_from((uint32_t)(I.calloc->numbers() - (size_t)r.removed));
+  return r;
+}
+std::string Model::busy_why() const {
+  if (!d_->core) return "no store";
+  const detail::StoreCore::VacateWhy& w = d_->core->last_vacate;
+  using W = detail::StoreCore::VacateWhy;
+  const char* words = "the numbers in the cut were cleared; the room below the cut could not be made";
+  switch (w.kind) {
+    case W::kQuarterBusy: words = "a busy holder has a quarter slot in the cut"; break;
+    case W::kQuarterStuck: words = "an idle holder's quarter pieces could not be given up"; break;
+    case W::kNoName: words = "a taken number in the cut has no name (refs 0)"; break;
+    case W::kQuarterNumber: words = "a quarter number is open in the cut"; break;
+    case W::kNames: words = "the names counted differ from the refs, so nothing moves"; break;
+    case W::kNoRoom: words = "no room below the cut and nothing to evict for it"; break;
+    case W::kBusyHolder: words = "a holder blocks the cut"; break;
+    case W::kVictimNone: words = "no conversation to evict from the cut"; break;
+    case W::kVictimStuck: words = "the conversation to evict could not be"; break;
+    default: break;
+  }
+  char b[320];
+  std::snprintf(b, sizeof b, "the cut from %u: number %u, refs %u, named %u times, session %d on line %d: %s; %llu taken in the cut, %llu free below it", w.from,
+                w.number, w.refs, w.names, w.handle, w.line, words, (unsigned long long)w.taken, (unsigned long long)w.free_below);
+  return b;
+}
+uint64_t Model::moved_numbers_total() const { return d_->core ? d_->core->moved_total : 0; }
+
+// The log line of a take that moved or evicted anything: what moved, and the time of each part (rank 0).
+void Model::Impl::lend_line(bool landed) {
+  const detail::StoreCore::MoveInfo& mv = core->last_move;
+  const uint64_t ev = core->evict_steps_total - lend_evict0;
+  if (rank != 0 || (!mv.numbers && !ev)) return;
+  std::printf("store: %s: %llu numbers moved below the cut (%llu on lines, %llu of them running requests, %llu stored, %llu of bookmarks, %llu image rows; %llu targets were ghosts), "
+              "%llu pieces evicted for room; room %.1f ms, wait %.1f ms, copy %.1f ms, check %.1f ms, rows %.1f ms, cut %.1f ms%s\n",
+              lend_who, (unsigned long long)mv.numbers, (unsigned long long)mv.on_lines, (unsigned long long)mv.running, (unsigned long long)mv.stored, (unsigned long long)mv.bookmarks,
+              (unsigned long long)mv.image_rows, (unsigned long long)mv.ghost_targets, (unsigned long long)ev, lend_room_ms + mv.room_ms, mv.wait_ms,
+              mv.copy_ms, mv.check_ms, mv.rows_ms, lend_cut_ms, landed ? "" : " (the cut could not be cleared: busy)");
+  std::fflush(stdout);
+}
+
+// The groups the next command of tenant `id` grows it by, by this rank's own plan (see impl.h).
+int Model::Impl::tenant_step_groups(int id, int64_t mib) {
+  const lend::Tenant* t = tenants.find(id);
+  if (!t || !calloc) return 0;
+  const uint64_t want = (uint64_t)std::max<int64_t>(mib, 0) << 20;
+  const int room = 1 << 20;  // the plan of the setting itself: what the pool can give is the model's own test
+  tenant::BodyPlan p;
+  bool capped = true;
+  if (id == lend::kTenantEngram) {
+    if (!el.enabled || !store) return 0;
+    EngramBody b{*this};
+    p = b.plan(want, room);
+  } else if (id == lend::kTenantPrefill) {
+    return rows_step_groups(mib);
+  } else if (id == lend::kTenantWork) {
+    return vit_step_groups(mib);
+  }
+#ifdef DSGB10_TEST_FAULTS
+  else if (id == 15) {
+    if (!dummy) dummy = std::make_shared<DummyBlock>(*this);
+    DummyBody b{*this, *dummy};
+    p = b.plan(want, room);
+  }
+#endif
+  else {
+    return 0;
+  }
+  if (p.status != lend::kPlanGrow) return 0;
+  const int g = std::max(0, p.groups - t->groups);
+  return capped ? std::min(g, tenant::kStepGroups) : g;
+}
+int Model::tenant_step_groups(int id, int64_t mib) const { return d_->tenant_step_groups(id, mib); }
+
 int64_t Model::pool_free_numbers() const { return d_->calloc ? (int64_t)d_->calloc->free() : 0; }
 int Model::tenant_group_count(int id) const { return d_->tenants.groups_of(id); }
 void Model::tenant_mark_idle(int id, bool idle) {

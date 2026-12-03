@@ -313,6 +313,12 @@ int run_vit(model::Model& m, const Cmd& c, const uint8_t* pixels) {
 }
 
 int run_lend(model::Model& m, const Cmd& c) {
+  {  // the sessions of the running requests: a move counts their numbers apart (the move line's K), and the room never evicts them
+    std::vector<int> live;
+    for (const int32_t h : c.live)
+      if (h > 0) live.push_back(h);
+    m.state_pin({}, live, {});
+  }
   const int st = m.tenant_lend(c.tenant, c.rows, c.pos0);
   if (store_check()) {
     if (c.tenant == 1)

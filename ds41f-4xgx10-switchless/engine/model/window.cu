@@ -163,6 +163,7 @@ int Model::Impl::window_make_room(int f, int g) {
   if (!window_top(f, g, &top)) return kWindowNoRoom;
   LendOps ops{*this};
   lend::Lender<LendOps> L(ops, lent);
+  lend_who = f == 32 ? "the window of factor 32" : f == 64 ? "the window of factor 64" : "a window";
   const int st = L.take(g, (size_t)numbers_for(0, std::min(65536 * f, opt.max_ctx) - 1));
   if (st == lend::kNoRoom) return kWindowNoRoom;
   if (st == lend::kBusy) return win_busy_g[level_of(f)] = g, kWindowBusy;

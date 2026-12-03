@@ -192,7 +192,7 @@ pub struct Done {
 
 /// The fields of a STATS frame, in wire order (docs/protocol.md, "The dashboard's frames"); a frame of another version is refused.
 pub const STATS_VERSION: u32 = 2;
-pub const STATS_FIELDS: usize = 102;
+pub const STATS_FIELDS: usize = 105;
 
 /// The engine's own counters for the dashboard: the chunk pool and its conversations (rank 0's; every rank's are the same),
 /// the disk tier, interleaved prefill. Counters count from the engine's start.
@@ -347,6 +347,13 @@ pub struct EngineStats {
     pub lossy: u64,
     /// the re-route asked for; differs from `lossy` while it waits for no request in flight
     pub lossy_want: u64,
+    /// a tenant's change that has not landed (the Engram cache's size, a window, the prefill loan): milliseconds since it was first not under
+    /// way or landed (0: none wanted), and why (low byte: 1 under way, 2 no room now, 3 refused or failed and asked again after 300 s, 4 answered
+    /// busy; next byte: the tenant's id)
+    pub change_wait_ms: u64,
+    pub change_wait_why: u64,
+    /// numbers the pool has moved below a cut for a tenant's change since the engine started
+    pub moved_numbers_total: u64,
 }
 
 impl EngineStats {
@@ -454,6 +461,9 @@ impl EngineStats {
             self.copy_failing_requests_total,
             self.lossy,
             self.lossy_want,
+            self.change_wait_ms,
+            self.change_wait_why,
+            self.moved_numbers_total,
         ]
     }
 
@@ -550,6 +560,9 @@ impl EngineStats {
             copy_failing_requests_total: f(99),
             lossy: f(100),
             lossy_want: f(101),
+            change_wait_ms: f(102),
+            change_wait_why: f(103),
+            moved_numbers_total: f(104),
         }
     }
 }
@@ -1195,9 +1208,9 @@ mod tests {
                                engram_lookups: 1000, engram_hits: 900, engram_lend_ok_total: 3, engram_lend_failed_total: 1,
                                lent_owed_groups: 2, engram_huge_pct: 97, engram_evictions: 55, ..Default::default() };
         let be = Frame::Stats(en).encode();
-        assert_eq!(STATS_FIELDS, 102);
-        assert_eq!(be.len(), 8 + 8 + 8 * 102);
-        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 102, "n_fields 102");
+        assert_eq!(STATS_FIELDS, 105);
+        assert_eq!(be.len(), 8 + 8 + 8 * 105);
+        assert_eq!(u32::from_le_bytes(be[12..16].try_into().unwrap()), 105, "n_fields 105");
         let at = |i: usize| u64::from_le_bytes(be[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((at(33), at(34), at(35), at(36), at(37)), (4, 12, 2032 << 20, 14, 4096), "ranks, image_numbers, cache bytes, groups, pending");
         assert_eq!((at(38), at(39), at(40), at(41), at(42), at(43), at(44)), (1000, 900, 3, 1, 2, 97, 55), "lookups .. evictions");
@@ -1403,13 +1416,29 @@ mod tests {
     }
 
     #[test]
+    fn the_stats_fields_103_to_105_are_the_changes_wait_and_the_moved_numbers() {
+        // change_wait_ms, change_wait_why and moved_numbers_total are fields 103 to 105 (frontend_protocol.h); an engine of 102 fields reads 0 for them
+        let st = EngineStats { lossy: 1, change_wait_ms: 12_345, change_wait_why: 2 | 1 << 8, moved_numbers_total: 668, ..Default::default() };
+        let b = Frame::Stats(st).encode();
+        assert_eq!(b.len(), 8 + 8 + 8 * 105, "105 fields");
+        let at = |i: usize| u64::from_le_bytes(b[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
+        assert_eq!((at(100), at(102), at(103), at(104)), (1, 12_345, 2 | 1 << 8, 668), "fields 101 (lossy) and 103 to 105 in wire order");
+        assert_eq!(Frame::decode(T_STATS, &b[8..], |_| 0).unwrap(), Frame::Stats(st));
+        let mut old = b.clone();
+        old.truncate(8 + 8 + 8 * 102);
+        old[12..16].copy_from_slice(&102u32.to_le_bytes());
+        let Frame::Stats(got) = Frame::decode(T_STATS, &old[8..], |_| 0).unwrap() else { panic!() };
+        assert_eq!((got.lossy, got.change_wait_ms, got.change_wait_why, got.moved_numbers_total), (1, 0, 0, 0), "a 102-field engine: the three are 0");
+    }
+
+    #[test]
     fn the_stats_fields_78_to_89_are_read_in_the_engines_order() {
         // the twelve fields after join_short_total (frontend_protocol.h: the split cache's tiers, then the imager's)
         let st = EngineStats { split_level: 2, split_pressure_pm: 640, split_age_now_s: 90, split_demote_pps: 7, l2_numbers: 33, l2_dropped_total: 4,
                                clean_numbers: 500, image_pending: 6, split_rides_total: 70, returns_read_total: 345, image_waits_total: 0,
                                split_reader_waits_total: 9, ..Default::default() };
         let b = Frame::Stats(st).encode();
-        assert_eq!(b.len(), 8 + 8 + 8 * 102, "102 fields");
+        assert_eq!(b.len(), 8 + 8 + 8 * 105, "105 fields");
         let at = |i: usize| u64::from_le_bytes(b[16 + 8 * i..16 + 8 * (i + 1)].try_into().unwrap());
         assert_eq!((0..12).map(|k| at(77 + k)).collect::<Vec<_>>(), vec![2, 640, 90, 7, 33, 4, 500, 6, 70, 345, 0, 9], "fields 78 to 89 in wire order");
         assert_eq!(Frame::decode(T_STATS, &b[8..], |_| 0).unwrap(), Frame::Stats(st));
