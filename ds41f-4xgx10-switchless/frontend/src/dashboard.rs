@@ -2016,6 +2016,52 @@ mod tests {
         assert!(page_function("linesBox").contains("setText(b.right, "));
     }
 
+    // The Lines columns hold the longest values they print (the page's monospace fonts advance 0.6 em a character; the widest
+    // font size a row has is the light look's 11.5 px): PROMPT, OUTPUT and CACHED "4,194,304", WAIT "~1,234.5 s", with no clipping.
+    fn lines_columns(page: &str, rule_start: &str) -> Vec<f64> {
+        let at = page.find(rule_start).expect("the Lines grid rule");
+        let from = at + page[at..].find("grid-template-columns:").expect("its columns") + "grid-template-columns:".len();
+        let list = page[from..from + page[from..].find(';').unwrap()].trim();
+        let (mut toks, mut depth, mut cur) = (Vec::new(), 0, String::new());
+        for c in list.chars() {
+            match c {
+                '(' => { depth += 1; cur.push(c); }
+                ')' => { depth -= 1; cur.push(c); }
+                ' ' if depth == 0 => { if !cur.is_empty() { toks.push(std::mem::take(&mut cur)); } }
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() { toks.push(cur); }
+        let px_per_ch = 0.6 * 11.5;
+        toks.iter().map(|t| {
+            let t = t.strip_prefix("minmax(").map(|m| m.split(',').next().unwrap().trim().to_string()).unwrap_or(t.clone());
+            if let Some(v) = t.strip_suffix("px") { v.parse::<f64>().unwrap() }
+            else if let Some(v) = t.strip_suffix("ch") { v.parse::<f64>().unwrap() * px_per_ch }
+            else { 0.0 }  // 1fr
+        }).collect()
+    }
+
+    #[test]
+    fn the_lines_columns_hold_their_longest_values() {
+        let page = include_str!("dashboard.html");
+        let ch = 0.6 * 11.5;
+        let wide = lines_columns(page, ".lrow { display: grid;");
+        assert_eq!(wide.len(), 10, "ten columns");
+        for (i, name) in [(3, "PROMPT"), (4, "OUTPUT"), (6, "CACHED")] {
+            assert!(wide[i] >= 9.0 * ch, "{name} holds \"4,194,304\": {} px against {} px", wide[i], 9.0 * ch);
+        }
+        assert!(wide[8] >= 10.0 * ch, "WAIT holds \"~1,234.5 s\": {} px against {} px", wide[8], 10.0 * ch);
+        // the narrow page: the same two columns, and the whole row inside a 390 px screen less the page's 16 px sides
+        let narrow = lines_columns(page, "@media (max-width: 720px) { .lrow {");
+        assert_eq!(narrow.len(), 6, "six columns on the narrow page");
+        assert!(narrow[3] >= 9.0 * ch && narrow[4] >= 9.0 * ch, "PROMPT and OUTPUT hold \"4,194,304\" on the narrow page");
+        let gap = 6.0;
+        assert!(page.contains("minmax(52px, 70px); gap: 0 6px; }"));
+        assert!(narrow.iter().sum::<f64>() + gap * 5.0 <= 390.0 - 32.0, "the narrow row fits 390 px: {} px", narrow.iter().sum::<f64>() + gap * 5.0);
+        // the rule that hides the columns after the sixth stays
+        assert!(page.contains(".lrow > span:nth-child(n+7) { display: none; }"));
+    }
+
     #[test]
     fn the_ssd_size_list_is_128_to_1024_in_steps_of_128_with_the_engines_value_selected() {
         let s = EngineStats { il_share: 40, disk_cap_bytes: 384 << 30, ..Default::default() };
