@@ -629,6 +629,8 @@ struct Flight {
   imghold::Hold img;                 // its image rows in the store: the key the ranks hold them under, and how many rows
   std::vector<char> enc;             // a pixel request: which spans' rows are written (the images encoded so far)
   std::string err;                   // the error its DONE carries when it ends in one
+  bool parked = false;               // a standstill parked it on the SSD: its conversation is off its line and comes back when the pool can hold it
+  double t_parked = 0;               // when (now_s); the oldest parked flight comes back first
 };
 
 // b's drafts and steps added to a's (a request's decode slices)
@@ -3096,6 +3098,9 @@ class Server {
     bool start_waits = false;      // a flight of this pass waits at its start for the pool
     int pool_waits = 0;            // flights this pass put back because memory could not be had (the imager's reason, as a request in wait_ is)
     turns::lead_other_factor(rot_, last_fac_, [](const Flight& f) { return f.fac; });  // the factors take turns
+    double park_oldest = 0;  // the parked flight that comes back first (the one parked longest ago)
+    for (const Flight& x : rot_)
+      if (x.parked && (park_oldest == 0 || x.t_parked < park_oldest)) park_oldest = x.t_parked;
     while (fl.size() < cap && !rot_.empty()) {
       Flight f = std::move(rot_.front());
       rot_.pop_front();
@@ -3125,6 +3130,21 @@ class Server {
       const int need = need_now(f);
       const bool live = it && it->slot >= 0 && fits(it->slot, need);
       if (live) ++holders;
+      if (f.parked && !live) {  // parked on the SSD: back oldest first, when no holder waits to grow and the pool holds its whole need
+        const bool holds = pick_slot(keep, need, f.rq.h.session_id, bkf(f), &f.rq.prompt) >= 0;
+        if (f.t_parked != park_oldest || !reclaim::park_may_resume(ext_last_, holds)) {
+          ++pool_waits;
+          wait_say(f.rq, fe::kWaitParked, "parked on the SSD so that others can finish");
+          later.push_back(std::move(f));
+          continue;
+        }
+        const double parked_s = now_s() - f.t_parked;
+        std::printf("serve: req %llu goes on from the SSD at %zu tokens (parked %.1f s)\n", (unsigned long long)f.rq.h.req_id,
+                    f.rq.prompt.size() + f.out.size(), parked_s);
+        f.parked = false;
+        ++park_return_total_;
+        wait_end(f.rq, "it goes on from the SSD");
+      }
       if (!live && pick_slot(keep, need, f.rq.h.session_id, bkf(f), &f.rq.prompt) < 0) {
         ++pool_waits;
         wait_say(f.rq, fe::kWaitSlot, "no line can be had for it to go on");
@@ -3189,6 +3209,7 @@ class Server {
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
+    ext_last_ = ext_waits;     // a parked flight comes back only after a pass in which no holder waited to grow
     pool_waits_ = pool_waits;  // read by the idle imager, its age and the rides (splitpace::rot_stalled, pool_waiter)
     stalled_ = splitpace::rot_stalled((int)fl.size(), pool_waits, pf_reading());
     // every flight of two passes in a row waited for an extension: nothing can end, pause or free what they wait for
@@ -3210,19 +3231,23 @@ class Server {
           ext_noted_ = true;
           std::printf("serve: BUG: every flight waits for an extension (%d flights)\n", ext_waits);
         }
-        if (reclaim::ext_end_due(tn - ext_since_, tn - ext_end_last_)) {  // the waiter with the longest response ends
-          std::vector<int> outs;
+        if (reclaim::ext_end_due(tn - ext_since_, tn - ext_end_last_)) {  // one waiter is parked on the SSD: its conversation leaves the pool, nothing is ended
+          std::vector<int> held;
           std::vector<size_t> at;
-          for (size_t i = 0; i < rot_.size(); ++i)
-            if (ext_ids.count(rot_[i].rq.h.req_id)) outs.push_back((int)rot_[i].out.size()), at.push_back(i);
-          const int pick = reclaim::ext_pick(outs);
-          if (pick >= 0) {
-            Flight victim = std::move(rot_[at[(size_t)pick]]);
-            rot_.erase(rot_.begin() + (long)at[(size_t)pick]);
+          std::vector<size_t> numbers;
+          const size_t nb = std::max<size_t>(1, m_.pool_stats().number_bytes);
+          for (size_t i = 0; i < rot_.size(); ++i) {
+            if (!ext_ids.count(rot_[i].rq.h.req_id)) continue;
+            const Session* S = find_at(rot_[i].rq.h.session_id, rot_[i].fac);
+            const size_t bytes = S ? m_.state_info(S->h).bytes : 0;
+            held.push_back((int)std::min<size_t>(bytes / nb, INT32_MAX)), numbers.push_back(bytes / nb), at.push_back(i);
+          }
+          for (;;) {
+            const int pick = reclaim::park_pick(held, m_.tier_stats().disk_cap > 0);
+            if (pick < 0) break;
             ext_end_last_ = tn;
-            std::printf("serve: req %llu ends at %zu tokens (length): every request that holds memory waits to grow and nothing can be freed (%zu requests, %u numbers in the pool)\n",
-                        (unsigned long long)victim.rq.h.req_id, victim.out.size(), outs.size(), (unsigned)m_.slot_chunks_total());
-            finish(victim, fe::kLength);
+            if (park_flight(rot_[at[(size_t)pick]], numbers[(size_t)pick])) break;
+            held.erase(held.begin() + pick), numbers.erase(numbers.begin() + pick), at.erase(at.begin() + pick);  // not parked: the next pick
           }
         }
       }
@@ -3246,6 +3271,34 @@ class Server {
     run_ended_.clear();  // every flight of the run is finished or back in rot_: the freed slots are assigned from here by the real passes
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
     dec_end_ = now_s();
+  }
+
+  // A standstill parks flight f (in rot_, off its pass): its turn saved, then one command on every rank that images what has no image,
+  // takes the end bookmark at the history's end, lets the line go and puts the conversation on the SSD (StoreCore::park). False: the
+  // end bookmark could not be taken and nothing changed; the caller tries the next pick. The flight stays in the turns with `parked` set.
+  bool park_flight(Flight& f, size_t numbers) {
+    Session* S = find_at(f.rq.h.session_id, f.fac);
+    if (!S || S->slot < 0 || slot_[S->slot] != f.rq.h.session_id) return false;
+    const int s = S->slot, E = (int)S->hist.size();
+    const model::Model::StateInfo info = m_.state_info(S->h);
+    Cmd c{};
+    c.op = kCmdState;
+    c.slot = s;
+    if (info.saved < E) c.ops[c.n_ops++] = {kStSave, S->h, info.saved, E};
+    c.ops[c.n_ops++] = {kStPark, S->h, s, E};
+    issue(c);
+    digest("park");
+    const model::Model::StateInfo now = m_.state_info(S->h);
+    if (!(now.on_disk && now.bytes == 0)) return false;  // the line is as it was
+    if (now.end_pos == E && info.end_pos != E) S->end_lo = S->lo, S->end_clo = S->clo, S->end_w = S->w, S->end_dec_lo = S->dec_lo;
+    S->slot = -1;
+    slot_[s] = 0;
+    f.parked = true, f.t_parked = now_s();
+    ++park_total_;
+    wait_say(f.rq, fe::kWaitParked, "parked on the SSD so that others can finish");  // its row says it waits, parked; nothing ends it
+    std::printf("serve: req %llu parked at %zu tokens: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD%s\n",
+                (unsigned long long)f.rq.h.req_id, f.out.size(), numbers, now.end_pos == E ? "" : " (its end bookmark did not fit: it goes on from an earlier restart point)");
+    return true;
   }
 
   // Session S's history for a run that feeds the flight's next token at pos: the positions before it (one
@@ -3555,6 +3608,7 @@ class Server {
     sf.lossy = model::lossy_on() ? 1 : 0, sf.lossy_want = lossy_want_ ? 1 : 0;
     change_wait_state(t, &sf.change_wait_ms, &sf.change_wait_why);
     sf.moved_numbers_total = m_.moved_numbers_total();
+    sf.park_total = park_total_, sf.park_return_total = park_return_total_;
     {
       const model::Model::HeldKinds hk = m_.held_kinds();
       sf.held_running = hk.all[0], sf.held_idle = hk.all[1], sf.held_with_image = hk.all[2], sf.held_without_image = hk.all[3];
@@ -3921,7 +3975,9 @@ class Server {
     ~FacBusy() { m = old; }
   };
   unsigned fac_busy_ = 0;
-  double ext_since_ = 0, ext_end_last_ = 0;  // when the standstill began; when a request was last ended for it
+  double ext_since_ = 0, ext_end_last_ = 0;  // when the standstill began; when a request was last parked for it
+  int ext_last_ = 0;                         // flights of the last pass that waited for an extension
+  uint64_t park_total_ = 0, park_return_total_ = 0;  // requests parked on the SSD, and parked ones that went on from it (STATS)
   bool ext_noted_ = false;
   int ext_stall_ = 0;  // passes in a row in which every flight waited for an extension (run)
   // Whether a request of `factor` exists anywhere: its window is needed

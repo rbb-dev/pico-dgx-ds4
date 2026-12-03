@@ -2606,6 +2606,86 @@ void add_d417_rows(std::vector<Row>& v) {
   v.push_back({"a conversation on no line that a command names live keeps its pieces through make_room", Rule::kNone, live_named_keeps_pieces, 400, false});
 }
 
+// ---- a standstill parks one request on the SSD (park) ------------------------------------------------------------------------
+
+// A conversation of 100,000 positions on slot 0, its turn saved, the pool full (another conversation holds every other number), a
+// reservation of 40 numbers on its line. `imager`: the imager's way of writing images. The park, then the return; run on a world and on
+// a second one given the same commands, whose digests must be equal.
+struct ParkRun {
+  std::vector<uint64_t> tags;
+  uint64_t digest = 0, wide = 0;
+};
+ParkRun park_sequence(World& w, const std::string& dir, bool imager) {
+  const int E = 100000;
+  w.open_disk(400, dir);
+  if (imager) imager_on(w);
+  w.line(0, 1, E);
+  w.inv("the line");
+  fill_pool(w);
+  w.inv("the pool full");
+  ParkRun r;
+  r.tags = tags_of(w, 1);
+  uint32_t held = 0;
+  for (const Refs& l : w.sess(1).lists)
+    for (const Ref c : l) held += c.is_number();
+  NEED(w.alloc.free() == 0, "premise: no number is free");
+  NEED(w.sess(1).line == 0 && w.sess(1).end_pos < 0 && w.sess(1).end.empty(), "premise: the conversation is on its line and has no end bookmark");
+  NEED(w.core->resv[0] == 40 && w.sess(1).saved == E, "premise: the line's reservation stands and the turn is saved");
+  const uint32_t free0 = w.alloc.free();
+  bool at_end = false, filled = false;
+  const bool ok = w.core->park(1, 0, E, [&](const Nums& e) {
+    filled = !e.empty();
+    for (const uint32_t c : e) w.dev.wrote(c);
+  }, &at_end);
+  w.inv("the park");
+  NEED(ok, "the park answers true: the conversation left the pool");
+  NEED(filled && at_end && w.sess(1).end_pos == E, "the end bookmark was taken at E and filled");
+  NEED(w.sess(1).line < 0 && w.core->line_h[0] == StoreCore::kNoLine, "the line is released");
+  NEED(w.sess(1).in_pool() == 0 && w.sess(1).out(), "nothing of the conversation is left in the pool");
+  NEED(w.alloc.free() == free0 + held, "free rose by the numbers it held (the end bookmark's own went back too)");
+  NEED(w.core->info(1).restart == E, "its restart point is E");
+  // the return: the filler's request ended, the conversation is read back
+  w.core->free_session(-5);
+  w.core->unspill(1);
+  w.inv("the return");
+  NEED(!w.sess(1).out() && w.sess(1).end_pos == E && !w.sess(1).end.empty(), "every piece is back, the end bookmark at E");
+  NEED(w.core->info(1).restart == E, "restart_of = E after the return");
+  NEED(tags_of(w, 1) == r.tags, "every piece came back with its tag");
+  r.digest = w.core->digest(), r.wide = w.core->wide_digest(r.digest);
+  return r;
+}
+
+void park_row(World& w, const std::string& dir, bool imager) {
+  const ParkRun a = park_sequence(w, dir, imager);
+  World b(w.alloc.numbers(), false, w.core->test_rule);
+  const std::string d2 = dir + "-2";
+  mkdir(d2.c_str(), 0700);
+  const ParkRun c = park_sequence(b, d2, imager);
+  NEED(a.digest == c.digest && a.wide == c.wide, "two cores given the same commands have equal digests");
+}
+
+void add_park_rows(std::vector<Row>& v) {
+  v.push_back({"park: on a full pool the end bookmark is taken at E, the line released, nothing left in the pool; the return brings every piece back with its tag, restart point E",
+               Rule::kParkNoRoom, [](World& w, const std::string& d) { park_row(w, d, false); }, 80, false});
+  v.push_back({"park (imager): the same, the images written on the imager's path first", Rule::kParkNoRoom,
+               [](World& w, const std::string& d) { park_row(w, d, true); }, 80, false});
+  v.push_back({"park: no end bookmark can be taken and nothing was given up: not parked, the line and its reservation as they were", Rule::kNone,
+               [](World& w, const std::string& dir) {
+                 w.open_disk(400, dir);
+                 w.core->slot_reserve(0, 40, 0), w.core->slot_attach(0, 1);  // a line that holds no number, so the park has no piece to give up
+                 fill_pool(w);
+                 w.inv("the pool full");
+                 NEED(w.alloc.free() == 0 && w.sess(1).in_pool() == 0, "premise: no number is free, and the conversation holds none");
+                 const uint64_t d0 = w.core->digest();
+                 bool at_end = true;
+                 const bool ok = w.core->park(1, 0, 100000, [](const Nums&) {}, &at_end);
+                 NEED(!ok && !at_end, "nothing parked");
+                 NEED(w.sess(1).line == 0 && w.core->resv[0] == 40, "the line and its reservation are as they were");
+                 NEED(w.core->digest() == d0, "the store is as it was");
+               },
+               80, false});
+}
+
 std::vector<Row> rows() {
   std::vector<Row> v;
   v.push_back({"take and give with refs: a fork shares numbers, freeing it gives back only its own", Rule::kGiveIgnoresRefs,
@@ -3003,6 +3083,7 @@ std::vector<Row> rows() {
   add_imager_rows(v);
   add_d417_rows(v);
   add_held_rows(v);
+  add_park_rows(v);
   return v;
 }
 
@@ -3261,6 +3342,9 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
         core.snap_peek(I("h"), I("pos"));
       } else if (k == "end_take") {
         core.end_take(I("h"), I("pos"));
+      } else if (k == "park") {
+        bool at_end = false;
+        core.park(I("h"), I("slot"), I("E"), [](const Nums&) {}, &at_end);
       } else if (k == "end_get") {
         core.end_get(I("h"));
       } else if (k == "drop") {
@@ -3364,7 +3448,7 @@ bool caught(const Replay& r, uint64_t n) { return (!r.ok && r.failed >= n) || (r
 // split and join have no committed trace yet (their recordings come from the server's GPU tests); the scenarios' replay reaches them
 bool recordable(const char* kind) {
   const std::string k = kind;
-  return k != "evict_step" && k != "evict_piece" && k != "split" && k != "join" && k != "image" && k != "settle";  // image and settle: recorded anew in the imager's first window
+  return k != "evict_step" && k != "evict_piece" && k != "split" && k != "join" && k != "image" && k != "settle" && k != "park";  // image and settle: recorded anew in the imager's first window; park: recorded by the first engine start that parks (the scenarios' replay reaches it)
 }
 
 std::vector<std::string> missing_kinds(const std::vector<st::Trace>& set) {
@@ -3425,6 +3509,12 @@ std::string record_scenario(const std::string& dir, bool with_disk_answers, int 
     }
     c.spill(1);
     c.unspill(1);
+    {  // a park: the conversation on a line again, its end bookmark taken at its end, the line released, every piece on the SSD; then read back
+      bool at_end = false;
+      c.slot_reserve(0, 40, 0), c.slot_attach(0, 1);
+      c.park(1, 0, 100000, [&](const Nums& e) { for (const uint32_t n : e) w.dev.wrote(n); }, &at_end);
+      c.unspill(1);
+    }
     c.drop(2, 30000);
     c.free_session(2);
     c.img_take(5, 500, -1);

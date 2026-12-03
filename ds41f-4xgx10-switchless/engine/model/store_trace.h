@@ -76,7 +76,8 @@ namespace model::store_trace {
   X(split, "h budget", "budget")                                                                                        \
   X(join, "h upto cap J", "upto")                                                                                        \
   X(image, "h budget live", "budget")                                                                                    \
-  X(settle, "upto live", "upto")
+  X(settle, "upto live", "upto")                                                                                        \
+  X(park, "h slot E", "E")
 // The answers the store takes from outside itself, in the names the A lines carry.
 #define STORE_TRACE_ANSWERS(X) X(now) X(disk_open) X(agree_min) X(index_write) X(kept_gen)
 // KINDS-END

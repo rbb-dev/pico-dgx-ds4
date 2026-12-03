@@ -846,6 +846,12 @@ void Model::Impl::state_restore(int h, int pos) {
 void Model::Impl::state_snap_end(int h, int pos) {
   const Nums* e = core->end_take(h, pos);
   if (!e) return;
+  fill_end(*e);
+}
+
+// The current unit's rings and carries (and the draft module's windows) into the end bookmark's numbers `e`.
+void Model::Impl::fill_end(const Nums& e0) {
+  const Nums* e = &e0;
   size_t off = 0;
   for (int L = 0; L < kLayers; ++L, off += kRingBytes) {
     bk_copy(*e, off, ring_kv[L], (size_t)attn::kRing * kHead, true);
@@ -856,6 +862,13 @@ void Model::Impl::state_snap_end(int h, int pos) {
     bk_copy(*e, off + kCarryBytes / 2, reinterpret_cast<uint8_t*>(kvs[k].carry_sc), kCarryBytes / 2, true);
   }
   if (spec) spec_windows(*this, *spec, *e, kEndBytes, -1, 0, true);
+}
+
+// A request's conversation parked on the SSD (StoreCore::park): the unit `slot` holds h at position E; the rings are copied into the
+// end bookmark, the line is released and h goes to the disk tier. Returns whether h left the pool.
+bool Model::Impl::state_park(int h, int slot, int E) {
+  bool at_end = false;
+  return core->park(h, slot, E, [&](const Nums& e) { fill_end(e); }, &at_end);
 }
 
 void Model::Impl::state_restore_end(int h) {
@@ -940,6 +953,7 @@ size_t Model::state_disk_capacity() const { return d_->core->disk_capacity(); }
 size_t Model::state_disk_bytes() const { return d_->core->disk_bytes(); }
 std::string Model::state_disk_path() const { return d_->core->disk_path(); }
 void Model::state_spill(int h) { d_->core->spill(h); }
+bool Model::state_park(int h, int slot, int pos) { return d_->state_park(h, slot, pos); }
 void Model::state_split(int h, int budget) { d_->core->split(h, budget); }
 // The imager. image: queued on the image stream, never waited for; settle: the entries of the commands at or below `upto` are clean and
 // the idle conversations are marked (host bookkeeping, no device call); image_done: this rank's reading of the highest command whose work ended.

@@ -43,7 +43,7 @@ engine nothing while nobody watches.
   session or restored from the disk tier), `computed` how many of them are done. The front-end takes the
   change in `computed` as the prefill rate. A request that reuses the whole prompt sends none.
 - `STATS_REQ` asks for one `STATS`. The front-end sends it once a second while the dashboard has been requested in
-  the last 10 s, and never otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (113), then `n_fields` u64 in this
+  the last 10 s, and never otherwise. `STATS` is `u32 version` (2), `u32 n_fields` (115), then `n_fields` u64 in this
   order. The chunk pool ([engine.md](engine.md#the-chunk-pool); rank 0's counts, every rank's being the same):
   `pool_numbers`, `pool_free`, `pool_held` (named by a conversation's caches or bookmarks), `pool_shared` (named by
   more than one: shared beginnings), `pool_reserved` (kept for the running responses' horizons, not yet held),
@@ -71,7 +71,8 @@ engine nothing while nobody watches.
   each held number in one kind, and with the numbers nothing names they add up to `pool_held`): `held_running` (on the lines of requests
   in flight), `held_idle` (on idle lines), `held_with_image` (of stored conversations, with an image on the SSD), `held_without_image`,
   `held_unwritten` (mapped ahead of a line's saved end, no request in flight on it), `held_bookmarks`, `held_image_rows` and `held_shared`
-  (named more than once, by conversations, bookmarks or image rows) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. A front-end
+  (named more than once, by conversations, bookmarks or image rows), then the standstill's parks: `park_total` (requests parked on the
+  SSD since the start) and `park_return_total` (parked requests that went on) (the order is `frontend/src/protocol.rs`, `EngineStats::fields`). Counters count from the engine's start. A front-end
   reads as many fields as it knows and takes missing ones as 0; within a version fields are only ever appended, and a
   front-end reads only its own version. An `il_share` of 0 means an engine without interleaved prefill.
 - `HELLO`'s `keep_positions` (version 4) is what the engine can keep of conversations: its pool and its disk tier, 5

@@ -935,17 +935,20 @@ free:
   one does. A refused extension puts a request back only when its reservation is used up; until then it runs on with what
   it holds.
 - **When every request that holds memory is waiting to grow** and nothing can be freed (nothing is being imaged, no
-  conversation is coming back, no prompt is being processed), the engine logs `every flight waits for an extension` and, once the
-  standstill has lasted 2 seconds, ends the request with the longest output so far with reason `length`. Both log lines carry the prefix `serve:`, the first
-  with `BUG:` (`serve: BUG: every flight waits for an extension`; the engine ends one request and carries on) and the second
-  `serve: req N ends at T tokens (length): every request that holds memory waits to grow and nothing can be freed`. At most one
-  request ends in 2 seconds; the others get their tokens again at once.
+  conversation is coming back, no prompt is being processed), the engine logs `serve: BUG: every flight waits for an extension` once the
+  standstill has lasted 2 seconds and parks one request on the SSD: the waiting one whose conversation holds the most chunks. Its turn
+  is saved, its conversation goes to the SSD (`serve: req N parked at T tokens: ...`, T the tokens of its reply so far) and the others
+  go on at once. A parked request waits (its row on the dashboard says WAITING; its tip names the wait, parked) and comes back, oldest
+  first, when no request on a line waits to grow and the store holds its whole need (`serve: req N goes on from the SSD at T tokens
+  (parked S s)`, T its prompt and reply); its output is the same as if it had never been parked. When its end bookmark did not fit, the
+  park line says so and the request goes on from an earlier restart point. Nothing is ended: a single waiting request is never parked,
+  and with no SSD tier the requests wait. At most one request is parked in 2 seconds.
 - **A client that left** ends its request wherever it waits (for a line, for its session, to run, or for memory), and a
   cancelled request makes no window and takes no line.
 
-Measured on four GB10, with a store too small for four conversations of about 355K tokens each (second turns reusing their
-whole first turn) to all grow: the engine ended one request with reason `length` within 5 seconds, and the other three
-carried on at once. Tests: `engine/server/tests/reclaim_test.cpp`, `pool_rules_test.cpp`, `resv_test.cpp`, `admit_test.cpp` (host);
+Measured on four GB10, with a store too small for four conversations of about 355K tokens each to grow together (second turns
+reusing their first, 60,000 tokens each): 7 standstills, each of which parked one request on the SSD for 0.6 to 0.8 seconds; every
+reply ended with all its tokens and equal to its run alone, bit for bit; no request was ended. Tests: `engine/server/tests/reclaim_test.cpp`, `pool_rules_test.cpp`, `resv_test.cpp`, `admit_test.cpp` (host);
 `split_test.py --arm imager --event ext` (GPU).
 
 ## Runtime abliteration

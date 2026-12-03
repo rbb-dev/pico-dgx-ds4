@@ -1495,6 +1495,37 @@ void StoreCore::spill(int h) {
                 s.dbytes / 1073741824.0, s.dpool.size / 1073741824.0);
 }
 
+// A request's conversation parked on the SSD (store_core.h park): the order is the one every rank runs alike, on replicated state only.
+bool StoreCore::park(int h, int slot, int E, const std::function<void(const Nums&)>& fill, bool* at_end) {
+  store_trace::Scope sc(store_trace::Kind::park, this);
+  sc.arg("h", h).arg("slot", slot).arg("E", E);
+  *at_end = false;
+  Store& s = store_of();
+  const auto it = s.sess.find(h);
+  if (it == s.sess.end() || !s.has_disk || slot < 0 || slot >= nslots || line_h[unit_of[slot]] != h || it->second.line != unit_of[slot]) return false;
+  if (g.imager) image_all(h);  // what has no image is written on the imager's path; the wait is this command's own, as a spill's is
+  // the line's own reservation is a promise to its request, which is parked: counted, it would stand against every number its pieces give up
+  const int resv0 = resv[slot], resv_img0 = resv_img[slot];
+  slot_reserve(slot, 0, 0);
+  int given = 0;
+  const Nums* e = nullptr;
+  for (;;) {
+    e = end_take_in(s.use(h), h, E);  // the pieces it gave up stay on the disk: the read-back of end_take would bring them in again
+    if (e || rule(TestRule::kParkNoRoom) || !evict_piece(h, h, true)) break;  // no number for it: one of its own latest pieces goes first
+    ++given;
+  }
+  if (e) {
+    fill(*e);
+    *at_end = it->second.end_pos == E;
+  } else if (given == 0) {
+    slot_reserve(slot, resv0, resv_img0);
+    return false;
+  }
+  slot_release(slot);
+  spill(h);
+  return true;
+}
+
 // Session h's pieces on the disk tier back into the pool (after the writes queued so far), each checked against its
 // checksum: cache entries from the first position, then the end bookmark, then window bookmarks from the latest; the
 // images stay. When the pool has no room for a piece, h shrinks to below it; so it does for a piece that comes back different (a
@@ -2684,7 +2715,12 @@ const Nums& StoreCore::snap_get(int h, int pos) {
 const Nums* StoreCore::end_take(int h, int pos) {
   store_trace::Scope sc(store_trace::Kind::end_take, this);
   sc.arg("h", h).arg("pos", pos);
-  Store::Sess& ss = use_blocks(h, 0);  // it reads nothing of the conversation: nothing is joined for it
+  return end_take_in(use_blocks(h, 0), h, pos);  // it reads nothing of the conversation: nothing is joined for it
+}
+
+// The end bookmark's numbers in session `ss`, which the caller has made usable (end_take: use_blocks; a park: the session as it stands,
+// its pieces on the disk tier stay there).
+const Nums* StoreCore::end_take_in(Store::Sess& ss, int h, int pos) {
   for (const uint32_t c : ss.end) store_of().job_of.erase(c);  // written again: a queued image of the old bytes is void
   if (!ss.qend.empty()) qend_drop(ss);  // the split end bookmark it replaces
   if (ss.dend != Pool::kNone) img_drop(ss.dend, end_ibytes()), ss.dend = Pool::kNone;  // written again

@@ -589,6 +589,9 @@ class Model {
   size_t state_disk_bytes() const;  // the file's bytes in spilled sessions
   std::string state_disk_path() const;
   void state_spill(int h);    // session h's state to the disk tier (freed without one: state_evicted)
+  // slot's line holds session h at position pos and nothing runs: its end bookmark is taken at pos (own latest pieces given up for room when
+  // the pool is full), the line released and h spilled (StoreCore::park). False: nothing changed (no end bookmark could be taken)
+  bool state_park(int h, int slot, int pos);
   // and back; `max_numbers` > 0: at most that many numbers are taken (the lists first, then bookmarks): store_core.h unspill
   // `upto` > 0 makes it one unit of a return: the pieces below `upto` only, at most Options::kv_join_pieces of them, and `max_numbers` < 0
   // says the budget is spent (it cuts where the count ended); `upto` 0: the whole conversation in one command.

@@ -157,6 +157,7 @@ class Decoders:
             self.ended[struct.unpack('<Q', p[:8])[0]] = now  # a decoding session's request ended
         if t == TOKENS:
             r, n = struct.unpack('<QI', p[:12])
+            fl = struct.unpack('<I', p[12:16])[0]
             if r in self.last:
                 if self.last[r] is not None:
                     self.gaps.append((now, now - self.last[r]))
@@ -167,6 +168,8 @@ class Decoders:
                 if w.get('first') is None:
                     w['first'] = now
                 w.setdefault('ids', []).extend(struct.unpack('<%dI' % n, p[16:16 + 4 * n]))
+                if fl & 1:  # log probabilities asked: the next n floats
+                    w.setdefault('lp', []).extend(struct.unpack('<%df' % n, p[16 + 4 * n:16 + 8 * n]))
         elif t == DONE:
             r = struct.unpack('<Q', p[:8])[0]
             if r in self.watch:
@@ -988,130 +991,137 @@ def _eol(text, m):
     return text[m.start():e if e >= 0 else len(text)]
 
 
-def ext_others_grown(text, four):
-    """The requests of `four` (the ids) other than the one the `ends at` line names that have a `serve: req N grows:` line after that line; (victim or None, set of them)."""
-    em = EXT_LINE.search(text)
-    if em is None:
-        return None, set()
-    after = text[em.end():]
-    return int(em.group(1)), {int(r) for r in EXT_GROWS.findall(after)} & (set(four) - {int(em.group(1))})
+PARK_LINE = re.compile(r'^serve: req (\d+) parked at (\d+) tokens: every request that holds memory waits to grow; its conversation \((\d+) numbers\) is on the SSD', re.M)
+GOES_ON_LINE = re.compile(r'^serve: req (\d+) goes on from the SSD at (\d+) tokens \(parked ([0-9.]+) s\)', re.M)
 
 
-def ext_counts(text, mode, four):
-    """Row ext's journal checks, in place of row_counts: one standstill is made on purpose, so each of its lines is counted ONCE and read in its place.
-    `text` is the log from the second turns' submit; `four` the ids of the four requests; `mode` b (the engine ends the longest reply) or a (the test cancels one: no `ends at` line).
-    1 the stall line once (either ending) and it is the standstill's; 2 the BUG line once, `(4 flights)`; 3 (b) the `ends at` line once, `(4 requests,`; 4 the order;
-    5 nothing moved between the stall line and the `ends at` line (a: the BUG line): no `grows:` and no `batch of` line; 6 (b) a `grows:` line of each of the other three after the `ends at` line."""
-    sm = list(STALL_LINE.finditer(text))
+def ext_counts(text, four, want_new=None):
+    """Row ext's journal checks, in place of row_counts: one standstill is made on purpose, so each of its lines is read in its place.
+    `text` is the log from the second turns' submit; `four` the ids of the four requests.
+    1 the standstill line (`BUG: every flight waits for an extension (4 flights)`) once at least; 2 NO line `ends at X tokens (length)` (the head's rule, RED there);
+    3 at least one `parked` line and one `goes on from the SSD` line (else the standstill was not reached and the row is void: exit 2 from the caller);
+    4 every parked request goes on: the `goes on` lines name the `parked` lines' requests, each after its own `parked` line; 5 nothing moved between the standstill line and the first `parked` line
+    of the pass: no `grows:` and no `batch of` line."""
     bm = list(EXT_BUG_LINE.finditer(text))
     em = list(EXT_LINE.finditer(text))
-    whole = EXT_STALL_WHOLE.findall(text)
-    n_grows = len(GROWS_LINE.findall(text))
-    print('  ext: journal counts: BUG %d, stall %d, ends %d, grows %d (row ext is inside the standstill rule on purpose)' % (len(bm), len(sm), len(em), n_grows))
-    check(len(sm) == 1 and len(whole) == 1, 'ext: the stall line once, and it is the standstill\'s (%d stall line(s) of either kind, %d the whole standstill line)' % (len(sm), len(whole)))
-    check(len(bm) == 1 and _eol(text, bm[0]).endswith('(4 flights)'), 'ext: the standstill line once over the row (%d, %s)' % (len(bm), '(4 flights)' if bm and _eol(text, bm[0]).endswith('(4 flights)') else 'not `(4 flights)`'))
-    if mode == 'b':
-        check(len(em) == 1 and '(4 requests,' in _eol(text, em[0]), 'ext: one request ended for the standstill (%d, %s)' % (len(em), '(4 requests,' if em and '(4 requests,' in _eol(text, em[0]) else 'not `(4 requests,`'))
-    end = em[0].start() if mode == 'b' and em else (bm[0].start() if bm else -1)
-    order = bool(sm) and bool(bm) and sm[0].start() < bm[0].start() and (mode != 'b' or (bool(em) and bm[0].start() < em[0].start()))
-    check(order, 'ext: the order: the stall line, then the BUG line%s' % (', then the `ends at` line' if mode == 'b' else ''))
-    if sm and end > sm[0].start():
-        seg = text[sm[0].end():end]
+    pm = list(PARK_LINE.finditer(text))
+    gm = list(GOES_ON_LINE.finditer(text))
+    print('  ext: journal counts: BUG %d, ends-at %d, parked %d, goes on %d, grows %d (row ext is inside the standstill rule on purpose)' % (len(bm), len(em), len(pm), len(gm), len(GROWS_LINE.findall(text))))
+    check(len(bm) >= 1 and _eol(text, bm[0]).endswith('(4 flights)'), 'ext: the standstill line at least once, the first over the four flights (%d)' % len(bm))
+    check(len(em) == 0, 'ext: no request is ended for the standstill: 0 lines `ends at X tokens (length)` (%d)' % len(em))
+    need(len(pm) >= 1 and len(gm) >= 1, 'premise: at least one `parked` line and one `goes on from the SSD` line (%d, %d): else the standstill was not reached' % (len(pm), len(gm)))
+    parked_ids = [int(m.group(1)) for m in pm]
+    check(all(int(m.group(1)) in four for m in pm + gm), 'ext: the lines name the four requests')
+    check(all(any(int(g.group(1)) == int(m.group(1)) and g.start() > m.start() for g in gm) for m in pm), 'ext: every parked request goes on from the SSD, after its `parked` line (%s)' % parked_ids)
+    if bm and pm and pm[0].start() > bm[0].start():
+        seg = text[bm[0].end():pm[0].start()]
         g, bt = len(EXT_GROWS.findall(seg)), len(EXT_BATCH.findall(seg))
     else:
         g = bt = -1
-    check(g == 0 and bt == 0, 'ext: nothing moved inside the standstill (%d `grows:` lines and %d `batch of` lines between the stall line and the %s)' % (g, bt, '`ends at` line' if mode == 'b' else 'BUG line'))
-    if mode == 'b':
-        victim, got = ext_others_grown(text, four)
-        want = sorted(set(four) - {victim}) if victim is not None else []
-        check(bool(want) and got == set(want), 'ext: the standstill ends by the engine\'s own lines: a `grows:` line after the `ends at` line of each of the other three (%s of %s)' % (sorted(got), want))
+    check(g == 0 and bt == 0, 'ext: nothing moved inside the standstill (%d `grows:` lines and %d `batch of` lines between the standstill line and the first `parked` line)' % (g, bt))
+    for m in gm:
+        print('    ' + _eol(text, m)[:200])
+    for m in pm:
+        print('    ' + _eol(text, m)[:260])
+
+
+def ext_run(e, T, k, hist, tail, new, n_top=1, session=None):
+    """Request k's second turn alone, as a reference: its history and tail, the seed of the row; returns (ids, logprob bytes, reason). `session`: the
+    reference's own kept first turn, which this turn reuses as phase 2's turns reuse theirs (a cold read of the same prompt is not bit-equal to a
+    reused one: its first token's log-probability already differs); the session is not kept after it."""
+    o = e.run(0x73706ec0 + k if session is None else session, hist + tail, max_new=new, temp=0.8, seed=424200 + k, n_top=n_top, keep=False, stop=())
+    return list(o['ids']), struct.pack('<%df' % len(o['lp']), *o['lp']), o['reason'], o['error']
 
 
 def cmd_ext(a, e, T, log):
-    """Row ext: start `--slots 4 --big-slots 0 --pool-tokens 2251162 --disk-gib 256 --kv-split off --grow-ahead 256` (688 numbers). Phase 1: four kept
-    conversations of P = 355,443 positions one after another (max_new 1); premise read from the fourth's `serve: req N pool:` line. Phase 2: their second turns at once (max_new 60,000);
-    the standstill line waited for up to 720 s. Mode a: the test cancels one; mode b: the engine ends the longest reply (exactly one DONE `length`, its id count the line's M)."""
+    """Row ext (D424: a standstill parks one request on the SSD and continues it; nothing is ended). Start `--slots 4 --big-slots 0 --pool-tokens 2883584 --disk-gib 256
+    --kv-split off --grow-ahead 256 --max-ctx 1048576` (880 numbers, of which the Engram cache takes 1 group and the vision work area 2 at the
+    start, leaving the row's 688 for conversations; the pool is never smaller than one whole conversation of --max-ctx) with
+    DSGB10_LOG_DETAIL=1 (the premise reads `serve: req N pool:`, a detail-log line). ON THE ENGINE'S SOCKET, dsfront stopped: the row needs the exact token ids and the log-probability bits of every
+    reply, which dsfront's HTTP API does not carry.
+    Phase 0 (the references): each of the four second turns ALONE, reusing its own kept first turn as phase 2 reuses phase 1's (then not kept; the prompt is the history of the conversation the phase 1 makes and the
+    same 16 tail tokens; the seed 424200 + k, temperature 0.8, log probabilities on): ids and log-probability bytes recorded. Phase 1: four kept conversations of P = 355,443 positions one after
+    another (max_new 1; their histories must equal phase 0's, else the premise is missed); premise read from the fourth's `serve: req N pool:` line. Phase 2: their second turns at once
+    (max_new --ext-new, the same seeds); the standstill line waited for up to 720 s, then every request to its end. PASS: no `ends at ... (length)` line (RED on the head: the line appears
+    and that request has fewer tokens than asked); at least one `parked` and one `goes on from the SSD` line (else the row is void, exit 2); every request ends with all its tokens;
+    each reply, the parked one's included, equals its alone run bit for bit (ids and log-probabilities). Reported: each park's and return's time (the lines' own seconds)."""
     P = 355443
+    NEW = a.ext_new
     d = Decoders(e, T, 0, 0)
     sids = [0x73706ea0 + k for k in range(4)]
+    tails = [tokens_of(T, 16, 777 + k) for k in range(4)]
+    # phase 0: the four references, each alone (a first turn of one token makes the history the way phase 1 does)
     hist = []
+    refs = []
+    for k in range(4):
+        o1 = e.run(0x73706eb0 + k, tokens_of(T, P, 1000 * k), max_new=1, keep=True, stop=())  # kept: the reference reuses it, as phase 2 does
+        hist.append(tokens_of(T, P, 1000 * k) + list(o1['ids']))
+        t_r = time.time()
+        refs.append(ext_run(e, T, k, hist[k], tails[k], NEW, session=0x73706eb0 + k))
+        print('  reference %d alone: %d tokens in %.0f s, reason %s' % (k, len(refs[k][0]), time.time() - t_r, refs[k][2]))
+        need(refs[k][3] == '' and len(refs[k][0]) == NEW, 'premise: reference %d gave all its %d tokens (%d, error %r)' % (k, NEW, len(refs[k][0]), refs[k][3]))
+    hist1 = []
     for k in range(4):
         rid = d.submit_watch(sids[k], tokens_of(T, P, 1000 * k), 1, keep=True)
+        rid_last = rid
         d.pump(time.time() + 3600, lambda rid=rid: 'done' in d.watch[rid])
-        hist.append(tokens_of(T, P, 1000 * k) + list(d.watch[rid].get('ids', [])))
-    # the engine prints a request's `pool:` line as the request ends, beside its DONE: the fourth line may not be in the log yet
+        hist1.append(tokens_of(T, P, 1000 * k) + list(d.watch[rid].get('ids', [])))
+    need(hist1 == hist, 'premise: the four histories of phase 1 equal the references\' (a first turn of one token is the same cold)')
+    # the engine prints a request's `pool:` line as the request ends, beside its DONE: the fourth's line may not be in the log yet, and the
+    # lines of phase 0's requests are there already: wait for the fourth's own line (the log's `req N` is the request's id)
     t_pl = time.time() + 15
-    while len(POOL_LINE.findall(log.text(0))) < 4 and time.time() < t_pl:
+    while not any(int(m[0]) == rid_last for m in POOL_LINE.findall(log.text(0))) and time.time() < t_pl:
         time.sleep(0.2)
     txt = log.text(0)
-    start_pool = re.findall(r'chunk pool: (\d+) numbers', txt)
-    pls = POOL_LINE.findall(txt)
+    pls = [m for m in POOL_LINE.findall(txt) if int(m[0]) == rid_last]
     tok, target = ext_pool_tokens(P)
     lines_want = 4 * chunks_for(P + 1)
-    print('  c check from the code: the four lines %d (chunks_for(%d) = %d each), the bookmarks 4 x 2 x %d = %d, free 8: %d numbers = --pool-tokens %d; the start says %s' % (
-        lines_want, P + 1, chunks_for(P + 1), snap_count(P), 8 * snap_count(P), target, tok, start_pool[-1:] or 'no pool line'))
-    for ln in re.findall(r'^serve: req \d+ pool: [^\n]*', txt, re.M)[-4:]:
-        print('    ' + ln[:230])
-    ok1 = bool(pls) and int(pls[-1][1]) == target and int(pls[-1][2]) == 0 and int(pls[-1][3]) == lines_want and 4 <= int(pls[-1][4]) <= 20 and not GAVE_BACK.findall(txt)
-    if not ok1:
-        pool_n, free_n = (int(pls[-1][1]), int(pls[-1][4])) if pls else (0, 0)
-        nt, nn = ext_pool_tokens(P, 8)
-        nxt = ((pool_n - free_n + 8) * 16384 + 4) // 5 if pool_n else nt
-        print('  premise (phase 1) missed: pool/stored/lines/free = %s, `gives its` lines %d; for the next start: --pool-tokens %d (pool - free + 8 = %d numbers)' % (
-            pls[-1][1:] if pls else 'no pool line', len(GAVE_BACK.findall(txt)), nxt, pool_n - free_n + 8))
-    need(ok1, 'premise after phase 1: `req 4 pool:` reads %d chunk numbers, stored sessions hold 0, the lines %d, free 4 to 20, no `gives its` line' % (target, lines_want))
+    ok1 = bool(pls) and int(pls[-1][1]) == target and int(pls[-1][2]) == 0 and int(pls[-1][3]) == lines_want and 4 <= int(pls[-1][4]) <= 20
+    need(ok1, 'premise after phase 1: `req 4 pool:` reads %d chunk numbers, stored sessions hold 0, the lines %d, free 4 to 20 (%s)' % (target, lines_want, pls[-1][1:] if pls else 'no pool line'))
     m0 = log.mark()
-    rids = [d.submit_watch(sids[k], hist[k] + tokens_of(T, 16, 777 + k), 60000, keep=True) for k in range(4)]
+    rids = []
+    for k in range(4):
+        rid = e.submit(sids[k], hist[k] + tails[k], max_new=NEW, temp=0.8, seed=424200 + k, n_top=1, keep=True, stop=())[0]
+        d.watch[rid] = {'t0': time.time()}
+        rids.append(rid)
     t0 = time.time()
     d.pump(t0 + 720, lambda: bool(EXT_BUG_LINE.search(log.text(m0))))
     seg = log.text(m0)
-    t_line = time.time()
     adm = re.findall(r'^serve: req \d+ (?:waits[^\n]*|[^\n]*positions need \d+ numbers[^\n]*)', seg, re.M)
     print('  premise output: the four second turns\' admission lines: %d lines' % len(adm))
     for ln in adm[:16]:
         print('    ' + ln[:200])
-    print('  factor lines: %s' % re.findall(r'^serve: req \d+ factor [^\n]*', seg, re.M)[:8])
-    grows = re.findall(r'^serve: req (\d+) grows: its reservation reaches (\d+)', seg, re.M)
-    passed = sorted({int(r_) for r_, v in grows if int(v) > 356160})
-    print('  free after phase 1 %s; %.0f s from the submit to the standstill line; %d `grows:` lines; requests whose reservation passed 356,160: %s' % (
-        pls[-1][4] if pls else '?', t_line - t0, len(grows), passed))
-    need(len(re.findall(r'^serve: req \d+ factor .*reused [1-9]', seg, re.M)) == 4 and all(d.watch[r].get('first') for r in rids), 'premise: four `factor` lines with reused above 0 and four first tokens')
     need(bool(EXT_BUG_LINE.search(seg)), 'premise: the standstill line `BUG: every flight waits for an extension` within 720 s of the submit')
     need(not GAVE_BACK.findall(seg), 'premise: no `gives its` line between the second turns\' submit and the standstill line (%d)' % len(GAVE_BACK.findall(seg)))
-    check(len(EXT_BUG_LINE.findall(seg)) == 1, 'the standstill line once (%d)' % len(EXT_BUG_LINE.findall(seg)))
-    if a.ext_mode == 'a':
-        c1 = rids[0]
-        e.send(CANCEL, struct.pack('<Q', c1))
-        d.pump(time.time() + 1, lambda: 'done' in d.watch[c1])
-        check('done' in d.watch[c1], '(a) the cancelled request\'s DONE within 1 s')
-        mk = {r: len(d.watch[r].get('ids', [])) for r in rids[1:]}
-        d.pump(time.time() + 10, lambda: all(len(d.watch[r].get('ids', [])) > mk[r] for r in rids[1:]))
-        check(all(len(d.watch[r].get('ids', [])) > mk[r] for r in rids[1:]) and 'grows: its reservation reaches' in log.text(m0), '(a) the other three give tokens again within 10 s (`grows:` lines present)')
-    else:
-        d.pump(time.time() + 5, lambda: bool(EXT_LINE.search(log.text(m0))))
-        em = EXT_LINE.search(log.text(m0))
-        check(em is not None, '(b) within 5 s of the standstill line one request ends with the new line (%s)' % (em.group(0)[:80] if em else 'none'))
-        if em:
-            victim, m_tok = int(em.group(1)), int(em.group(2))
-            d.pump(time.time() + 3, lambda: sum('done' in d.watch[r] for r in rids) >= 1)
-            ended = [r for r in rids if 'done' in d.watch[r]]
-            check(len(ended) == 1, '(b) exactly one request has a DONE (%d)' % len(ended))
-            if ended:
-                reason = struct.unpack('<QIIII', d.watch[ended[0]]['frame'][:24])[1]
-                n_ids = len(d.watch[ended[0]].get('ids', []))
-                check(reason == 1 and ended[0] == victim, '(b) the DONE is the line\'s request %d with reason length (reason %d, request %d)' % (victim, reason, ended[0]))
-                check(n_ids == m_tok, '(b) as many ids received as the line\'s %d tokens (%d)' % (m_tok, n_ids))
-            rest = [r for r in rids if r not in ended]
-            mk = {r: len(d.watch[r].get('ids', [])) for r in rest}
-            t_r = time.time()
-            d.pump(t_r + 10, lambda: all(len(d.watch[r].get('ids', [])) > mk[r] for r in rest))
-            check(all(len(d.watch[r].get('ids', [])) > mk[r] for r in rest), '(b) the other %d give tokens again within 10 s (%.1f s)' % (len(rest), time.time() - t_r))
+    # every request to its end: the park and the return are the engine's own
+    d.pump(time.time() + a.ext_wait, lambda: all('done' in d.watch[r] for r in rids))
+    check(all('done' in d.watch[r] for r in rids), 'ext: all four requests end within %d s of the standstill line' % a.ext_wait)
+    for k, r in enumerate(rids):
+        w = d.watch[r]
+        if 'frame' not in w:
+            continue
+        reason = struct.unpack('<QIIII', w['frame'][:24])[1]
+        n_ids = len(w.get('ids', []))
+        check(n_ids == NEW, 'ext: request %d ends with all its %d tokens (%d, DONE reason %d)' % (k, NEW, n_ids, reason))
+        ids_k = list(w.get('ids', []))
+        first = next((i for i, (x, y) in enumerate(zip(ids_k, refs[k][0])) if x != y), None)
+        lp_k = list(w.get('lp', []))
+        lp_ref = struct.unpack('<%df' % (len(refs[k][1]) // 4), refs[k][1]) if refs[k][1] else ()
+        first_lp = next((i for i, (x, y) in enumerate(zip(lp_k, lp_ref)) if struct.pack('<f', x) != struct.pack('<f', y)), None)
+        print('  ext: request %d (req %d): first differing id at reply token %s, first differing log-probability at %s' % (k, r, first, first_lp))
+        if a.ext_dump:
+            with open('%s.%d.json' % (a.ext_dump, k), 'w') as fh:
+                json.dump({'req': r, 'ids': ids_k, 'ref_ids': refs[k][0], 'lp': lp_k, 'ref_lp': list(lp_ref)}, fh)
+        check(ids_k == refs[k][0], 'ext: request %d\'s ids equal its alone run (%s)' % (k, 'equal' if ids_k == refs[k][0] else 'DIFFER'))
+        lp = struct.pack('<%df' % len(w.get('lp', [])), *w.get('lp', []))
+        check(lp == refs[k][1], 'ext: request %d\'s log-probabilities equal its alone run bit for bit (%s)' % (k, 'equal' if lp == refs[k][1] else 'DIFFER'))
     check(d.poll_stats()['image_waits_total'] == 0, 'image_waits_total 0')
-    if a.ext_mode == 'b':
-        # the three others move again only through their `grows:` lines, a moment after the `ends at` line: wait for them before the count
-        d.pump(time.time() + 10, lambda: len(ext_others_grown(log.text(m0), rids)[1]) == 3)
-    ext_counts(log.text(m0), a.ext_mode, rids)
+    st = d.stats
+    print('  STATS park_total %s, park_return_total %s' % (st.get('park_total'), st.get('park_return_total')))
+    check(st.get('park_total', 0) >= 1 and st.get('park_return_total') == st.get('park_total'), 'ext: STATS park_total >= 1 and every park returned (%s, %s)' % (st.get('park_total'), st.get('park_return_total')))
+    ext_counts(log.text(m0), rids, NEW)
     d.finish()
+    print('  the row leaves the engine as it started: no setting was changed, nothing to put back; the four conversations stay kept in the engine')
     return 0
 
 
@@ -1781,8 +1791,10 @@ def main():
     ap.add_argument('--ext-grow-ahead', type=int, default=256, help='ext row: the engine\'s --grow-ahead (the sizing mirrors server/serve.cpp need_clamped)')
     ap.add_argument('--ext-pool-tokens', action='store_true', help='print the --pool-tokens the ext row needs and exit')
     ap.add_argument('--no-owed-time', action='store_true', help='exch on a build without the owed-time rule: allows one more run line')
-    ap.add_argument('--ext-counts', metavar='LOG', help='apply row ext\'s journal checks (mode b) to a recorded log and exit: 1 on a FAIL; the four requests are those of the last four `factor` lines before the stall line')
-    ap.add_argument('--ext-mode', choices=['a', 'b'], default='b', help='ext row: a (the test cancels one request) or b (the engine ends the longest reply by itself)')
+    ap.add_argument('--ext-counts', metavar='LOG', help='apply row ext\'s journal checks to a recorded log and exit: 1 on a FAIL; the four requests are those of the last four `factor` lines before the standstill line')
+    ap.add_argument('--ext-new', type=int, default=60000, help='ext row: tokens each second turn asks for (the alone runs and the four together)')
+    ap.add_argument('--ext-dump', default=None, help='ext row: write each request\'s ids and log-probabilities and its alone run\'s to PREFIX.K.json')
+    ap.add_argument('--ext-wait', type=int, default=7200, help='ext row: seconds from the standstill line to the last DONE (ESTIMATE: 4 x 60,000 tokens at the engine\'s rate plus the parks)')
     ap.add_argument('--ref', help='imager arm: the reference start\'s --out file (the return\'s ids must equal it)')
     ap.add_argument('--interleave-gap-ms', type=float, default=600, help='imager back/exchange rows: the engine\'s own setting (--interleave-gap-ms) a return\'s neighbour gap is judged against')
     ap.add_argument('--filler', type=int, default=131072)
@@ -1806,9 +1818,9 @@ def main():
         sys.exit(0)
     if a.ext_counts:
         txt = open(a.ext_counts, errors='replace').read()
-        sm = STALL_LINE.search(txt)
+        sm = EXT_BUG_LINE.search(txt)
         four = [int(r) for r in REQ_START.findall(txt[:sm.start() if sm else len(txt)])[-4:]]
-        ext_counts(txt, 'b', four)
+        ext_counts(txt, four)
         print('%d check(s) failed' % fails if fails else 'all checks passed')
         sys.exit(1 if fails else 0)
     a.sessions_list = [int(v) for v in str(a.sessions).split(',')]

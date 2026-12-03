@@ -67,6 +67,21 @@ held counts in neither `in_memory` nor `on_disk`.
   flight counts as running, and as idle after it ends; the eight add up to the pool's held chunks, less any chunk nothing names; the
   status and the log line agree).
 
+**A standstill parks a request on the SSD and continues it.** When every request that holds memory waits to grow and nothing can be
+freed, and the standstill has lasted 2 seconds, the waiting request whose conversation holds the most chunks is parked: its turn is
+saved, its pieces are imaged, its end bookmark is taken, its line is let go and its conversation goes to the SSD (`serve: req N parked at
+T tokens: ...`); the others go on at once. It waits as parked (the dashboard's row says WAITING) and comes back, oldest first, when no
+request on a line waited to grow in the last pass and the pool holds its whole need (`serve: req N goes on from the SSD at T tokens
+(parked S s)`). Nothing is ended: a single waiting request is never parked, and with no SSD tier nothing is parked and the requests
+wait. STATS `park_total`, `park_return_total`.
+- Measured: four conversations of about 355K tokens in a store too small for all of them to grow (60,000-token sampled second
+  turns): 7 standstills, each parking one request on the SSD for 0.6 to 0.8 s; every reply whole and equal to its run alone bit for bit
+  (ids and log-probabilities); no request ended.
+- Test: `reclaim_test` (which request is parked; a single waiting request and no SSD tier park nothing; when a parked one may come
+  back), `store_core_test` (a park on a full pool, with and without the imager: the conversation leaves the pool and comes back whole at
+  its end; a park that cannot take its end bookmark and gave nothing up changes nothing), and on four Sparks
+  `split_test.py --arm imager --event ext`.
+
 **What the host keeps, checked at every start.** The engine counts every other user of memory at its cap (its own heap, the
 front-end, the media worker, request frames, the server's token ids), sizes the store from what is left after
 `--pool-free-gib`, and prints the account at every start. It refuses to start when the store could not hold one conversation of
@@ -81,11 +96,9 @@ at its chunks in the store, so every line can grow to the whole context. One ste
 
 **Cache gives way; a running request is never cut.** Everything no running request uses is cache, and it gives way in one order:
 free chunks, then stored conversations least recently used first, then idle lines. A request reserves its prompt and a stretch
-of output, not its whole window. A request that finds no memory waits; if every growing request is stuck for 2 s, the one with
-the longest output ends with reason `length` and the others go on.
+of output, not its whole window. A request that finds no memory waits; if every growing request is stuck for 2 s, the waiting one
+whose conversation holds the most chunks is parked on the SSD and the others go on; it comes back when there is room.
 - Setting: `--grow-ahead` (131,072 tokens of output a reservation covers).
-- Measured: with a store too small for four 355K-token conversations to grow, one ended with `length` within 5 s and the other
-  three went on at once.
 
 **Tenants of the store.** The store lends whole groups of 178 MiB to the engine's other users of memory: the 2M and 4M windows,
 the Engram row cache, the image encoder's work area and the buffers for 16,384-row prompt passes. A loan that fails on any Spark

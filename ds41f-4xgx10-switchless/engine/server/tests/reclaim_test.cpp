@@ -212,9 +212,14 @@ int main() {
     check(!reclaim::ext_standstill(0, 5, 5, false, true, false) && !reclaim::ext_standstill(0, 5, 5, false, false, true), "a join running, or a prompt being read: no standstill");
     check(!reclaim::ext_standstill(0, 0, 0, false, false, false), "no holder at all: no standstill");
     check(reclaim::ext_blocks(0) && reclaim::ext_blocks(-3) && !reclaim::ext_blocks(1) && !reclaim::ext_blocks(500), "red (control: old rules always true): a refused extension blocks only when the reservation is used up");
-    check(reclaim::ext_pick({10, 40, 25, 7}) == 1, "the pick: the waiter with the longest reply");
-    check(reclaim::ext_pick({10, 40, 40, 7}) == 2, "ties go to the last in the rotation");
-    check(reclaim::ext_pick({}) == -1, "none: -1");
+    check(reclaim::park_pick({10, 40, 25, 7}, true) == 1, "red (control: the old rule's pick): the park's pick is the flight whose conversation holds the most numbers");
+    check(reclaim::park_pick({10, 40, 40, 7}, true) == 2, "ties go to the last in the rotation");
+    check(reclaim::park_pick({}, true) == -1, "none: -1");
+    check(reclaim::park_pick({40}, true) == -1, "red (control: the old rule ends the one flight): one flight alone parks nothing");
+    check(reclaim::park_pick({10, 40, 25}, false) == -1, "red (control: the old rule ignores the tier): no disk tier, nothing is parked");
+    check(!reclaim::park_may_resume(1, true), "red (control: old rule: always): a holder that waits to grow keeps the parked flight parked");
+    check(!reclaim::park_may_resume(0, false), "red (control: old rule: always): the pool that cannot hold its need keeps it parked");
+    check(reclaim::park_may_resume(0, true), "no holder waits and the pool holds the need: it comes back");
     check(!reclaim::ext_end_due(1.9, 10) && reclaim::ext_end_due(2.0, 10), "red (control: never under old rules): not before 2 s, then due");
     check(!reclaim::ext_end_due(5, 1.9) && reclaim::ext_end_due(5, 2.0), "at most one every 2 s");
   }

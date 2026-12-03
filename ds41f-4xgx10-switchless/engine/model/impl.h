@@ -628,6 +628,8 @@ struct Model::Impl {
   const std::vector<uint32_t>* state_snap_buf(int h, int pos);
   void state_snap(int h, int pos);
   void state_snap_end(int h, int pos);
+  void fill_end(const std::vector<uint32_t>& e);
+  bool state_park(int h, int slot, int E);
   void state_restore(int h, int pos);
   void state_restore_end(int h);
   void state_snap_spec(int h, int pos);  // the draft module's windows at positions [pos - 128, pos)

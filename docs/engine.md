@@ -152,8 +152,11 @@ is freed on a timer; memory goes back when a consumer asks.
   paused, the pool gives back what is still short, then one command goes out. While a running request holds what the window
   needs, no command is sent: the request waits, retrying when a request ends or crosses and at least once a second.
 - When every request that holds memory waits to grow and nothing can be freed, the engine logs `serve: BUG: every flight waits
-  for an extension` and, once the standstill has lasted 2 seconds, ends the request with the longest output so far with reason
-  `length` (README, [Requests that wait for memory](../README.md#requests-that-wait-for-memory)).
+  for an extension` and, once the standstill has lasted 2 seconds, parks the waiting request whose conversation holds the most chunks
+  (`StoreCore::park`, one command on every rank: its turn saved, its pieces imaged, its end bookmark taken, its line let go, its
+  conversation on the SSD); it comes back, oldest first, when no request on a line waited to grow in the last pass and the pool holds
+  its whole need. A single waiting request is never parked, and with no SSD tier nothing is (README,
+  [Requests that wait for memory](../README.md#requests-that-wait-for-memory)).
 - A client that left: the front-end cancels the request, every queue is swept (waiting for a line, held for its session, let go
   to run) and admission looks first, so a cancelled request makes no window and takes no line.
 - `DSGB10_STORE_CHECK=1` prints the store's digest after each window, state and reservation command; the four ranks' lines

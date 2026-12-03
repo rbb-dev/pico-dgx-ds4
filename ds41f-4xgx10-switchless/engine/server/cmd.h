@@ -72,6 +72,8 @@ enum : int32_t {
                    // the four (mem_watch_view) and prints a line at each new low under the memory kept free; names no session
   kStLossy,        // model::lossy_set(a != 0): the expert re-route on or off on every rank alike; the server issues it between two
                    // commands, requests in flight or not (the dashboard's switch); names no session
+  kStPark,         // state_park(h, a, b): slot a's line holds session h at position b: its end bookmark is taken there, the line released, h spilled
+                   // (names session h: pinned; acts on slot a, which the command's slot names too)
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;

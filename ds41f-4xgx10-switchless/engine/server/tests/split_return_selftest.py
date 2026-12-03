@@ -564,12 +564,16 @@ report('a2n3', 'row_counts(' in cs[cs.index('def cmd_imager('):], 'every row end
 if os.path.exists('/tmp/split_test.earlier11.py'):
     ob11 = open('/tmp/split_test.earlier11.py', errors='replace').read()
     report('a2n3', 'journal_counts' not in ob11 and 'add_decoder' not in ob11, 'control: the file as it was has neither the helper nor the steps (RED)')
-# the standstill and the longest-reply end in run(); the row ext
+# the standstill and the park in run(); the row ext
 rb8 = body_of(src, 'void run()')
-report('ext8', 'reclaim::ext_standstill(' in rb8 and 'reclaim::ext_blocks(left)' in rb8 and 'reclaim::ext_pick(' in rb8 and 'reclaim::ext_end_due(' in rb8 and 'finish(victim, fe::kLength)' in rb8,
-       'run() asks ext_standstill, ext_blocks(left), ext_pick, ext_end_due and ends the pick with finish(victim, fe::kLength)')
-report('ext8', 'ends at %zu tokens (length): every request that holds memory waits to grow and nothing can be freed' in rb8 and 'sleep_for(std::chrono::milliseconds(20))' in rb8 and 'pool_waits > 0 && pfq_.empty()' in rb8,
-       'the new line, and the 20 ms rest after any pool wait that took the pass')
+report('ext8', 'reclaim::ext_standstill(' in rb8 and 'reclaim::ext_blocks(left)' in rb8 and 'reclaim::park_pick(' in rb8 and 'reclaim::ext_end_due(' in rb8 and 'park_flight(' in rb8 and 'reclaim::park_may_resume(' in rb8
+       and 'reclaim::ext_pick(' not in rb8 and 'finish(victim, fe::kLength)' not in rb8,
+       'run() asks ext_standstill, ext_blocks(left), ext_end_due, park_pick, parks the pick with park_flight and lets a parked flight back by park_may_resume; no ext_pick and no finish(victim, fe::kLength) is left')
+rb8p = body_of(src, 'bool park_flight(')
+report('ext8', 'kStPark' in rb8p and 'kStSave' in rb8p and 'parked at %zu tokens: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD' in rb8p and 'slot_[s] = 0' in rb8p,
+       'park_flight saves the turn, issues kStPark, lets the slot go and says the `parked` line')
+report('ext8', 'goes on from the SSD at %zu tokens (parked %.1f s)' in rb8 and 'sleep_for(std::chrono::milliseconds(20))' in rb8 and 'pool_waits > 0 && pfq_.empty()' in rb8,
+       'the `goes on from the SSD` line, and the 20 ms rest after any pool wait that took the pass')
 report('ext8', "def cmd_ext(" in open(FILE, errors='replace').read() and "'ext'" in open(FILE, errors='replace').read(), 'split_test.py has the row ext')
 if os.path.exists('/tmp/split_test.earlier12.py'):
     report('ext8', 'cmd_ext' not in open('/tmp/split_test.earlier12.py', errors='replace').read(), 'control: the file as it was has no row ext (RED)')
@@ -623,7 +627,7 @@ report('extsize2', (tk2, tg2) == (2251162, 688) and (2251161 * 5 + 16383) // 163
 report('extsize2', 355460 % 1024 == 132 and (355460 // 1024 + 1) * 1024 == 356352, '355,460 % 1024 = 132 and the next multiple is 356,352')
 cx = open(FILE, errors='replace').read()
 cx = cx[cx.index('def cmd_ext('):cx.index('def cmd_imager(')]
-report('extsize2', all(x in cx for x in ('P = 355443', '60000', 'd.pump(t0 + 720', 'premise after phase 1', 'for the next start: --pool-tokens', 'reason == 1', 'as many ids received')) and 'same turn' not in cx, 'cmd_ext: P 355,443, max_new 60,000, 720 s, the phase-1 premise from `req 4 pool:` with the next --pool-tokens, reason length and the id count; the ids-equal-alone line is retired')
+report('extsize2', all(x in cx for x in ('P = 355443', 'a.ext_new', 'd.pump(t0 + 720', 'premise after phase 1', 'bit for bit', 'refs[k]', 'ext_run(e, T, k')) and 'ext_others_grown' not in cx, 'cmd_ext: P 355,443, max_new --ext-new (60,000), 720 s, the phase-1 premise from `req 4 pool:`, the four alone runs as references and the bit-for-bit comparison; the ended-request checks are gone')
 pl = imager_mod.POOL_LINE.findall('serve: req 4 pool: 688 chunk numbers; stored sessions hold 0 (0.0 MiB), the lines 440 with their reservations, 8 free and unreserved\n')
 report('extsize2', pl == [('4', '688', '0', '440', '8')], 'POOL_LINE reads `req 4 pool:` (688, stored 0, lines 440, free 8): %s' % pl)
 # the engine prints a request's `pool:` line as it ends, beside its DONE: the premise waits for the fourth line before it judges
@@ -636,23 +640,23 @@ report('extwait', ext_waits_for_four(open(FILE, errors='replace').read()), 'cmd_
 _run = os.path.join(os.path.dirname(os.path.abspath(FILE)), 'split_test.py.earlier')
 if os.path.exists(_run):
     report('extwait', not ext_waits_for_four(open(_run, errors='replace').read()), 'control: the earlier version reads the premise at once (RED)')
-# row ext's journal checks: the engine's lines of one standstill (as a recorded run printed them), each count once and read in its place
-STALL_W = 'serve: every request in flight waits for the pool (4 paused, 0 waiting for a slot): nothing can be imaged: they wait for a request to end'
+# row ext's journal checks: the engine's lines of one standstill with a park, each count read in its place
 BUG_W = 'serve: BUG: every flight waits for an extension (4 flights)'
 ENDS_W = 'serve: req 8 ends at 8858 tokens (length): every request that holds memory waits to grow and nothing can be freed (4 requests, 688 numbers in the pool)'
+PARK_W = 'serve: req 8 parked at 8858 tokens: every request that holds memory waits to grow; its conversation (110 numbers) is on the SSD'
+GOES_W = 'serve: req 8 goes on from the SSD at 8858 tokens (parked 41.3 s)'
 GR = 'serve: req %d grows: its reservation reaches 356230 positions (was 355973)'
-EXT_GOOD = '\n'.join([STALL_W, BUG_W, ENDS_W, 'store-check: rank 0 state command (8 ops, first 9) digest 7ad07aa41c6ff0a9',
-                     GR % 6, 'store-check: rank 0 state command (1 ops, first 14) digest b8c8231f553854e2', GR % 5, GR % 7, 'spill: 6.8 MiB to staging']) + '\n'
+EXT_GOOD = '\n'.join([BUG_W, PARK_W, GR % 6, 'store-check: rank 0 state command (2 ops, first 1) digest 7ad07aa41c6ff0a9', GR % 5, GOES_W, GR % 8]) + '\n'
 
 
-def ext_run(text, mode='b', four=(5, 6, 7, 8)):
+def ext_run(text, four=(5, 6, 7, 8)):
     """(checks failed, printed text) of ext_counts over `text`; a build without ext_counts fails."""
     if not hasattr(SPLIT, 'ext_counts'):
         return 99, 'no ext_counts'
     f0 = SPLIT.fails
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        SPLIT.ext_counts(text, mode, four)
+        SPLIT.ext_counts(text, four)
     n = SPLIT.fails - f0
     SPLIT.fails = f0
     return n, buf.getvalue()
@@ -661,38 +665,27 @@ def ext_run(text, mode='b', four=(5, 6, 7, 8)):
 import contextlib
 import io
 n, out = ext_run(EXT_GOOD)
-report('extcounts', n == 0 and out.count('  ok:') == 6, 'the standstill as recorded (stall, BUG, ends, then the grows of 6, 5, 7): six ok, none FAIL (%d failed)' % n)
+report('extcounts', n == 0 and out.count('  ok:') == 6, 'the standstill with a park as the engine prints it (BUG, parked, grows of 6 and 5, goes on): six ok, none FAIL (%d failed)' % n)
 EXT_CASES = [
-    ('a second BUG line', EXT_GOOD.replace(BUG_W + '\n', BUG_W + '\n' + BUG_W + '\n')),
-    ('the stall line ending `the imager makes room`', EXT_GOOD.replace('nothing can be imaged: they wait for a request to end', 'the imager makes room')),
-    ('a `grows:` line between the stall line and the `ends at` line', EXT_GOOD.replace(BUG_W + '\n', GR % 6 + '\n' + BUG_W + '\n')),
-    ('a `batch of` line between the stall line and the `ends at` line', EXT_GOOD.replace(BUG_W + '\n', 'serve: batch of 16 steps\n' + BUG_W + '\n')),
-    ('no stall line', EXT_GOOD.replace(STALL_W + '\n', '')),
-    ('a second `ends at` line', EXT_GOOD.replace(ENDS_W + '\n', ENDS_W + '\n' + ENDS_W + '\n')),
-    ('no `grows:` line of request 5 after the end', EXT_GOOD.replace(GR % 5 + '\n', '')),
-    ('the BUG line after the `ends at` line', EXT_GOOD.replace(BUG_W + '\n' + ENDS_W + '\n', ENDS_W + '\n' + BUG_W + '\n')),
+    ('the head\'s `ends at X tokens (length)` line', EXT_GOOD.replace(PARK_W + '\n', ENDS_W + '\n' + PARK_W + '\n')),
+    ('a `grows:` line between the standstill line and the `parked` line', EXT_GOOD.replace(BUG_W + '\n', BUG_W + '\n' + GR % 6 + '\n')),
+    ('a `batch of` line between the standstill line and the `parked` line', EXT_GOOD.replace(BUG_W + '\n', BUG_W + '\nserve: batch of 16 steps\n')),
+    ('a request parked and never gone on', EXT_GOOD.replace(PARK_W + '\n', PARK_W + '\n' + PARK_W.replace('req 8', 'req 7') + '\n')),
+    ('a `goes on` line before its `parked` line', EXT_GOOD.replace(PARK_W + '\n', '').replace(GOES_W + '\n', GOES_W + '\n' + PARK_W + '\n')),
+    ('no standstill line', EXT_GOOD.replace(BUG_W + '\n', '')),
 ]
 for what, txt in EXT_CASES:
     n, out = ext_run(txt)
     report('extcounts', n >= 1 and 'FAIL' in out, 'RED: %s fails (%d check(s))' % (what, n))
-n, out = ext_run(EXT_GOOD.replace(ENDS_W + '\n', '').replace(GR % 5 + '\n', ''), 'a')
-report('extcounts', n == 0, 'mode a needs no `ends at` line and no grows after it: checks 1, 2, 4, 5 only (%d failed)' % n)
-# the RED by record: row_counts, the helper row ext used, on the same text fails twice (the two FAIL lines of a recorded run)
-f0 = SPLIT.fails
-with contextlib.redirect_stdout(io.StringIO()):
-    SPLIT.row_counts(EXT_GOOD, 'ext')
-n_rc = SPLIT.fails - f0
-SPLIT.fails = f0
-report('extcounts', n_rc == 2, 'row_counts on the same text fails twice (the BUG line 1, the stall line 1): %d' % n_rc)
+try:
+    ext_run(EXT_GOOD.replace(PARK_W + '\n', '').replace(GOES_W + '\n', ''))
+    report('extcounts', False, 'RED: no `parked` and no `goes on` line must say the premise was not reached')
+except Exception as x:
+    report('extcounts', type(x).__name__ == 'NotReached', 'a journal with no `parked` and no `goes on` line: the premise is not reached (exit 2), not a pass (%s)' % type(x).__name__)
 cxs = open(FILE, errors='replace').read()
 cxs = cxs[cxs.index('def cmd_ext('):cxs.index('def cmd_imager(')]
-report('extcounts', 'ext_counts(log.text(m0), a.ext_mode, rids)' in cxs and "row_counts(log.text(m0), 'ext')" not in cxs, 'cmd_ext ends with ext_counts, not row_counts')
+report('extcounts', 'ext_counts(log.text(m0), rids, NEW)' in cxs and "row_counts(log.text(m0), 'ext')" not in cxs, 'cmd_ext ends with ext_counts, not row_counts')
 report('extcounts', hasattr(SPLIT, 'ext_counts') and "'--ext-counts'" in open(FILE, errors='replace').read(), 'split_test.py has ext_counts and the --ext-counts option')
 report('extcounts', "row_counts(log.text(mk), a.event)" in open(FILE, errors='replace').read(), 'row_counts stays for every other row')
-_before = os.path.join(os.path.dirname(os.path.abspath(FILE)), 'split_test.py.before-extc')
-if os.path.exists(_before):
-    bs = open(_before, errors='replace').read()
-    bx = bs[bs.index('def cmd_ext('):bs.index('def cmd_imager(')]
-    report('extcounts', 'def ext_counts(' not in bs and "'--ext-counts'" not in bs and "row_counts(log.text(m0), 'ext')" in bx, 'control: the file as it was has no ext_counts and no --ext-counts, and row ext ends with row_counts (RED)')
 print('FAILED' if fails else 'all passed')
 sys.exit(1 if fails else 0)

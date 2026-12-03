@@ -188,7 +188,7 @@ enum WaitKind : uint32_t {
   kWaitWindow = 1,  // the memory of a longer window cannot be made yet
   kWaitPool = 2,    // the chunk pool has no numbers for its start, its reservation's growth or its return
   kWaitSlot = 3,    // no line to be had
-  kWaitParked = 4,  // reserved: a request parked on the SSD for room
+  kWaitParked = 4,  // a request parked on the SSD so that others can finish (a standstill)
 };
 struct Wait {
   uint64_t req_id;
@@ -231,7 +231,7 @@ struct Config {
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 113;
+constexpr uint32_t kStatsFields = 115;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -351,6 +351,9 @@ struct StatsFrame {
   uint64_t held_bookmarks;       // window and end bookmarks
   uint64_t held_image_rows;      // the running requests' image rows
   uint64_t held_shared;          // named by more than one conversation, bookmark or row
+  // a standstill parks a request on the SSD and continues it
+  uint64_t park_total;           // requests parked since the start
+  uint64_t park_return_total;    // parked requests that went on from the SSD
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -392,7 +395,8 @@ static_assert(offsetof(StatsFrame, copy_failing_requests_total) == 8 + 8 * 99);
 static_assert(offsetof(StatsFrame, lossy) == 8 + 8 * 100);
 static_assert(offsetof(StatsFrame, change_wait_ms) == 8 + 8 * 102);
 static_assert(offsetof(StatsFrame, held_running) == 8 + 8 * 105);  // the held numbers by kind are fields 106 to 113
-static_assert(offsetof(StatsFrame, held_shared) + sizeof(StatsFrame::held_shared) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, park_total) == 8 + 8 * 113);
+static_assert(offsetof(StatsFrame, park_return_total) + sizeof(StatsFrame::park_return_total) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);

@@ -201,6 +201,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStJoin: m.state_join(o.h, o.a, o.b); break;
     case kStLast: break;  // apply_ops passed its session as the evict-last list
     case kStMemWatch: mem_watch_run(m.rank()); break;
+    case kStPark: m.state_park(o.h, o.a, o.b); break;
     case kStLossy:
       model::lossy_set(o.a != 0);
       std::printf("rank %d: the expert re-route %s (lossy; applied between steps)\n", m.rank(), o.a ? "on" : "off");

@@ -374,6 +374,7 @@ class StoreCore {
     kHeldSharedByFirst,   // held_kinds counts a shared number by its first name's kind
     kHeldZoneIgnored,     // held_kinds counts the zone's numbers as the whole pool's
     kPartlyAsDisk,        // pool_stats counts a conversation with pieces on the SSD and numbers held as on the SSD
+    kParkNoRoom,          // a park gives no piece of its own up to make room for the end bookmark
   };
 #ifdef STORE_CORE_TEST_RULES
   TestRule test_rule = TestRule::kNone;
@@ -523,12 +524,20 @@ class StoreCore {
   const Nums& snap_get(int h, int pos);
   const Nums* snap_peek(int h, int pos);         // the bookmark's numbers, null when none or only on the disk tier
   const Nums* end_take(int h, int pos);          // the end bookmark's numbers to fill; null: none taken
+  const Nums* end_take_in(Store::Sess& ss, int h, int pos);
   const Nums& end_get(int h);
   void drop(int h, int from);
   void drop_snap(int h, int pos);
   void free_session(int h);
   void copy_snaps(int src, int dst, int upto);
   void spill(int h);
+  // A request parked on the SSD: slot's line holds h at position E, and nothing runs. Every piece of h gets its image, then the end bookmark
+  // is taken at E (`fill` copies the unit's rings and carries into its numbers); a standstill has no free number for it, so h's own
+  // latest pieces are given up, one at a time, until it is taken. Then the line is released and h goes to the disk tier whole. True: h left
+  // the pool (its restart point is E when `*at_end`). False: nothing was given up and no end bookmark could be taken, the line is as it was.
+  // If pieces were given up and the bookmark still did not fit, the line goes too (its rows would name numbers that are free now): true,
+  // and `*at_end` is false: it comes back from the latest bookmark below E.
+  bool park(int h, int slot, int E, const std::function<void(const Nums&)>& fill, bool* at_end);
   // `cap` > 0: the numbers this read-back may take (the lists first, in position order, then bookmarks while the count lasts;
   // at the cap it stops as it does when the pool has no room: the newest restart point that is whole). 0: no limit. kSpent: nothing
   // is left to take (the server's last command of a budget that ran out while pieces were still on the disk): it cuts as the cap did.

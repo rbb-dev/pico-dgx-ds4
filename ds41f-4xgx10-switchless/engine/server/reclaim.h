@@ -38,7 +38,7 @@ inline bool ext_standstill(int taken, int holders, int holders_ext, bool imager_
   return taken == 0 && holders > 0 && holders_ext == holders && !imager_work && !join_active && !reading;
 #endif
 }
-// The owner's (b) ("end the longest response"), part (i): a refused extension puts a flight back only when its reservation is used up (`left` = positions left of it); else it runs on with what it holds
+// A refused extension, part (i): a refused extension puts a flight back only when its reservation is used up (`left` = positions left of it); else it runs on with what it holds
 // (both decode paths already end a run at the reservation). PICO_OLD_RULES: always.
 inline bool ext_blocks(int left) {
 #ifdef PICO_OLD_RULES
@@ -48,14 +48,43 @@ inline bool ext_blocks(int left) {
   return left < 1;
 #endif
 }
-// Part (ii): the waiter with the longest response (`outs` in rotation order); ties go to the last in the rotation; -1: none.
+#ifdef PICO_OLD_RULES
+// The rule before the park: the waiter with the longest response (`outs` in rotation order); ties go to the last in the rotation; -1: none.
 inline int ext_pick(const std::vector<int>& outs) {
   int best = -1;
   for (int i = 0; i < (int)outs.size(); ++i)
     if (best < 0 || outs[i] >= outs[best]) best = i;
   return best;
 }
-// Whether the standstill that has held for `held_s` ends a request now: it has held 2 s and none was ended in the last 2 s. (PICO_OLD_RULES: never.)
+#endif
+// The standstill's pick: the flight whose conversation holds the most numbers (`held` in rotation order, the flights that wait for an
+// extension); ties go to the last in the rotation; -1: none. A request alone, or no disk tier, parks nothing: one flight alone has
+// nobody to leave room for, and without a disk tier there is nowhere to put it. PICO_OLD_RULES: the rule before the park, the
+// largest of them whatever the count of flights and the tier.
+inline int park_pick(const std::vector<int>& held, bool disk_tier) {
+#ifdef PICO_OLD_RULES
+  (void)disk_tier;
+  return ext_pick(held);
+#else
+  if (!disk_tier || held.size() < 2) return -1;
+  int best = -1;
+  for (int i = 0; i < (int)held.size(); ++i)
+    if (best < 0 || held[i] >= held[best]) best = i;
+  return best;
+#endif
+}
+// Whether a parked flight may come back now: no flight that holds a line waited for an extension in the last pass (`ext_waiters`), and the
+// pool can hold the flight's whole need (`pool_holds`, the count admission uses). Without this a parked request would take back
+// its own freed numbers in the next pass and the standstill would return. PICO_OLD_RULES: always.
+inline bool park_may_resume(int ext_waiters, bool pool_holds) {
+#ifdef PICO_OLD_RULES
+  (void)ext_waiters, (void)pool_holds;
+  return true;
+#else
+  return ext_waiters == 0 && pool_holds;
+#endif
+}
+// Whether the standstill that has held for `held_s` parks a request now: it has held 2 s and none was parked in the last 2 s. (PICO_OLD_RULES: never.)
 inline bool ext_end_due(double held_s, double since_last_end_s) {
 #ifdef PICO_OLD_RULES
   (void)held_s, (void)since_last_end_s;
