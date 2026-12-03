@@ -90,7 +90,7 @@ contexts to 4M tokens, images and video, and one page to watch and tune it. Each
 - **The network, reproducible.** The switch's configuration and each Spark's flow control at boot, with the tests that show
   no drops under load ([`NETWORK.md`](NETWORK.md)).
 
-![The dashboard while 16 users run the coding bench with the lossy re-route switched on: DECODE 523 tok/s with 16 of 32 lines decoding, LOSSY RE-ROUTE on ("Faster, not bit-exact") in the header, the engine tiles with MAX CONTEXT 4M and its "Allow 4M context" box, the DECODE, PREFILL and CACHE charts, NODE HEALTH with each Spark's memory, temperatures, fans, GPU clock and rails, the ENGINE SETTINGS and the COOLING AND CLOCK boxes](assets/dashboard.jpg)
+![The dashboard over about three minutes of real use, shown at the speed it happened, one frame each time the page redraws: coding agents (Claude Code, and a Kilo Code turn on a 950K-token conversation found in the cache), a note-taking agent and a monitoring agent sharing the lines; the DECODE and PREFILL rates, the engine tiles, every line with its phase and progress, the decode, prefill and cache charts, NODE HEALTH with each Spark's memory, temperatures, fans, GPU clock and rails, and the settings that change while serving](assets/dashboard.gif)
 
 ## At a glance
 
