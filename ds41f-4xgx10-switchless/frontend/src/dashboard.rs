@@ -1773,6 +1773,31 @@ mod tests {
     }
 
     #[test]
+    fn a_count_shows_two_decimals_and_moves_to_the_next_unit_at_100() {
+        // a count of things (tokens generated, Engram rows, conversations): 0-99 as it is, then two decimals with K, M, B, T in
+        // thousands and never three digits before the point (100 is 0.10 K, 150 million 0.15 B); token positions keep posFmt
+        let src = format!(
+            "const whole = new Intl.NumberFormat('en-AU', {{ maximumFractionDigits: 0 }}); const one = new Intl.NumberFormat('en-AU', {{ minimumFractionDigits: 1, maximumFractionDigits: 1 }});\n{}\nconsole.log(JSON.stringify([0, 42, 99, 100, 999, 1500, 99994, 99999, 15.1e6, 150e6, 1395.9e6, 99994e6, 120e9, -1, NaN].map(countFmt)));",
+            page_function("countFmt")
+        );
+        let Some(out) = node(&src) else { eprintln!("no node here"); return };
+        assert_eq!(
+            out,
+            r#"[["0",""],["42",""],["99",""],["0.10","K"],["1.00","K"],["1.50","K"],["99.99","K"],["0.10","M"],["15.10","M"],["0.15","B"],["1.40","B"],["99.99","B"],["0.12","T"],["-",""],["-",""]]"#
+        );
+    }
+
+    #[test]
+    fn a_count_in_a_tiles_text_is_its_number_and_unit() {
+        let src = format!("{}\n{}\nconsole.log(JSON.stringify([7, 1083, 1466758145, -1].map(countText)));", page_function("countFmt"), page_function("countText"));
+        let Some(out) = node(&src) else { eprintln!("no node here"); return };
+        assert_eq!(out, r#"["7","1.08 K","1.47 B","-"]"#);
+        let page = include_str!("dashboard.html");
+        assert!(page.contains("`${countText(e.lookups)} rows since start${going}`"), "the Engram rows are a count, not token positions");
+        assert!(page.contains("`${countText(cv.on_disk)} saved to SSD`"));
+    }
+
+    #[test]
     fn the_pool_tiles_parts_add_up_to_its_value_and_the_images_are_not_counted_twice() {
         // `held` is every taken chunk, the images' rows among them: 500 taken (of which 40 images) + 300 free = 800, not 840
         let src = format!("{}\nconsole.log(JSON.stringify(poolParts({{held: 500, free: 300, image_numbers: 40, numbers: 800}})));", page_function("poolParts"));
@@ -1918,7 +1943,7 @@ mod tests {
         let page = include_str!("dashboard.html");
         // ENGRAM CACHE: the value is the last minute's hit rate, the size is in the tip only; SSD CACHE: held GiB, the size in the tip only
         assert!(page.contains("t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %'"));
-        assert!(page.contains("since start: ${posFmt(Number(e.lookups))} rows${going}"));
+        assert!(page.contains("`${countText(e.lookups)} rows since start${going}`"));
         // every top-strip qualifier is short enough for one line at 1920 px (dash-tiles.mjs measures it with worst-case values)
         for t in ["no lookups, last minute", "lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(3)])", "memory ${one.format(sh.memory)} · SSD ${one.format(sh.ssd)}"] { assert!(page.contains(t), "{t}"); }
         assert!(!page.contains("t.set(whole.format(Number(e.size_mib))"));
@@ -2533,7 +2558,7 @@ mod tests {
     #[test]
     fn the_conversations_tile_says_saved_and_the_tokens_lists_are_in_its_hover() {
         let page = include_str!("dashboard.html");
-        assert!(page.contains("`${whole.format(Number(cv.on_disk))} saved to SSD`"));
+        assert!(page.contains("`${countText(cv.on_disk)} saved to SSD`"));
         assert!(page.contains("each Spark keeps its quarter"));
         assert!(page.contains("a returning conversation takes it back at once, with no read"));
         assert!(page.contains("A conversation counts as saved from its first saved piece."));

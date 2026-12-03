@@ -487,6 +487,11 @@ something), and DARK, the earlier board; the switch sits beside SIGN OUT and the
 and IBM Plex Mono, by IBM Corp.; SIL Open Font License 1.1) are served by dsfront itself, so the page asks no other site for anything. The switch past
 1M sits in the header beside LOSSY RE-ROUTE.
 
+**Counts keep their width.** A count of things (tokens generated, Engram rows looked up, conversations saved to the SSD) shows
+0 to 99 as it is, then two decimals with K, M, B or T in thousands, never three digits before the point (100 is 0.10 K), so a
+tile does not grow as its count does; token positions keep their binary K and M (4M is 4,194,304 tokens). The Engram rows were
+shown in binary M before, 4.9 % below the count.
+
 ## Serving and operating
 
 **Loop Repair.** A repetition loop the front-end's guard finds in the reasoning ends the reasoning, not the reply: the engine's job

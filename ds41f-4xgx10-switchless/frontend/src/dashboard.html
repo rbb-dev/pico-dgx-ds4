@@ -446,18 +446,29 @@ function svg(tag, attrs) {
   return el;
 }
 function clear(el) { el.replaceChildren(); return el; }
-// ---- formatting: whole numbers with thousands separators; a count of tokens past 1,024 is binary with one decimal (K = 1,024, M = 1,048,576:
-// 128K, 24.4M; a whole value drops the ".0": 4M), never "6.5k" and never a decimal K or M
+// ---- formatting: whole numbers with thousands separators; token positions past 1,024 are binary with one decimal (K = 1,024, M = 1,048,576:
+// 128K, 24.4M; a whole value drops the ".0": 4M), never "6.5k" and never a decimal K or M; a count of things is countFmt's
 const whole = new Intl.NumberFormat('en-AU', { maximumFractionDigits: 0 });
 const one = new Intl.NumberFormat('en-AU', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const two = new Intl.NumberFormat('en-AU', { minimumSignificantDigits: 2, maximumSignificantDigits: 2 });
 const loose = new Intl.NumberFormat('en-AU', { maximumFractionDigits: 3 });
 
+// a count of things (tokens generated, rows looked up, conversations) is decimal: 0-99 as it is, then two decimals with K, M, B, T
+// (thousands), never three digits before the point, so its width stays put as it grows: 100 is 0.10 K, 150 million 0.15 B. The
+// shown value and the move to the next unit use the same rounding, so 99.995 never shows as 100.00
 function countFmt(v) {
-  let x = Number(v), i = 0;
-  if (!Number.isFinite(x) || x < 0) return ['-', ''];
-  while (x >= 999.95 && i < 4) x /= 1000, ++i;
-  return [i ? one.format(x) : whole.format(x), ['', 'K', 'M', 'B', 'T'][i]];
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return ['-', ''];
+  if (Math.round(n) < 100) return [String(Math.round(n)), ''];
+  const units = ['K', 'M', 'B', 'T'];
+  let x = n / 1000, i = 0;
+  while (Math.round(x * 100) >= 10000 && i < units.length - 1) x /= 1000, ++i;
+  return [(Math.round(x * 100) / 100).toFixed(2), units[i]];
+}
+// the same count inside a tile's text: "1.08 K", "7"
+function countText(v) {
+  const [n, u] = countFmt(v);
+  return u ? `${n} ${u}` : n;
 }
 const dayTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const hm = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -1145,7 +1156,7 @@ function sessionsTiles() {
       cap.set(posFmt(Number(ss.usable_window)), 'tokens', '');
       const m = st.memory, nf = m ? Number(m.ids_file_sessions) : 0, ghosts = Number(sp.ghost_numbers) || 0;
       const lists = !m ? '' : ` Their token lists take ${one.format(Number(m.ids_host_bytes) / 2 ** 20)} MiB in the server on Spark 1` + (nf > 1 ? `; ${whole.format(nf)} conversations' token lists are in files` : nf === 1 ? '; one conversation\'s token list is in a file' : '') + '.';
-      ctx.set(whole.format(kept), 'in memory', `${whole.format(Number(cv.on_disk))} saved to SSD`,
+      ctx.set(whole.format(kept), 'in memory', `${countText(cv.on_disk)} saved to SSD`,
         `${pl(kept, 'conversation')} ${kept === 1 ? 'holds its' : 'hold their'} cache in the pool: running, or waiting for their next turn (${whole.format(Number(cv.on_lines))} on a line now). ` +
         `${pl(cv.on_disk, 'idle conversation')} ${Number(cv.on_disk) === 1 ? 'is' : 'are'} saved on the SSDs (each Spark keeps its quarter) and ${Number(cv.on_disk) === 1 ? 'its' : 'their'} memory is free for others; until it is reused, ${gib(SPARKS * ghosts * nb)} GiB of it still holds ${Number(cv.on_disk) === 1 ? 'its' : 'their'} cache, and a returning conversation takes it back at once, with no read. ` +
         `A conversation counts as saved from its first saved piece.${lists}`);
@@ -1170,7 +1181,7 @@ function engramTile() {
       const going = Number(e.pending_mib) > 0 ? ` · changing to ${whole.format(Number(e.pending_mib))} MiB` : '';
       const failed = Number(e.lend_failed);
       t.qual.classList.toggle('warn', failed > 0);
-      t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %', e.hit_rate_1m == null ? '' : 'hit, 1 min', e.hit_rate_1m == null ? `no lookups, last minute${going}` : `since start: ${posFmt(Number(e.lookups))} rows${going}`,
+      t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %', e.hit_rate_1m == null ? '' : 'hit, 1 min', e.hit_rate_1m == null ? `no lookups, last minute${going}` : `${countText(e.lookups)} rows since start${going}`,
         `The cache's rows take ${whole.format(Number(e.size_mib))} MiB on each Spark; it borrows ${pl(e.groups, 'group')} of the pool${groupDef} (see LENT OUT). ${rate[0].toUpperCase() + rate.slice(1)}. ` +
         `Since the engine started: ${whole.format(Number(e.lookups))} rows looked up, ${whole.format(Number(e.hits))} found, ${whole.format(Number(e.evictions))} dropped to make room. ` +
         `Size changes: ${whole.format(Number(e.lend_ok))} done, ${whole.format(failed)} failed (a failed change leaves the old size)` +
