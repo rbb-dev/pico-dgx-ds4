@@ -88,6 +88,19 @@ inline bool unit_may_detach(bool in_flight, bool paused) {
 #endif
 }
 
+// Whether a command names every request in flight live, as a split's does (split_names_live), rather than only the running ones
+// (counts_as_live): a command that takes numbers from the pool, a tenant's change or a window's opening. Such a command is issued
+// between runs, where every decoder is paused, so naming only the running requests would name none, and a request in flight whose
+// conversation is on no line would lose its clean pieces to the command's room.
+inline bool names_flights(bool takes_numbers) {
+#ifdef PICO_OLD_RULES
+  (void)takes_numbers;
+  return false;  // without the rule: a tenant's change and a window's opening name only the running requests
+#else
+  return takes_numbers;
+#endif
+}
+
 // Whether a split command names a request's session live. For the split a request runs from its admission to its finish: in
 // flight, on a line or off it, reading, decoding or paused between turns. A split command is always issued between runs, where
 // every decoder is paused, so "not paused" protects nothing there.

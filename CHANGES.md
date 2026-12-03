@@ -45,6 +45,14 @@ CONFIG `test_loan_gate` (`DSGB10_LOAN_GATE` in the tests' settings).
   `four_rank_test.cpp`, `server/tests/{reclaim,lend_pace,split_pace}_test.cpp`; on four Sparks `factor_test.py e|e2|e3`,
   `engram_lend_test.py move|window|landing`, `image_store_test.py move`, `prefill_loan_test.py top`, `fill_pool.py`.
 
+**A tenant's change and a window's opening keep what requests in flight use.** Both commands run between decode runs, where every
+running request is paused, and both name every request in flight as running, paused or not: the room they make never takes a piece of a
+conversation a request in flight is using. When more requests are in flight than one command can name, nothing is sent: a tenant's change
+is asked again at the next pass, and a window answers wait and is asked again within a second.
+- Test: `reclaim_test` (a command that takes chunks names every request in flight, paused ones too; one that takes none names the running
+  requests only) and `store_core_test` (a conversation on no line that a command names keeps its pieces through the room it makes; one it
+  does not name gives them up).
+
 **What the host keeps, checked at every start.** The engine counts every other user of memory at its cap (its own heap, the
 front-end, the media worker, request frames, the server's token ids), sizes the store from what is left after
 `--pool-free-gib`, and prints the account at every start. It refuses to start when the store could not hold one conversation of

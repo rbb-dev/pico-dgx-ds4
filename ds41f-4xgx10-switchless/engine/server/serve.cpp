@@ -4465,7 +4465,10 @@ class Server {
     model::lend::Backoff& backoff = engram ? engram_backoff_ : loan ? loan_backoff_ : tenant_backoff_;
     const uint64_t gen = engram ? engram_gen_ : loan ? loan_gen_ : tenant_gen_;
     wd_.started = now_s();
-    issue(c);
+    if (!issue(c, reclaim::names_flights(true))) {  // more requests in flight than a command can name: asked again at the next pass
+      wd_.started = 0;
+      return;
+    }
     const int st = run_lend(m_, c);
     wd_.started = 0;
     digest(engram ? "engram lend" : "tenant lend");
@@ -4620,7 +4623,11 @@ class Server {
       for (const int h : own)
         if (c.n_ops < kMaxOps) c.ops[c.n_ops++] = StateOp{kStLast, h, 0, 0};
       wd_.started = now_s();
-      issue(c);
+      if (!issue(c, reclaim::names_flights(true))) {  // more requests in flight than a command can name: the window is asked for again in a second
+        wd_.started = 0;
+        win_retry_at_ = now_s() + 1.0;
+        return kWinWait;
+      }
       const int st = run_window(m_, c);
       wd_.started = 0;
       digest("window");

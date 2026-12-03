@@ -48,6 +48,14 @@ int main() {
     check(!reclaim::split_names_live(false, false) && !reclaim::split_names_live(false, true), "split: a conversation no request is in flight on is split");
   }
 
+  // ---- a tenant's change and a window's opening name every request in flight, as a split does
+  {
+    check(reclaim::names_flights(true), "red: a command that takes numbers names the paused requests too (it runs where every decoder is paused)");
+    check(!reclaim::names_flights(false), "a command that takes no numbers keeps the running-only naming");
+    check(reclaim::names_flights(true) && reclaim::split_names_live(true, true),
+          "a paused request's session is named live by a tenant's change and a window's opening, as by a split");
+  }
+
   // ---- a unit of a return detaches only lines no request is in flight on
   {
     check(!reclaim::unit_may_detach(true, true), "red: a paused request's line is not detached by a read-back unit");

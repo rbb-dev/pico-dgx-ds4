@@ -2056,6 +2056,29 @@ void unfill(World& w, Nums& f) { w.core->give_nums(f); }
 
 bool rows_of_holders_ok(World&) { return true; }
 
+// A conversation on no line that a tenant's change or a window's opening names live keeps its pieces through make_room; one the
+// command does not name is evicted like any stored one. Which requests a command names is the server's rule (reclaim::names_flights:
+// every request in flight, paused between runs or on no line).
+void live_named_keeps_pieces(World& w, const std::string&) {
+  for (const bool named : {true, false}) {
+    World x(400);
+    x.core->test_rule = w.core->test_rule;
+    idle_conversation(x, 0, 1);  // a request's conversation on no line
+    const size_t before = x.sess(1).in_pool();
+    NEED(x.sess(1).line < 0 && before > 0, "premise: conversation 1 is on no line and holds numbers in the pool");
+    fill_pool(x);
+    NEED(x.alloc.free() == 0, "premise: no free number, so the room can only come from an eviction");
+    x.core->pin({}, named ? std::vector<int>{1} : std::vector<int>{}, {});
+    x.core->make_room(64);
+    const bool there = x.core->store_of().sess.count(1) > 0;  // with no disk tier an eviction frees a conversation whole
+    if (named)
+      NEED(there && x.sess(1).in_pool() == before, "named live: it keeps every number through make_room");
+    else
+      NEED(!there || x.sess(1).in_pool() < before, "not named: make_room takes its pieces");
+    x.core->pin({}, {}, {});
+  }
+}
+
 // H2a: a holder of a number in the cut that used to block it (a unit's own session, a conversation on an idle line, a pinned one, a
 // running one) is moved: vacate answers 0, every tag is as it was, the unit's rows equal its lists, two cores given the same commands agree
 void h2a_blockers(World& w, const std::string&) {
@@ -2448,6 +2471,7 @@ void add_d417_host_rows(std::vector<Row>& v) {
 void add_d417_rows(std::vector<Row>& v) {
   add_d417_host_rows(v);
   v.push_back({"H9: make_room + vacate on the serving shape, host time under the gate", Rule::kNone, h9_time, 10, false});
+  v.push_back({"a conversation on no line that a command names live keeps its pieces through make_room", Rule::kNone, live_named_keeps_pieces, 400, false});
 }
 
 std::vector<Row> rows() {
