@@ -1368,7 +1368,7 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
       if (late.on) die("model: a step waits for its tokens");
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
       hist_put(hist, pos0, R, tokens);
-      engram_prepare(pos0, R, seq, R);  // a graph of exactly these rows
+      engram_prepare(pos0, R, seq, R);
     }
   }
   return run_step(n, R, scan_ctx(pos_last), flags, sink, pos0);
@@ -1431,7 +1431,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
       std::copy(in.slot, in.slot + kMaxRows, late.slot);  // units
     } else {
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-      engram_rows(R, b.tokens, b.pos, in.slot, seq, R);  // a graph for each row count
+      engram_rows(R, b.tokens, b.pos, in.slot, seq, R);
     }
   }
   return run_step(n, R, scan_ctx(pos_last), b.flags, b.sink, b.pos[0]);
@@ -1478,7 +1478,7 @@ void Model::Impl::engram_late_batch(const int32_t* tokens) {
   if (!store) return;
   if (!late.on || !late.batch || late.any) die("model: engram_late_batch with no batch step waiting for its tokens");
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
-  engram_rows(late.R, tokens, late.pos, late.slot, late.seq, late.R);  // launch_batch: a graph for each row count
+  engram_rows(late.R, tokens, late.pos, late.slot, late.seq, late.R);
   late.on = false;
 }
 

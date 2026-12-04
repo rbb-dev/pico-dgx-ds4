@@ -61,6 +61,10 @@ T* halloc(size_t n) {  // pinned, mapped host memory (the GPU reads it in place)
   return static_cast<T*>(p);
 }
 
+// One limit for the engine: the model's rows a step and the kernels' widest row-group call are the build's DSK_WIDE_ROWS (config.h, dsk.h).
+static_assert(kMaxRows == dsk::kWideRows, "model::kMaxRows and dsk::kWideRows are one limit: a target built without DSK_WIDE_ROWS");
+static_assert(kStdWideRows <= kMaxRows && dsk::kMaxRows * 4 == kStdWideRows, "the 64-row step's instance is four groups of 16 rows");
+
 constexpr int kMaxSplits = 2 + kIdxTopk / 64;  // sparse_attn split-K: 2 window blocks + 8 selected blocks
 constexpr size_t kEngramSegMax = (size_t)kMaxRows * kEngramCols * kEngramRow;  // one rank owning every cell
 
@@ -550,8 +554,6 @@ struct Model::Impl {
     CUDA_CHECK(cudaEventRecord(e, s));
     CUDA_CHECK(cudaStreamWaitEvent(st, e, 0));
   }
-  // pad_to: the rows of the body that runs the step (R for a body of exactly R rows); every caller names it, so that the gathered segments and
-  // offsets are the body's
   void engram_prepare(int pos0, int R, const uint64_t seq[2], int pad_to);
   void engram_submit(int R, const uint64_t seq[2]);  // the store's requests for the rows' ids
   // a batch step's rows: each one's token into its slot's history, then its session's hashes

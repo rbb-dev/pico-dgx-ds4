@@ -33,7 +33,7 @@ inline constexpr int kDraft = 7;    // block rows a one-session pass can run AT 
 inline constexpr int kDraftModel = 5;
 int draft_rows();  // kDraftModel..kDraft
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
-inline constexpr int kMaxHidden = 64;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide64: 64)
+inline constexpr int kMaxHidden = dsk::kWideRows;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide64: 64, 96 in a 96 build)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).

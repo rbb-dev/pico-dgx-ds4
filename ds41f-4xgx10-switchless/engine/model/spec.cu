@@ -16,6 +16,7 @@
 #include <ctime>
 
 #include "model/copy_dev.h"
+#include "model/exact_rule.h"
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/spec_batch.h"
@@ -27,12 +28,16 @@ using namespace detail;
 namespace detail {
 
 // wide64 (docs/wide64.md): DSGB10_WIDE=W (kDecodeRows < W <= kMaxRows) lets batch spec steps reach W rows through the
-// wide bodies; unset or <= kDecodeRows: the steps stay within kDecodeRows (the build of before wide64).
+// wide bodies; unset or <= kDecodeRows: the steps stay within kDecodeRows (the build of before wide64). kMaxRows is the build's
+// (64, or 96 with DSK_WIDE_ROWS=96: bodies of 80 and 96 rows join the list); a W above it is the build's limit, said at the start.
 int spec_wide_rows() {
   static const int w = [] {
-    const char* e = getenv("DSGB10_WIDE");
-    int v = e ? atoi(e) : 0;
-    return v > kDecodeRows ? std::min(v, kMaxRows) : 0;
+    bool clamped = false;
+    const int v = exact::wide_rows(getenv("DSGB10_WIDE"), kDecodeRows, kMaxRows, &clamped);
+    if (clamped)
+      std::fprintf(stderr, "batch steps: DSGB10_WIDE=%s is above this build's %d rows (DSK_WIDE_ROWS): the limit in force is %d\n",
+                   getenv("DSGB10_WIDE"), kMaxRows, v);
+    return v;
   }();
   return w;
 }
@@ -126,7 +131,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
     unsigned body = (unsigned)(d->rows - 1 + cv);
     if (xmask && d->rows > copy::kStepRows) {
       int b = copy::bucket_of_rows(d->rows);
-      while (b < 7 && !((xmask >> b) & 1)) ++b;
+      while (b < copy::kBucket64 && !((xmask >> b) & 1)) ++b;  // the last bucket with an exact body (a copy step stays within 64 rows)
       int j = 0;
       for (int i = 0; i < b; ++i) j += (xmask >> i) & 1;
       body = (unsigned)(xbase + j);
@@ -1006,7 +1011,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       std::fprintf(stderr, "; gate logit A lg + B: %g, %g (DSGB10_GCOUPLE_CF)\n", g.cf_a, g.cf_b);
     }
   }
-  static_assert(kDecodeRows <= dspark::kMaxHidden, "a batch spec step's rows fit the draft module's main_hidden tap");
+  static_assert(kMaxRows <= dspark::kMaxHidden, "a batch spec step's rows fit the draft module's main_hidden tap");
   sp.mh = dalloc<uint16_t>((size_t)kMaxRows * dspark::kMainK);
 #ifdef DSGB10_DEV
   if (const char* e = getenv("DSGB10_MH_DUMP"); e && *e && rank == (getenv("DSGB10_MH_RANK") ? atoi(getenv("DSGB10_MH_RANK")) : 3))
@@ -1188,8 +1193,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     g_xbody = xb;
     forward_rows(R, ctx, 0, nullptr, 0);
     g_xbody = false;
-    if (xl)  // each body ends with its own sampler launch: the plain ones' grid of kLowRows blocks, the exact ones' of kMaxRows
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, xb ? kMaxRows : ops::kLowRows);
+    if (xl)  // each body ends with its own sampler launch: the plain ones' grid of kLowRows blocks, the exact ones' of their budget (32 or 64 rows: kStdWideRows)
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, xb ? ops::row_budget(R) : ops::kLowRows);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     cert_cap = false;
   }
@@ -1358,9 +1363,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
     const int R = b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows);
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
     forward_rows(R, ctx, 0, nullptr, 0);
-    // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                R > kDecodeRows ? kMaxRows : kDecodeRows);
+    // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64; 17 to 64: the 64-row
+    // instance, whatever the build; 80 and 96: the 96-row one)
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::row_budget(R));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   mh_on = false;
@@ -1582,12 +1587,14 @@ void Model::Impl::spec_graphs() {
   // same start, 16 entries): the difference comes out of the pool's side of the start-up promise.
   if (rank == 0)
     std::printf("spec: batch step graphs: %.1f MiB a rank for %zu graph%s; each graph holds %d row bodies, %d draft-pass bodies (1 to %d "
-                "entries, one each) and %d accepts; draft module's batch buffers %.1f MiB a rank (kWideRows %d)\n",
+                "entries, one each) and %d accepts; draft module's batch buffers %.1f MiB a rank (kWideRows %d); row limit %d (DSGB10_WIDE), "
+                "build limit %d (DSK_WIDE_ROWS), widest body %d rows\n",
                 ((double)free1 - (double)free2) / 1048576.0, spec->bgraphs.size(), spec->bgraphs.size() == 1 ? "" : "s",
                 (opt.bgraph_bodies > 0 ? std::min(kDecodeRows, opt.bgraph_bodies) : kDecodeRows) +
                     (spec_wide_rows() > kDecodeRows ? ops::spec_body(spec_wide_rows()) - kDecodeRows + 1 : 0),
                 ops::pass_bodies(spec->bents), spec->bents, spec->bents,
-                spec->draft ? (double)spec->draft->batch_arena_bytes() / 1048576.0 : 0.0, (int)dspark::kWideRows);
+                spec->draft ? (double)spec->draft->batch_arena_bytes() / 1048576.0 : 0.0, (int)dspark::kWideRows, spec_row_cap(), kMaxRows,
+                spec_wide_rows() > kDecodeRows ? ops::spec_body_rows(spec_wide_rows()) : kDecodeRows);
 }
 
 void Model::Impl::spec_use_slot(int s) {
@@ -1629,7 +1636,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
     hist_put(hist, pos0, R, tokens);
-    engram_prepare(pos0, R, seq, R);  // the one-session step: a graph of exactly these rows
+    engram_prepare(pos0, R, seq, R);
   }
   const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
@@ -1735,7 +1742,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     ++R;
   }
   for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
-    in.tokens[r] = in.tokens[R - 1];  // its token too, as a verify step's layout does (spec_batch.h): the pad rows compute row R - 1's values and add no experts
+    in.tokens[r] = in.tokens[R - 1];  // a pad row repeats the last row's token too (its Engram lookup is the body's)
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
@@ -1749,8 +1756,6 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    // the body that runs the step gathers the Engram cells for the rows of its bucket (a wide bucket of 20, 24, 28, 32 rows past 16): the lookup
-    // is laid out for those rows, the pad rows looking up row R - 1's n-grams again, as a verify step's does (engram_late_rows)
     const int body_rows = ops::spec_body_rows(R);
     if (body_rows < R) die("model: a given step of %d rows in a body of %d", R, body_rows);
     engram_rows(R, in.tokens, in.pos, in.slot, seq, body_rows);

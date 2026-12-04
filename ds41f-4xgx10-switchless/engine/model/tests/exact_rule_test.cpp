@@ -7,6 +7,7 @@
 //  H5  the defaults are the present behaviour: every parser of an unset setting returns 0 (MT: 1)
 //  H6  DSGB10_WIDE_EXACT_SH: 0 and 1 are values; unset / empty follow DSGB10_WIDE_SH (the second argument); 2, -1, "01", "on" are refused;
 //      env_error names it with its text, and the five-setting overload still says 0 for a good set
+//  H7  DSGB10_WIDE (wide_rows): the row limit of a start for a 64 and a 96 build: 17..build taken, above it the build's, 16 and under 0
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -120,6 +121,22 @@ int main() {
     fails = mid, checks = cmid;
     quiet = false;
     check(failed, "H6 control: a parser with no range is caught by 2");
+  }
+
+  // H7: DSGB10_WIDE, the row limit of a start (wide_rows(value, decode rows, the build's rows)): the limit's range for a 64 and a 96 build
+  {
+    bool clamped = true;
+    check(wide_rows(nullptr, 16, 64) == 0 && wide_rows("", 16, 64) == 0 && wide_rows("0", 16, 64) == 0 && wide_rows("16", 16, 64) == 0,
+          "H7 unset, empty, 0 and 16: the steps stay within 16 rows");
+    check(wide_rows("17", 16, 64) == 17 && wide_rows("48", 16, 64) == 48 && wide_rows("64", 16, 64) == 64, "H7 a 64 build takes 17 to 64");
+    check(wide_rows("65", 16, 64, &clamped) == 64 && clamped, "H7 a 64 build clamps 65 to 64 and says so");
+    check(wide_rows("96", 16, 64, &clamped) == 64 && clamped, "H7 a 64 build clamps 96 to 64 and says so (the limit asked is not the limit in force)");
+    check(wide_rows("64", 16, 64, &clamped) == 64 && !clamped, "H7 64 on a 64 build is not clamped");
+    check(wide_rows("65", 16, 96) == 65 && wide_rows("80", 16, 96) == 80 && wide_rows("81", 16, 96) == 81 && wide_rows("96", 16, 96) == 96,
+          "H7 a 96 build takes 65 to 96");
+    check(wide_rows("96", 16, 96, &clamped) == 96 && !clamped, "H7 96 on a 96 build is not clamped");
+    check(wide_rows("97", 16, 96, &clamped) == 96 && clamped && wide_rows("128", 16, 96) == 96, "H7 a 96 build clamps 97 and 128 to 96");
+    check(wide_rows("64", 16, 96) == 64, "H7 the null arm: 64 on a 96 build is a 64-row limit");
   }
 
   // the controls: the wrong rules must fail the checks above

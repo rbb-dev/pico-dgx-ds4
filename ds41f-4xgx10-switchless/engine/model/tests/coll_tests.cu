@@ -14,8 +14,11 @@
 //     mix_ranks of the gathered sums against the same hc_finish of the rank-order sums, bit for bit;
 //   - mix_allreduce (the mixes by a collective of their own) against the same, bit for bit;
 //   - every output is the same bits whichever rank computes it.
-// wide (four boxes, --mode ring; engine/comm/run4.sh build/model/coll_tests --mode ring --rows 17,32,64 wide): the wide steps'
-// all-reduce (DSGB10_WIDE_AR), ops::allreduce_hc_bulk at 17..64 rows, mode 1 (fp32 partials: allreduce_bulk_f32 and
+// Rows past 16 (test mode: --rows 17,32,64 test, and 80,96 in a 96 build, the build's model::kMaxRows): every collective of the wide step
+// against the separate kernels, as at 1 to 8 rows; the ring is 4 MiB there, so that 96 rows of fp32 partials (1.9 MiB) fit. A 64 build
+// stops a row count past 64 at the collectives' own check ("allreduce_hc: 80 rows ..."): that is this test's RED.
+// wide (four boxes, --mode ring; engine/comm/run4.sh build/model/coll_tests --mode ring --rows 17,32,64,80,96 wide): the wide steps'
+// all-reduce (DSGB10_WIDE_AR), ops::allreduce_hc_bulk at 17..kMaxRows rows (96 in a 96 build), mode 1 (fp32 partials: allreduce_bulk_f32 and
 // f32_to_bf16, also in place as the engine runs it) and mode 2 (allreduce_bulk_f32_bf16), bf16 partials too, against
 // ops::allreduce_hc on the same partials, bit for bit in stream, yraw and sub, and the same bits on all four ranks.
 // bench: graphs of --n collectives back to back, bf16 and fp32 partials alternating (attention's and
@@ -696,12 +699,16 @@ int main(int argc, char** argv) {
   for (const std::string& w : what) {
     if (w == "test") {
       if (o.mode == comm::Options::kRing) die("test runs in loop mode (one box)");
+      if (!rows.empty() && *std::max_element(rows.begin(), rows.end()) > 16)
+        o.cap = std::max<size_t>(o.cap, 4u << 20);  // the wide rows' fp32 partials: 64 rows are 1.3 MiB, 96 rows 1.9 MiB
       test(rows.empty() ? std::vector<int>{1, 6, 8} : rows, o);
     } else if (w == "wide") {
       if (o.mode != comm::Options::kRing) die("wide runs on the four boxes (--mode ring: engine/comm/run4.sh)");
-      o.cap = std::max<size_t>(o.cap, 4u << 20);  // the engine's ring size (--ring-cap's default): 64 rows of fp32 partials fit
+      o.cap = std::max<size_t>(o.cap, 4u << 20);  // the engine's ring size (--ring-cap's default): 96 rows of fp32 partials fit (1.9 MiB)
       comm::Ring ring(o);
-      wide(ring, rows.empty() ? std::vector<int>{17, 32, 64} : rows);
+      std::vector<int> def = {17, 32, 64};
+      if (model::kMaxRows >= 96) def.insert(def.end(), {80, 96});  // the 96 build's wide bodies
+      wide(ring, rows.empty() ? def : rows);
     } else if (w == "bench") {
       comm::Ring ring(o);
       bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);

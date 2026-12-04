@@ -50,6 +50,70 @@ int main() {
     check(ok, "pass bodies: every count of 1 to 32 entries has a body of its own running exactly that many entries", 0);
     check(pass_bodies(16) == 16 && pass_bodies(kMaxSess) == 32, "pass bodies: 16 for a run of 16 entries (the bodies of before), 32 for 32", 0);
   }
+  // the wide bodies of 65 to 96 rows (the list is the build's whatever its limit): every R from 1 to 96 has the smallest body that holds it
+  // (bodies 0..15: R rows; 16 + i: wide_bucket_rows(i)); 80 and 96 rows are bodies of their own, 64 stays its own (RED: with eight buckets
+  // a step of 65 rows fell into the 64-row body, which holds 64)
+  {
+    bool ok = true;
+    for (int R = 1; R <= 96; ++R) {
+      const int b = spec_body(R), rows = spec_body_rows(R);
+      ok = ok && rows >= R && b >= 0 && b < kDecodeRows + kNumWideBuckets;
+      if (R <= kDecodeRows) ok = ok && b == R - 1 && rows == R;
+      else ok = ok && b >= kDecodeRows && (b == kDecodeRows ? kDecodeRows : wide_bucket_rows(b - kDecodeRows - 1)) < R;
+    }
+    check(ok, "wide bodies: every row count of 1 to 96 has the smallest body that holds it", 0);
+    check(kNumWideBuckets == 10 && wide_bucket_rows(8) == 80 && wide_bucket_rows(9) == 96, "wide bodies: the list ends 64, 80, 96", 0);
+    check(spec_body(64) == kDecodeRows + 7 && spec_body_rows(64) == 64, "wide bodies: 64 rows keep the 64-row body (body 23)", 0);
+    check(spec_body(65) == kDecodeRows + 8 && spec_body_rows(65) == 80, "wide bodies: 65 rows run the 80-row body (body 24)", 0);
+    check(spec_body(80) == kDecodeRows + 8 && spec_body_rows(80) == 80, "wide bodies: 80 rows run the 80-row body", 0);
+    check(spec_body(81) == kDecodeRows + 9 && spec_body_rows(81) == 96, "wide bodies: 81 rows run the 96-row body (body 25)", 0);
+    check(spec_body(96) == kDecodeRows + 9 && spec_body_rows(96) == 96, "wide bodies: 96 rows run the 96-row body", 0);
+    for (int R = 17; R <= 64; ++R)  // the steps of 64 rows or fewer run the bodies they ran with eight buckets
+      check(spec_body_rows(R) == (R <= 20 ? 20 : R <= 24 ? 24 : R <= 28 ? 28 : R <= 32 ? 32 : R <= 40 ? 40 : R <= 48 ? 48 : R <= 56 ? 56 : 64),
+            "wide bodies: 17 to 64 rows run the same bodies as before", R);
+  }
+  // the layout of steps of 65 to 96 rows (a 96 build: the entries' rows up to kMaxRows): entries of 8 rows, each its bonus and 7 drafts;
+  // the pad rows of the body repeat the last row, token too
+  if (kMaxRows >= 96) {
+    for (int rows_of_last : {1, 8}) {
+      for (int full : {8, 9, 10, 11}) {  // 8 entries of 8 rows and one of 1 (65); 9 + 1 (73) ...; 11 entries of 8 and one of 8 (96)
+        StepIn d{};
+        SpecState ss[kMaxSess]{};
+        const int ns = full + 1;
+        d.nsess = ns, d.spec = kSpecVerify, d.sbatch = 1;
+        int want = 0;
+        for (int k = 0; k < ns; ++k) {
+          d.sess_on[k] = 1, d.sess_slot[k] = k + 1;
+          ss[k].next_rows = k < full ? 8 : rows_of_last;
+          ss[k].next_pos0 = 100 * (k + 1);
+          for (int j = 0; j < 8; ++j) ss[k].next_tok[j] = 1000 * (k + 1) + j;
+          want += ss[k].next_rows;
+        }
+        int row0[kMaxSess];
+        const int R = spec_batch_layout(d, ss, row0);
+        check(R == want && d.rows == R && R > 64 && R <= 96, "layout 65..96: the rows are the entries' sum", R);
+        bool ok = true;
+        for (int k = 0, r = 0; k < ns; r += ss[k].next_rows, ++k) {
+          ok = ok && row0[k] == r;
+          for (int j = 0; j < ss[k].next_rows; ++j)
+            ok = ok && d.tokens[r + j] == ss[k].next_tok[j] && d.pos[r + j] == ss[k].next_pos0 + j && d.sess[r + j] == k && d.slot[r + j] == k + 1;
+        }
+        check(ok, "layout 65..96: every entry's rows, positions, slot and entry index", R);
+        for (int r = R; r < spec_body_rows(R); ++r)
+          ok = ok && d.tokens[r] == d.tokens[R - 1] && d.pos[r] == d.pos[R - 1] && d.slot[r] == d.slot[R - 1] && d.sess[r] == d.sess[R - 1];
+        check(ok && spec_body_rows(R) >= R, "layout 65..96: the pad rows of the body repeat the last row, its token too", R);
+        int32_t fb[kMaxRows];
+        for (int r = 0; r < kMaxRows; ++r) fb[r] = d.tokens[std::min(r + 1, kMaxRows - 1)];  // every draft accepted
+        SpecVerdict v[kMaxSess];
+        spec_batch_verdicts(d, fb, true, v);
+        bool all = true;
+        for (int k = 0; k < ns; ++k) all = all && v[k].row0 == row0[k] && v[k].step_rows == ss[k].next_rows && v[k].rows == ss[k].next_rows;
+        check(all, "verdicts 65..96: every entry accepts its rows alone, whole", R);
+      }
+    }
+  } else {
+    std::printf("spec_batch_test: the layout blocks of 65 to 96 rows are skipped (a 64 build: kMaxRows %d)\n", kMaxRows);
+  }
   constexpr int kIters = 20000;
   for (int it = 0; it < kIters; ++it) {
     StepIn d{};

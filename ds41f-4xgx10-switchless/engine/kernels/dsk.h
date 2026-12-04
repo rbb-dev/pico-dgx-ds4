@@ -23,6 +23,14 @@ constexpr int kLowRows = 8;
 constexpr int kMaxRows = 16;
 constexpr int kTopK = 6;                      // routed experts per row
 constexpr int kMaxUnion = kMaxRows * kTopK;  // distinct experts one MoE call can touch
+// The most rows a wide (row-group) call takes: 4 groups of 16 rows. DSK_WIDE_ROWS=96 (a test build: cmake -DDSK_WIDE_ROWS=96)
+// builds the row-group kernels for 5 and 6 groups, that is for calls of 65 to 96 rows; the engine's build leaves it at 64, and
+// then every kernel is the one it was before. The check of every wide entry point below is against this constant.
+#ifndef DSK_WIDE_ROWS
+#define DSK_WIDE_ROWS 64
+#endif
+constexpr int kWideRows = DSK_WIDE_ROWS;
+static_assert(kWideRows == 64 || kWideRows == 96, "DSK_WIDE_ROWS: 64 (4 groups of 16 rows) or 96 (6 groups)");
 // The rows a call's kernels are built for: 8 up to 8 rows, 16 above.
 constexpr int row_budget(int M) { return M <= kLowRows ? kLowRows : kMaxRows; }
 
@@ -224,18 +232,19 @@ void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, fl
 void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
               __nv_bfloat16* y, GemvCfg cfg, bool cuda_cores, cudaStream_t st, uint8_t* q = nullptr,
               uint8_t* qs = nullptr);
-// exact wide steps (docs/copy.md): the row-group kernels of an exact wide step. M <= 64 rows; the weights are read once
+// exact wide steps (docs/copy.md): the row-group kernels of an exact wide step. M <= kWideRows rows (64; 96 in the test build); the weights are read once
 // for every group of 16 rows and each row's outputs are those of a call of at most 16 rows (so of an 8-row call), bit
 // for bit. M <= 16: that call. gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
 // mt 1); gemv_woa_rows = gemv_woa (mt 1).
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
 // The activation tile of the slice-serial kernel (gemv_fp8.cu): xq [M][K] and xs [M][K / 32] in the MMA's operand order for
-// G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes. Dead rows: zeros and the scale 127.
-// gemv_fp8_rs: the row-group kernel's outputs (M 17..64) from the tile, bit for bit; cfg.rs = warps a block, cfg.wk the slices.
+// G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes for groups 0..3 and, in the 96-row build,
+// another (K / 64) 128 bytes for groups 4..7 right behind them (atile_scale_bytes). Dead rows: zeros and the scale 127.
+// gemv_fp8_rs: the row-group kernel's outputs (M 17..kWideRows) from the tile, bit for bit; cfg.rs = warps a block, cfg.wk the slices.
 // ctl (tests only, tiled weights, wk <= 16): 1 moves each interior slice end one step, 2 sums the slices in reverse.
 inline size_t atile_bytes(int K, int G) { return (size_t)(K / 64) * G * 1024; }
-inline size_t atile_scale_bytes(int K) { return (size_t)(K / 64) * 128; }
+inline size_t atile_scale_bytes(int K) { return (size_t)(K / 64) * 128 * (kWideRows > 64 ? 2 : 1); }
 void atile_fp8(const uint8_t* xq, const uint8_t* xs, int M, int K, uint8_t* at, uint8_t* sc, bool pdl, cudaStream_t st);
 void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg, cudaStream_t st,
                  int ctl = 0);

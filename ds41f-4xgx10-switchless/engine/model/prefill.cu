@@ -214,6 +214,10 @@ static int feat_rank() {
   return r;
 }
 constexpr int kFeatRow = dspark::kMainK + kDim;  // bf16 values per row: main_hidden, then the final collapse
+// The draft tap's rows a call of a prompt's pieces: 64, the piece of the build before the steps of 65 to 96 rows. It is not dspark::kMaxHidden
+// (a batch spec step's rows, up to kMaxRows): the prompt path's launches are the same in a 64 and a 96 build.
+constexpr int kFeatPiece = 64;
+static_assert(kFeatPiece <= dspark::kMaxHidden, "a prompt's piece fits the main_hidden tap");
 static uint16_t *g_feat = nullptr, *g_feat_all = nullptr;
 static int g_feat_rows = 0;
 static long g_feat_ctr = 0;
@@ -226,8 +230,8 @@ static void feat_hidden(const Prefill& p, int L, cudaStream_t st) {
     g_feat_all = dalloc<uint16_t>((size_t)kRanks * p.rs->Q * kFeatRow);
     g_feat_rows = p.rs->Q;
   }
-  for (int r = 0; r < p.n; r += dspark::kMaxHidden) {
-    const int m = std::min(dspark::kMaxHidden, p.n - r);
+  for (int r = 0; r < p.n; r += kFeatPiece) {
+    const int m = std::min(kFeatPiece, p.n - r);
     // main_hidden writes columns [5120 * slot, +5120) of rows of stride kMainK; here rows of stride kFeatRow
     dspark::main_hidden(U(p.rs->x) + (size_t)r * kHcDim, m, L - 37, g_feat_all + (size_t)r * dspark::kMainK, false, st);
     CUDA_CHECK(cudaMemcpy2DAsync(g_feat + (size_t)r * kFeatRow + (L - 37) * kDim, (size_t)kFeatRow * 2,

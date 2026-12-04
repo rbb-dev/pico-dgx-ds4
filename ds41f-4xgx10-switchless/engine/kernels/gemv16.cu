@@ -589,6 +589,12 @@ void dispatch16rg(const NormIn& nin, int M, const uint8_t* W, int N, int K, floa
     case 3 * 4 + 2: launch16rg<FMT, 2, 3, PRENORM>(nin, M, W, N, K, yf, cfg, st); break;
     case 4 * 4 + 1: launch16rg<FMT, 1, 4, PRENORM>(nin, M, W, N, K, yf, cfg, st); break;
     case 4 * 4 + 2: launch16rg<FMT, 2, 4, PRENORM>(nin, M, W, N, K, yf, cfg, st); break;
+#if DSK_WIDE_ROWS > 64
+    // 5 and 6 groups: one tile of 8 weight rows a warp (MT 1) whatever cfg.mt says: the sums of 5 and 6 groups and the weight steps
+    // in flight stay within the kernel's 128 registers (each row's chain does not depend on MT)
+    case 5 * 4 + 1: case 5 * 4 + 2: launch16rg<FMT, 1, 5, PRENORM>(nin, M, W, N, K, yf, cfg, st); break;
+    case 6 * 4 + 1: case 6 * 4 + 2: launch16rg<FMT, 1, 6, PRENORM>(nin, M, W, N, K, yf, cfg, st); break;
+#endif
     default: die("gemv16 (groups): %d rows", M);
   }
 }
@@ -766,6 +772,10 @@ void dispatch16rgx(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
     case 2: launch16rgx<FMT, 2>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
     case 3: launch16rgx<FMT, 3>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
     case 4: launch16rgx<FMT, 4>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
+#if DSK_WIDE_ROWS > 64
+    case 5: launch16rgx<FMT, 5>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
+    case 6: launch16rgx<FMT, 6>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
+#endif
     default: die("gemv16 (row groups): %d rows", M);
   }
 }
@@ -1154,7 +1164,7 @@ void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, fl
     else gemv_bf16_norm(x, norm_w, eps, M, W, N, K, yf, nullptr, cfg, st);
     return;
   }
-  if (M > 4 * kMaxRows || cfg.wn * cfg.wk > 16 || K % 256) die("gemv_bf16_norm_rows: unsupported call M=%d K=%d", M, K);
+  if (M > kWideRows || cfg.wn * cfg.wk > 16 || K % 256) die("gemv_bf16_norm_rows: unsupported call M=%d K=%d", M, K);
   const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
   if (pre) {  // the rows normalised once, by a CTA of the head kernel's shape per group of 16
     const int G = (M + kMaxRows - 1) / kMaxRows;

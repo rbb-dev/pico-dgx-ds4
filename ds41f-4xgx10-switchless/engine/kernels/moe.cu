@@ -1254,7 +1254,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// exact wide: the MoE of a wide step (17..64 rows) with the decode kernels' arithmetic and one read of every expert.
+// exact wide: the MoE of a wide step (17..kWideRows rows) with the decode kernels' arithmetic and one read of every expert.
 // The union is taken over all the step's rows; an expert's rows (those that picked it) are packed into the MMAs' 16
 // row slots, in groups of 16 when more than 16 rows picked it, each group's MMAs on the weights already in registers.
 // Per (row, expert) the sums are k_moe_up_r16's (WK = 4 slices of w1 / w3 in step order, the fixed-order sum, bf16,
@@ -1262,51 +1262,97 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
 // experts folded in fp32 in expert-id order, the shared expert last): the bits of moe() on any 1..16 of the rows.
 // The router's picks come in idx / wts (router_topk). Workspace: hq [kWPicks + kWRows][576] (slot = the pick's index
 // row * 6 + k; the shared expert's row m at kWPicks + m), then hs [..][18].
-constexpr int kWRows = 64, kWPicks = kWRows * kTopK;
+constexpr int kWRows = kWideRows, kWPicks = kWRows * kTopK;
+// Experts in a union: at most the model's 384 routed experts (and never more than the picks). The tables indexed by the union's
+// expert are this long, so that 96 rows (576 picks) do not make them longer than 64 rows' (384 picks).
+constexpr int kUnionMax = kWPicks < 384 ? kWPicks : 384;
+static_assert(kUnionMax <= 32 * kMaskWords, "the expert-id bitmap holds the union's experts");
 
-struct UnionW {
+// The part of the union the down kernels read: the sorted experts, each one's picks.
+struct UnionKeep {
   int n;                                 // experts in the union
-  int id[kWPicks];                       // sorted
-  int off[kWPicks + 1];                  // expert r's picks: pk[off[r] .. off[r + 1])
+  int id[kUnionMax];                     // sorted
+  int off[kUnionMax + 1];                // expert r's picks: pk[off[r] .. off[r + 1])
   uint16_t pk[kWPicks];                  // pick indices (row * 6 + k) by expert, rows ascending
-  uint32_t rlo[kWPicks], rhi[kWPicks];   // bit m: row m picked the expert
+};
+// What the union's build needs while it runs, and the up kernel's fold of the down kernel (k_moe_down_rg) reads after it.
+struct UnionScratch {
+  uint32_t rlo[kUnionMax], rhi[kUnionMax];  // bit m: row m picked the expert (rows 0..31, 32..63)
+#if DSK_WIDE_ROWS > 64
+  uint32_t rx[kUnionMax];                   // rows 64..95
+#endif
   uint32_t mask[kMaskWords];
   int pre[kMaskWords];
   float w[kWPicks];                      // routing weights by pick index
 };
+struct UnionW : UnionKeep, UnionScratch {};
 
-// All threads of the CTA (a multiple of 32). idx / wts through L2 (an earlier kernel wrote them).
-__device__ void build_union_w(UnionW& U, const Params& a, int M) {
+// Row m's bit in the union's expert r word, the count of the expert's rows below row m, and whether row m picked the expert.
+__device__ __forceinline__ void union_mark_row(UnionScratch& S, int r, int m) {
+  if (m < 32) atomicOr(&S.rlo[r], 1u << m);
+#if DSK_WIDE_ROWS > 64
+  else if (m < 64) atomicOr(&S.rhi[r], 1u << (m - 32));
+  else atomicOr(&S.rx[r], 1u << (m - 64));
+#else
+  else atomicOr(&S.rhi[r], 1u << (m - 32));
+#endif
+}
+__device__ __forceinline__ int union_rows_below(const UnionScratch& S, int r, int m) {
+#if DSK_WIDE_ROWS > 64
+  return m < 32   ? __popc(S.rlo[r] & ((1u << m) - 1))
+         : m < 64 ? __popc(S.rlo[r]) + __popc(S.rhi[r] & ((1u << (m - 32)) - 1))
+                  : __popc(S.rlo[r]) + __popc(S.rhi[r]) + __popc(S.rx[r] & ((1u << (m - 64)) - 1));
+#else
+  return m < 32 ? __popc(S.rlo[r] & ((1u << m) - 1)) : __popc(S.rlo[r]) + __popc(S.rhi[r] & ((1u << (m - 32)) - 1));
+#endif
+}
+__device__ __forceinline__ bool union_row_picked(const UnionScratch& S, int r, int m) {
+#if DSK_WIDE_ROWS > 64
+  return m < 32 ? (S.rlo[r] >> m & 1u) : m < 64 ? (S.rhi[r] >> (m - 32) & 1u) : (S.rx[r] >> (m - 64) & 1u);
+#else
+  return m < 32 ? (S.rlo[r] >> m & 1u) : (S.rhi[r] >> (m - 32) & 1u);
+#endif
+}
+
+// All threads of the CTA (a multiple of 32). idx / wts through L2 (an earlier kernel wrote them). U: the union's kept part,
+// S: its scratch (the same object as U for a UnionW; a down kernel that has no room for the scratch beside the kept part lays
+// it over memory it fills afterwards).
+template <class UK, class SC>
+__device__ __forceinline__ void build_union_w(UK& U, SC& S, const Params& a, int M) {
   const int tid = threadIdx.x, nt = blockDim.x, ne = M * kTopK;
-  if (tid < kMaskWords) U.mask[tid] = 0;
-  for (int i = tid; i < kWPicks; i += nt) U.rlo[i] = 0, U.rhi[i] = 0, U.off[i + 1] = 0;
+  if (tid < kMaskWords) S.mask[tid] = 0;
+  for (int i = tid; i < kUnionMax; i += nt) {
+    S.rlo[i] = 0, S.rhi[i] = 0, U.off[i + 1] = 0;
+#if DSK_WIDE_ROWS > 64
+    S.rx[i] = 0;
+#endif
+  }
   if (tid == 0) U.off[0] = 0;
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
-    U.w[i] = __ldcg(a.wts + i);
-    atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    S.w[i] = __ldcg(a.wts + i);
+    atomicOr(&S.mask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
   if (tid < 32) {
-    int c = tid < kMaskWords ? __popc(U.mask[tid]) : 0, incl = c;
+    int c = tid < kMaskWords ? __popc(S.mask[tid]) : 0, incl = c;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
       int v = __shfl_up_sync(0xffffffffu, incl, o);
       if (tid >= o) incl += v;
     }
-    if (tid < kMaskWords) U.pre[tid] = incl - c;
+    if (tid < kMaskWords) S.pre[tid] = incl - c;
     if (tid == 31) U.n = incl;
   }
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
-    const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
+    const int r = S.pre[id >> 5] + __popc(S.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     U.id[r] = id;
     atomicAdd(&U.off[r + 1], 1);
-    if (m < 32) atomicOr(&U.rlo[r], 1u << m);
-    else atomicOr(&U.rhi[r], 1u << (m - 32));
+    union_mark_row(S, r, m);
   }
   __syncthreads();
   if (tid == 0)
@@ -1314,13 +1360,13 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
-    const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
+    const int r = S.pre[id >> 5] + __popc(S.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
-    const int below = m < 32 ? __popc(U.rlo[r] & ((1u << m) - 1)) : __popc(U.rlo[r]) + __popc(U.rhi[r] & ((1u << (m - 32)) - 1));
-    U.pk[U.off[r] + below] = (uint16_t)i;
+    U.pk[U.off[r] + union_rows_below(S, r, m)] = (uint16_t)i;
   }
   __syncthreads();
 }
+__device__ __forceinline__ void build_union_w(UnionW& U, const Params& a, int M) { build_union_w(U, U, a, M); }
 
 // build_union_w for k_moe_down_ra's NCH 1 (128 threads), in two parts so that the kernel can ask for its first unit between them: the
 // same union (the sorted ids, the offsets, the picks in their order) except w, which that kernel never reads. Differences in the
@@ -1328,40 +1374,50 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
 // place of three), and kept in registers for the later passes.
 constexpr int kDownThreads = 128, kDownTurns = (kWPicks + kDownThreads - 1) / kDownThreads;
 // Part 1: the zeroing, the ids, the bitmap of the experts. On return U.mask is complete and visible to the whole CTA.
-__device__ __forceinline__ void build_union_d1(UnionW& U, const Params& a, int M, int (&ids)[kDownTurns]) {
+template <class UK, class SC>
+__device__ __forceinline__ void build_union_d1(UK& U, SC& S, const Params& a, int M, int (&ids)[kDownTurns]) {
   const int tid = threadIdx.x, ne = M * kTopK;
 #pragma unroll
   for (int k = 0; k < kDownTurns; ++k) {
     const int i = tid + k * kDownThreads;
     ids[k] = i < ne ? __ldcg(a.idx + i) : 0;
   }
-  if (tid < kMaskWords) U.mask[tid] = 0;
-  for (int i = tid; i < kWPicks; i += kDownThreads) U.rlo[i] = 0, U.rhi[i] = 0, U.off[i + 1] = 0;
+  if (tid < kMaskWords) S.mask[tid] = 0;
+  for (int i = tid; i < kUnionMax; i += kDownThreads) {
+    S.rlo[i] = 0, S.rhi[i] = 0, U.off[i + 1] = 0;
+#if DSK_WIDE_ROWS > 64
+    S.rx[i] = 0;
+#endif
+  }
   if (tid == 0) U.off[0] = 0;
   __syncthreads();
 #pragma unroll
   for (int k = 0; k < kDownTurns; ++k)
-    if (tid + k * kDownThreads < ne) atomicOr(&U.mask[ids[k] >> 5], 1u << (ids[k] & 31));
+    if (tid + k * kDownThreads < ne) atomicOr(&S.mask[ids[k] >> 5], 1u << (ids[k] & 31));
   __syncthreads();
 }
+__device__ __forceinline__ void build_union_d1(UnionW& U, const Params& a, int M, int (&ids)[kDownTurns]) {
+  build_union_d1(U, U, a, M, ids);
+}
 // The lowest expert id of the bitmap (every lane of a warp calls it, after build_union_d1): the union's expert 0.
-__device__ __forceinline__ int union_first_id(const UnionW& U) {
+__device__ __forceinline__ int union_first_id(const UnionScratch& U) {
   const int lane = threadIdx.x & 31;
   const uint32_t m = lane < kMaskWords ? U.mask[lane] : 0u;
   const int fw = __ffs(__ballot_sync(0xffffffffu, m != 0u)) - 1;  // the first word with a bit set (the union is never empty: M >= 1)
   return 32 * fw + __ffs(__shfl_sync(0xffffffffu, m, fw)) - 1;
 }
 // Part 2: the ranks, the offsets and the picks of each expert, from build_union_w's second pass on.
-__device__ __forceinline__ void build_union_d2(UnionW& U, int M, const int (&ids)[kDownTurns]) {
+template <class UK, class SC>
+__device__ __forceinline__ void build_union_d2(UK& U, SC& S, int M, const int (&ids)[kDownTurns]) {
   const int tid = threadIdx.x, ne = M * kTopK;
   if (tid < 32) {
-    int c = tid < kMaskWords ? __popc(U.mask[tid]) : 0, incl = c;
+    int c = tid < kMaskWords ? __popc(S.mask[tid]) : 0, incl = c;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
       int v = __shfl_up_sync(0xffffffffu, incl, o);
       if (tid >= o) incl += v;
     }
-    if (tid < kMaskWords) U.pre[tid] = incl - c;
+    if (tid < kMaskWords) S.pre[tid] = incl - c;
     if (tid == 31) U.n = incl;
   }
   __syncthreads();
@@ -1370,12 +1426,11 @@ __device__ __forceinline__ void build_union_d2(UnionW& U, int M, const int (&ids
     const int i = tid + k * kDownThreads;
     if (i < ne) {
       const int id = ids[k];
-      const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
+      const int r = S.pre[id >> 5] + __popc(S.mask[id >> 5] & ((1u << (id & 31)) - 1));
       const int m = i / kTopK;
       U.id[r] = id;
       atomicAdd(&U.off[r + 1], 1);
-      if (m < 32) atomicOr(&U.rlo[r], 1u << m);
-      else atomicOr(&U.rhi[r], 1u << (m - 32));
+      union_mark_row(S, r, m);
     }
   }
   __syncthreads();
@@ -1387,14 +1442,14 @@ __device__ __forceinline__ void build_union_d2(UnionW& U, int M, const int (&ids
     const int i = tid + k * kDownThreads;
     if (i < ne) {
       const int id = ids[k];
-      const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
+      const int r = S.pre[id >> 5] + __popc(S.mask[id >> 5] & ((1u << (id & 31)) - 1));
       const int m = i / kTopK;
-      const int below = m < 32 ? __popc(U.rlo[r] & ((1u << m) - 1)) : __popc(U.rlo[r]) + __popc(U.rhi[r] & ((1u << (m - 32)) - 1));
-      U.pk[U.off[r] + below] = (uint16_t)i;
+      U.pk[U.off[r] + union_rows_below(S, r, m)] = (uint16_t)i;
     }
   }
   __syncthreads();
 }
+__device__ __forceinline__ void build_union_d2(UnionW& U, int M, const int (&ids)[kDownTurns]) { build_union_d2(U, U, M, ids); }
 
 // moe_up: k_moe_up_r16<2, 4, 2>'s tasks (expert, 32 intermediate rows), weight loads and MMAs. GQ: the groups of 16
 // row slots whose sums a pass over the task's weights keeps in registers (an expert picked by more rows takes another
@@ -1669,7 +1724,14 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
 template <bool CS>
 __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   constexpr int W = 8, R = 4, RB = kMaxRows, kOut = (kWRows * 16 * R + 32 * W - 1) / (32 * W);  // outputs per thread
+#if DSK_WIDE_ROWS > 64
+  // a round's outputs: [its units][row][the unit's tile's columns]. At 96 rows they are 48 KiB, all that a block's static shared
+  // memory holds, so they are the launch's dynamic memory (kDownRgDyn bytes).
+  extern __shared__ __align__(16) uint8_t outs_dyn[];
+  auto& outs = *reinterpret_cast<__nv_bfloat16 (*)[2][W][kWRows][16]>(outs_dyn);
+#else
   __shared__ __nv_bfloat16 outs[2][W][kWRows][16];  // a round's outputs: [its units][row][the unit's tile's columns]
+#endif
   __shared__ UnionW U;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
@@ -1677,7 +1739,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   const int tile0 = blockIdx.x * R;
   build_union_w(U, a, M);  // the router finished before moe_up let this grid start
   const int nr = U.n * R, nunits = nr + 2 * R, nround = (nunits + W - 1) / W;
-  __shared__ uint32_t sfl[CS ? kWPicks * R : 1];  // CS: the routed units' raw flags
+  __shared__ uint32_t sfl[CS ? kUnionMax * R : 1];  // CS: the routed units' raw flags
   if constexpr (CS) {
 #pragma unroll 1
     for (int q = warp + W * lane; q < nr; q += 32 * W)
@@ -1803,7 +1865,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
         const int q = k * W + jj;
         if (q >= nr) break;
         const int uu = q / R;
-        if (m < 32 ? (U.rlo[uu] >> m & 1u) : (U.rhi[uu] >> (m - 32) & 1u)) x += __bfloat162float(ob[jj][m][c16]);
+        if (union_row_picked(U, uu, m)) x += __bfloat162float(ob[jj][m][c16]);
       }
       const int js = nr + 2 * tile + (c16 >> 3) - k * W;
       if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
@@ -1884,7 +1946,17 @@ struct DownRaSmem {
   alignas(16) uint8_t ring[4][NCH][kStage];
   alignas(16) float ys[4][kWRows][16];
   alignas(8) uint64_t bars[4][NCH];
+#if DSK_WIDE_ROWS > 64
+  // At 96 rows the sums are 24 KiB and the whole union (its scratch too) would not leave two blocks an SM: the block keeps what the
+  // unit loop reads (the experts and their picks, 4,232 B) and the union's build works in the sums' place; the sums are cleared
+  // after it.
+  UnionKeep U;
+  static_assert(sizeof(UnionScratch) <= sizeof(ys), "the union's scratch fits over the sums");
+  __device__ UnionScratch& scratch() { return *reinterpret_cast<UnionScratch*>(&ys[0][0][0]); }
+#else
   UnionW U;
+  __device__ UnionW& scratch() { return U; }
+#endif
 };
 // two blocks an SM: each block's static shared memory + 1 KiB the driver reserves must fit half of the SM's 99 KiB
 static_assert(2 * (sizeof(DownRaSmem<true, 3, 0>) + 1024) <= 99 * 1024 && 2 * (sizeof(DownRaSmem<false, 3, 0>) + 1024) <= 99 * 1024 &&
@@ -1901,7 +1973,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
 #endif
   constexpr bool kD2 = (FX & 1) != 0;  // the pass's operand forms (NCH 1 step 2, NCH 3 with D2)
   __shared__ S sm;
-  UnionW& U = sm.U;
+  auto& U = sm.U;          // the kept part of the union (the whole union below 96 rows)
+  auto& UW = sm.scratch();  // its scratch: beside it, or (96 rows) over the sums
   const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
@@ -1912,12 +1985,21 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   float (*ys)[16] = sm.ys[w];
   if (lane == 0)
     for (int c = 0; c < NCH; ++c) mbar_init(bar0 + 8 * c, 1);
-  for (int i = lane; i < kWRows * 16 / 4; i += 32) reinterpret_cast<float4*>(&ys[0][0])[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+  auto clear_sums = [&] {
+    for (int i = lane; i < kWRows * 16 / 4; i += 32) reinterpret_cast<float4*>(&ys[0][0])[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+  };
+  if constexpr (kWRows <= 64) clear_sums();  // at 96 rows the sums are cleared once the union is built (below): it was built in their place
   // NCH 1: the union's part 1 (the bitmap) first; the first unit is asked for before part 2
   [[maybe_unused]] uint32_t cw = 0;  // NCH 1: this lane's code word min(lane, 9) of the routed unit being computed (loaded a unit ahead)
   [[maybe_unused]] int ids[NCH == 1 ? kDownTurns : 1];
-  if constexpr (NCH == 1) build_union_d1(U, a, M, ids);
-  else build_union_w(U, a, M);  // the router finished before moe_up let this grid start; its __syncthreads also publish the barriers and zeros
+  if constexpr (NCH == 1) build_union_d1(U, UW, a, M, ids);
+  else {
+    build_union_w(U, UW, a, M);  // the router finished before moe_up let this grid start; its __syncthreads also publish the barriers and zeros
+    if constexpr (kWRows > 64) {
+      clear_sums();  // the build is done with the memory it used (its last barrier): the sums take it
+      __syncwarp();
+    }
+  }
   auto expert = [&](int ui) { return U.id[CTL == 1 ? U.n - 1 - ui : ui]; };  // routed unit ui's expert
   // NCH 1: the code words of routed expert e's tile (word min(lane, 9): lanes 0-8 the 9 steps' words, 9 and up the flags)
   auto code_word = [&](size_t e) { return ldg_stream32(a.w.c2.code + (e * kT2 + tile) * kB2 + min(lane, kP2)); };
@@ -1955,10 +2037,14 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     }
   };
   if constexpr (NCH == 1) {
-    const int id0 = union_first_id(U);  // the first unit's expert: the lowest id (a union is never empty)
+    const int id0 = union_first_id(UW);  // the first unit's expert: the lowest id (a union is never empty)
     if (elect_one_sync()) issue1(a.w.w2 + (size_t)id0 * kW2 + (size_t)tile * (kP2 * 512));
     cw = code_word((size_t)id0);
-    build_union_d2(U, M, ids);
+    build_union_d2(U, UW, M, ids);
+    if constexpr (kWRows > 64) {
+      clear_sums();
+      __syncwarp();
+    }
   } else {
     if (lane == 0) issue(0);
   }
@@ -2468,6 +2554,23 @@ int moe_down_ra_blocks_per_sm(bool cs, int* regs, size_t* smem_bytes) {
   return occ;
 }
 
+// k_moe_down_rg's launch: at 96 rows its outputs (kDownRgDyn bytes) are dynamic shared memory, which the kernel is allowed to take
+// once per instantiation.
+template <bool CS>
+static void launch_down_rg(const Params& p, cudaStream_t st, bool pdl) {
+#if DSK_WIDE_ROWS > 64
+  constexpr size_t kDownRgDyn = (size_t)2 * 8 * kWRows * 16 * sizeof(__nv_bfloat16);
+  static const bool attr = [] {
+    CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg<CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDownRgDyn));
+    return true;
+  }();
+  (void)attr;
+  launch_pdl(k_moe_down_rg<CS>, dim3(kDim / 16 / 4), dim3(256), kDownRgDyn, st, pdl, p);
+#else
+  launch_pdl(k_moe_down_rg<CS>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
+#endif
+}
+
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq, int phases) {
   if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
@@ -2509,8 +2612,8 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
     const bool pdl = (phases & 1) != 0;
     const int ra = moe_down_async();  // 1 k_moe_down_ra; 2 and 3 its test controls (CTL 1, 2)
     if (ra == 0) {
-      if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
-      else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, pdl, p);
+      if (csd) launch_down_rg<true>(p, st, pdl);
+      else launch_down_rg<false>(p, st, pdl);
     } else {
       const dim3 grid(kDim / 16 / 4), block(128);
       switch (3 * csd + (ra - 1)) {

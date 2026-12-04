@@ -32,10 +32,14 @@ enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
 // step of up to 16 entries runs the bodies it always ran. The control word has a cancel bit for each (server/ctl_word.h: bit 32 + k).
 constexpr int kMaxSess = 32;
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
-// sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
-// row_budget): a step of at most 8 rows runs the kernels and launches it ran.
+// sizes) launch as they did before B4 up to kLowRows rows, and sized for the step's budget past them (row_budget below, as dsk's):
+// a step of at most 8 rows runs the kernels and launches it ran.
 constexpr int kLowRows = 8;
-constexpr int row_budget(int R) { return R <= kLowRows ? kLowRows : R <= kDecodeRows ? kDecodeRows : kMaxRows; }
+// 17 to 64 rows keep the instance of the 64-row step (kStdWideRows), a step of 65 to 96 rows the 96-row one: a 96 build runs every
+// step of 64 rows or fewer on the sampler and the collectives it had, and a 64 build has no other.
+constexpr int row_budget(int R) {
+  return R <= kLowRows ? kLowRows : R <= kDecodeRows ? kDecodeRows : R <= kStdWideRows ? kStdWideRows : kMaxRows;
+}
 // Copy drafting (copy.h) appends rows to the chain's drafts: a session's drafts in a step, at most (copy::kMaxDrafts)
 constexpr int kCopyDrafts = 7;
 constexpr int kSessTok = 1 + kCopyDrafts;  // a session's rows in a spec step, at most: its bonus token and its drafts
@@ -168,9 +172,9 @@ struct SpecState {
 // the non-speculative sampler's (noise from the seed and position), so the tokens are its tokens. The
 // step's final rows and the token after them go to ss and row[] (SampleOut::rows); the step is
 // published later, after its draft pass (spec.cu).
-// max_rows (kLowRows or kMaxRows, row_budget): the grid, a block per row, and the bytes each rank posts; the
-// step's rows must not exceed it (a captured launch serves every step of its graph: the one-session spec graph's
-// kLowRows, a batch graph's kMaxRows).
+// max_rows (kLowRows, kDecodeRows, kStdWideRows or, in a 96 build, kMaxRows: row_budget): the grid, a block per row, and the bytes each
+// rank posts; the step's rows must not exceed it (a captured launch serves every step of its graph: the one-session spec graph's
+// kLowRows, a batch graph body's row_budget of its rows).
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
             int max_rows = kDecodeRows);

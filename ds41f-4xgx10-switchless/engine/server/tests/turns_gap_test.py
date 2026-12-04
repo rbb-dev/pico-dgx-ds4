@@ -15,6 +15,15 @@ when written: it needs the four Sparks, the engine stopped for the front-end (ds
      before this change: `--write-control FILE`) it must equal that control within one step (--step-ms, default 200).
   3. burst beside decoders: 8 decoders, then a burst of 32 prompts: the decoders' longest gap within the bound.
 
+Row S, the steady-state gap (WIDE-DESIGN 14.10): only gaps whose earlier token is at or after T count, T being the first token any request
+receives after the last prompt of the part has given its first token (the first step of the full run). Every part prints the longest gap
+before T (rows 4a and B1/B2: at most the bound; the first burst step between the bound less one step and the bound) and after T (row S).
+  part 1: after T at most --max-gap-ms (default 400); the full run starts within one prompt read plus one step of the last first token (B3);
+          with --journal, the part's last batch line holds all the users (one batch of N to the end of the part).
+  part 2: the 16 decoders' gap across the arrival at most 500 ms (--across-ms); after the arrival's first token at most --max-gap-ms.
+  part 3: row S does not apply while more requests decode than there are lines (--lines, 32): the bound is the row (4a); from the moment at
+          most --lines requests are left, at most --max-gap-ms.
+
   python3 engine/server/tests/turns_gap_test.py --socket S --users 32 --bound-ms 2000 [--max-new 512] [--control F | --write-control F]
 
 The engine's own closing lines ("serve: req N session ...; longest gap G s") are read from its journal by the caller (bench-arms.sh's
@@ -100,6 +109,26 @@ def journal_checks(path):
     return worst, bugs, passed, len(runs), len(parts)
 
 
+def gap_split(recs, t_from, reqs=None):
+    """(longest gap whose earlier token is before t_from, longest gap whose earlier token is at or after t_from), s, over the records"""
+    before = after = 0.0
+    for rec in recs:
+        t = rec['t_tok']
+        for x, y in zip(t, t[1:]):
+            if x < t_from:
+                before = max(before, y - x)
+            else:
+                after = max(after, y - x)
+    return before, after
+
+
+def steady_start(recs):
+    """(last first token, T): the time the last request gave its first token, and the first token any request receives after it"""
+    last_first = max(r['t_tok'][0] for r in recs)
+    later = [t for r in recs for t in r['t_tok'] if t > last_first]
+    return last_first, (min(later) if later else last_first)
+
+
 def burst(e, T, n, max_new, base, label, copies=False):
     t0 = time.time()
     rids = [e.start('%s%d' % (label, i), S0 + base + i, T[0:30] if copies else T[3000 * i:3000 * i + 30 + i % 7], max_new=max_new, n_top=0,
@@ -113,6 +142,30 @@ def burst(e, T, n, max_new, base, label, copies=False):
     return rids, rows
 
 
+def final_batches(path):
+    """per part of the journal (stretches of batch lines between which every request seen so far has ended): the request count of the
+    part's last batch line and whether it is the only line of the part to hold that many requests"""
+    runs = []
+    for line in open(path, errors='replace'):
+        if 'serve: batch of' in line and 'req, tokens, end:' in line:
+            body = line.split('req, tokens, end:', 1)[1].split(';')[0]
+            runs.append([int(p.split()[0]) for p in body.split(',') if p.split() and p.split()[0].isdigit()])
+    last = {}
+    for k, ids in enumerate(runs):
+        for r in ids:
+            last[r] = k
+    parts, cur, reach = [], [], -1
+    for k, ids in enumerate(runs):
+        if k > reach and cur:
+            parts.append(cur)
+            cur = []
+        cur.append(k)
+        reach = max([reach] + [last[r] for r in ids])
+    if cur:
+        parts.append(cur)
+    return [(len(runs[p[-1]]), sum(1 for k in p if len(runs[k]) == len(runs[p[-1]]))) for p in parts]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
@@ -121,7 +174,9 @@ def main():
     ap.add_argument('--max-new', type=int, default=512)
     ap.add_argument('--bound-ms', type=float, default=2000, help="the server's --wait-bound-ms")
     ap.add_argument('--step-ms', type=float, default=200, help='slack: one step and the client')
-    ap.add_argument('--max-gap-ms', type=float, default=0, help='with every decoder in each step (32 lines served, users <= lines): the longest gap of any request is at most this, ms (about two steps, 400); 0: not checked')
+    ap.add_argument('--max-gap-ms', type=float, default=400, help='row S: the steady-state gap (after T) of any request is at most this, ms (two steps of the widest body, 400); 0: not checked')
+    ap.add_argument('--across-ms', type=float, default=500, help='part 2: the decoders\' longest gap across the arrival, ms (one prompt read plus two steps)')
+    ap.add_argument('--lines', type=int, default=32, help='the engine\'s session lines (part 3: row S applies once at most this many requests are left)')
     ap.add_argument('--copies', action='store_true', help='row 4c: the burst is one prompt and one seed, sent by every user')
     ap.add_argument('--journal', help='the engine journal of this run (rows 4b and 9)')
     ap.add_argument('--control', help='the lone arrival\'s first token on the engine before the change (JSON)')
@@ -133,13 +188,25 @@ def main():
     slack = a.step_ms / 1e3
 
     print('1. burst of %d requests of %d tokens' % (a.users, a.max_new))
+    t_sub1 = time.time()
     rids, rows = burst(e, T, a.users, a.max_new, 100, 'u', a.copies)
     for i, first, gap, end in rows:
         print('  req %d first %.3f gap %.3f end %.3f' % (i, first, gap, end))
     worst = max(g for _, _, g, _ in rows)
     check(worst <= bound, 'row 4a: the longest gap of any request %.3f s is at most the bound %.2f s, no allowance' % (worst, bound))
+    recs1 = [e.recs[r] for r in rids]
+    last_first, t_steady = steady_start(recs1)
+    before1, after1 = gap_split(recs1, t_steady)
+    firsts = sorted(r['t_tok'][0] for r in recs1)
+    read = statistics.median(y - x for x, y in zip(firsts, firsts[1:])) if len(firsts) > 1 else 0.0  # one prompt read
+    print('  steady state from T = %.3f s after the submit (the last first token at %.3f s): longest gap before T %.3f s, after T %.3f s' %
+          (t_steady - t_sub1, last_first - t_sub1, before1, after1))
+    check(before1 <= bound, 'B1: every gap during the burst (before T) %.3f s is at most the bound %.2f s' % (before1, bound))
+    if last_first - t_sub1 > bound:  # the burst's reading took longer than the bound: a burst step must have run, neither early nor late
+        check(bound - slack <= before1 <= bound, 'B2: the first burst step: the longest gap before T %.3f s lies between the bound less one step %.2f s and the bound %.2f s' % (before1, bound - slack, bound))
+    check(t_steady - last_first <= read + slack, 'B3: the full run starts %.3f s after the last prompt\'s first token, within one prompt read (%.3f s) plus one step (%.2f s)' % (t_steady - last_first, read, slack))
     if a.max_gap_ms > 0:
-        check(worst * 1e3 <= a.max_gap_ms, 'row S: every decoder is in each step, no turns: the longest gap of any request %.0f ms is at most %.0f ms (two steps; at 24 and 32 users the head\'s turns made it the bound, 2 s)' % (worst * 1e3, a.max_gap_ms))
+        check(after1 * 1e3 <= a.max_gap_ms, 'row S: the steady-state gap of every request %.0f ms (after T) is at most %.0f ms (two steps)' % (after1 * 1e3, a.max_gap_ms))
     h = a.users // 2
     m1 = statistics.median(end for i, _, _, end in rows if i < h)
     m2 = statistics.median(end for i, _, _, end in rows if i >= h)
@@ -161,6 +228,14 @@ def main():
         ttft[label] = e.recs[r]['t_tok'][0] - t0
         e.pump(lambda: e.finished(r, *dec))
         print('  first token %s: %.3f s' % (label, ttft[label]))
+        if dec:  # row S, part 2: the decoders' gap across the arrival, and after the arrival's first token
+            t_first = e.recs[r]['t_tok'][0]
+            across = max((y - x for rr in dec for x, y in zip(e.recs[rr]['t_tok'], e.recs[rr]['t_tok'][1:]) if y > t0 and x < t_first), default=0.0)
+            _, after2 = gap_split([e.recs[rr] for rr in dec], t_first)
+            print('  the %d decoders: longest gap across the arrival %.3f s, after its first token %.3f s' % (nd, across, after2))
+            check(across * 1e3 <= a.across_ms, 'row S, part 2: the decoders\' gap across the arrival %.0f ms is at most %.0f ms (one prompt read plus two steps)' % (across * 1e3, a.across_ms))
+            if a.max_gap_ms > 0:
+                check(after2 * 1e3 <= a.max_gap_ms, 'row S, part 2: the decoders\' gap after the arrival\'s first token %.0f ms is at most %.0f ms' % (after2 * 1e3, a.max_gap_ms))
     if a.write_control:
         json.dump(ttft, open(a.write_control, 'w'))
         print('  control written to %s' % a.write_control)
@@ -179,6 +254,17 @@ def main():
     e.pump(lambda: e.finished(*b, *dec))
     g = [max((y - x for x, y in zip(e.recs[r]['t_tok'], e.recs[r]['t_tok'][1:]) if y > t_burst), default=0.0) for r in dec]
     check(max(g) <= bound, 'the 8 decoders\' longest gap across the burst %.2f s is within the bound %.2f s + one step' % (max(g), bound))
+    # row S does not apply while more requests decode than there are lines (turns remain by design; the bound is the row): from the
+    # moment at most --lines are left (the (n - lines)th request's end), at most --max-gap-ms for the requests still running
+    allr = [e.recs[r] for r in (*b, *dec)]
+    ends = sorted(rec['done']['t'] for rec in allr)
+    if len(allr) > a.lines:
+        t_lines = ends[len(allr) - a.lines - 1]
+        run = [rec for rec in allr if rec['done']['t'] > t_lines]
+        _, after3 = gap_split(run, t_lines)
+        print('  from %.3f s after the burst (at most %d requests left): longest gap %.3f s' % (t_lines - t_burst, a.lines, after3))
+        if a.max_gap_ms > 0:
+            check(after3 * 1e3 <= a.max_gap_ms, 'row S, part 3: from the step at which at most %d requests are left, the longest gap %.0f ms is at most %.0f ms' % (a.lines, after3 * 1e3, a.max_gap_ms))
     if a.journal:
         import os, subprocess
         if not os.path.exists(a.journal):  # the engine's journal since this test began, unless the caller wrote one
@@ -189,6 +275,10 @@ def main():
         check(worst <= 1, 'row 4b: per part of the test (%d parts), for every pair of requests, the runs each received while both were in flight differ by at most one (worst %d)' % (nparts, worst))
         check(passed == 0, 'row 4a: no "a turn passed the bound" line in the journal (%d)' % passed)
         check(bugs == 0, 'row 9: no "serve: BUG" line in the journal (%d)' % bugs)
+        fb = final_batches(a.journal)
+        if fb:  # part 1: one batch of N (the users) is the last line of its part, and the only one with that many requests
+            n_last, n_same = fb[0]
+            check(n_last == a.users and n_same == 1, 'row S, part 1: the journal\'s first part ends with one batch of %d requests (its last line holds %d, %d such line(s))' % (a.users, n_last, n_same))
     print('turns_gap_test %s' % ('FAILED' if fails else 'passed'))
     return 1 if fails else 0
 

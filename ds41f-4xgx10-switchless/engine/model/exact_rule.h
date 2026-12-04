@@ -63,6 +63,14 @@ inline int wide_gq(const char* e) {
   int v;
   return parse_uint(e, &v) && (v & ~16) <= 4 && ((v & 15) == 0 || (v & 15) == 2 || (v & 15) == 4) ? v : -1;
 }
+// DSGB10_WIDE (model/spec.cu): the rows a batch spec step may reach. Unset, empty, or at most `decode` rows (kDecodeRows): 0, the steps
+// stay within `decode` rows. Above: the value, at most `build` (the build's kMaxRows, 64 or 96: a larger value is that limit). `clamped`
+// (optional) is set when the value was above the build's: a start says so, so that a limit asked of a 64 build is never read as in force.
+inline int wide_rows(const char* e, int decode, int build, bool* clamped = nullptr) {
+  const int v = e && *e ? std::atoi(e) : 0;
+  if (clamped) *clamped = v > build;
+  return v > decode ? (v < build ? v : build) : 0;
+}
 // follow: DSGB10_WIDE_SH's value, the default of an unset or empty setting.
 inline int wide_exact_sh(const char* e, bool follow) {
   if (!e || !*e) return follow ? 1 : 0;

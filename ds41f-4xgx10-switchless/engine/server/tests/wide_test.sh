@@ -18,6 +18,12 @@
 # premise was not reached (no hash line: the run did not get to its steps).
 #
 #   BIN=build/server/dsgb10_rank GOLDEN=<the golden data directory> engine/server/tests/wide_test.sh [R ...]   (default 18 32 64; R = sessions x rows, at most 16 sessions of at most 8 rows)
+#   A 96 build (-DDSK_WIDE_ROWS=96, model::kMaxRows 96) adds 80 and 96 rows (10 and 12 sessions of 8 rows) with WIDE96=1 or on the command
+#   line: every session's samples hash in the 80- and 96-row steps equals its hash in 64-row steps (the hash does not depend on the step's
+#   shape), each wide switch alone and all together. A 64 build stops the run at 80 rows (the tool's own check: at most 64 rows a step) and
+#   the script says "premise not reached" (exit 2): that is this test's RED.
+#   CROSS=1 STEPS=16: the same 16 steps a session at every row count, and the first sessions' hashes compared across the row counts (the 64-row
+#   steps against the 80- and 96-row ones: the bodies differ, the bits must not).
 #   env: CONFIGS="base sh ar1 ar2 headg2 all"  OUT=<log directory>  MAXCTX=8192  RUN4=<run4.sh>
 #        ARGS="--weights ~/dsgb10/weights3/rank{rank}.dsw ...": engine arguments every run takes (the weights, as the service has)
 # The golden directory needs only tokens.npy (a real-text token file), positions.npy and record_positions.npy: the hashes are
@@ -36,7 +42,10 @@ MAXCTX=${MAXCTX:-8192}
 ARGS=${ARGS:-}
 CONFIGS=${CONFIGS:-base sh ar1 ar2 headg2 all}
 ROWS=("$@")
-[ ${#ROWS[@]} -gt 0 ] || ROWS=(18 32 64)
+[ ${#ROWS[@]} -gt 0 ] || {
+  ROWS=(18 32 64)
+  [ "${WIDE96:-0}" = 1 ] && ROWS+=(80 96)
+}
 mkdir -p "$OUT"
 fail=0 premise=0
 
@@ -83,6 +92,7 @@ for R in "${ROWS[@]}"; do
   read -r N G < <(shape "$R")
   S=$((1088 / R))
   [ $((S * R)) -ge 1088 ] || S=$((S + 1))
+  [ -z "${STEPS:-}" ] || S=$STEPS  # the same steps for every R: a session's hash is then comparable across the row counts (CROSS=1)
   list=$(for k in $(seq 0 $((N - 1))); do printf '%d,' $((1024 + 128 * k)); done)
   list=${list%,}
   base_ms="" base_hash=""
@@ -123,6 +133,7 @@ for R in "${ROWS[@]}"; do
     done
     if [ "$cfg" = base ]; then
       base_ms=$ms base_hash=$h
+      echo "$h" > "$OUT/hash-rows$R"  # for CROSS=1
       echo "  step median $ms ms (the switch-off run)"
       continue
     fi
@@ -142,6 +153,31 @@ for R in "${ROWS[@]}"; do
     echo "  step median $ms ms against $base_ms ms switched off: $pct % (one reading each)"
   done
 done
+# CROSS=1 with STEPS=n: a session's samples hash in a step of one row count equals its hash in every other (the sessions are the
+# same, the steps per session the same; the bodies differ: 64-row steps against 80- and 96-row ones). The lines of the sessions both
+# runs have are compared.
+if [ "${CROSS:-0}" = 1 ]; then
+  [ -n "${STEPS:-}" ] || {
+    echo "CROSS=1 needs STEPS=<steps per session>, the same for every row count"
+    exit 2
+  }
+  first=""
+  for R in "${ROWS[@]}"; do
+    [ -s "$OUT/hash-rows$R" ] || continue
+    if [ -z "$first" ]; then
+      first=$R
+      continue
+    fi
+    n=$(($(wc -l < "$OUT/hash-rows$first") < $(wc -l < "$OUT/hash-rows$R") ? $(wc -l < "$OUT/hash-rows$first") : $(wc -l < "$OUT/hash-rows$R")))
+    if diff <(head -n "$n" "$OUT/hash-rows$first") <(head -n "$n" "$OUT/hash-rows$R") > /dev/null; then
+      echo "cross: the first $n sessions' hashes at $R rows equal those at $first rows"
+    else
+      echo "cross: FAIL: sessions' hashes at $R rows differ from those at $first rows:"
+      diff <(head -n "$n" "$OUT/hash-rows$first") <(head -n "$n" "$OUT/hash-rows$R") | sed 's/^/    /'
+      fail=1
+    fi
+  done
+fi
 [ $fail -eq 0 ] || exit 1
 [ $premise -eq 0 ] || exit 2
 echo "wide_test: every hash equal, every switch seen"

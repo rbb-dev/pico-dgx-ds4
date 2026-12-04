@@ -30,7 +30,7 @@ __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;
 // of host memory instead queue up for them (~11 µs at one row).
 // The block holds the rows (an item per thread), so the kernels whose block size depends on the rows come in
 // two instances by the row budget RB (ops.h row_budget): kLowRows, the kernels and launches of before B4, for
-// steps of at most 8 rows; kDecodeRows for 9..16. wide64: 17..kMaxRows rows take k_allreduce_hc_wide (1024
+// steps of at most 8 rows; kDecodeRows for 9..16. wide64: 17..kMaxRows rows (96 in a 96 build) take k_allreduce_hc_wide (1024
 // threads, items in a loop): each item's arithmetic is the same, so every output has the same bits.
 constexpr int kArGrid = 40;
 constexpr int kArCols = kDim / kArGrid;  // 128
@@ -233,7 +233,8 @@ __global__ void __launch_bounds__(256) k_allgather_attn(comm::DevChannel ch, con
 // allreduce_hc_mix's hook does). One block of a warp per row of the budget RB (kLowRows: the 256 threads of
 // before B4). Launched without PDL behind an event, after the kernel that finished the previous collective,
 // so next_seq is this one's.
-// wide64: RB = kMaxRows runs 32 warps, each over rows warp, warp + 32 (the same per-row arithmetic).
+// wide64: RB = kStdWideRows runs 32 warps, each over rows warp, warp + 32 (the same per-row arithmetic). The loops run to R, so this
+// one instance serves the steps of 65 to 96 rows of a 96 build as well (a third row each for warps 0..R - 65): no 96 instance.
 template <int RB>
 __global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_allreduce(comm::DevChannel ch, const float* chunks,
                                                                            int nchunks, int R, const float* scale,
@@ -475,8 +476,8 @@ void mix_allreduce(const comm::DevChannel& ch, const float* chunks, int nchunks,
     attn::launch(k_mix_allreduce<kDecodeRows>, dim3(1), dim3(32 * kDecodeRows), 0, s, false, ch, chunks, nchunks, R, scale,
                  base, pre, post, comb);
   else
-    attn::launch(k_mix_allreduce<kMaxRows>, dim3(1), dim3(32 * 32), 0, s, false, ch, chunks, nchunks, R, scale, base, pre,
-                 post, comb);
+    attn::launch(k_mix_allreduce<kStdWideRows>, dim3(1), dim3(32 * 32), 0, s, false, ch, chunks, nchunks, R, scale, base, pre,
+                 post, comb);  // 17 to kMaxRows rows: 32 warps over the rows in turn (warp, warp + 32, warp + 64), whatever the rows
 }
 
 void mix_ranks(const float* mix, int R, const float* scale, const float* base, float* pre, float* post, float* comb,

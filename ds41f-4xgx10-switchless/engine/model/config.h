@@ -17,7 +17,17 @@ constexpr int kVocabPart = kVocab / kRanks;  // 32320 head rows per rank
 // rows (<= kMaxSessRows), or several sessions' runs of consecutive rows (Model::launch_batch) up to 16. The
 // step buffers, the StepIn / SampleOut rings, the sampler's grid and the graphs are sized by it; a graph is
 // captured on first use, so unused row counts cost nothing.
-constexpr int kMaxRows = 64;
+//
+// The limit is the build's: DSK_WIDE_ROWS (the engine's top CMakeLists.txt, the kernels' wide limit: model/ops.h checks the two agree),
+// 64 or 96. A 64 build is the engine of before the steps of 65 to 96 rows, every launch and every byte. The row limit a start runs under
+// is DSGB10_WIDE (model/spec.cu), at most this; kStdWideRows is the 64-row step's own instance of everything that is sized by a step's
+// rows (the sampler, the mixes), which a 96 build keeps for the steps of 17 to 64 rows.
+#ifndef DSK_WIDE_ROWS
+#define DSK_WIDE_ROWS 64
+#endif
+constexpr int kStdWideRows = 64;
+constexpr int kMaxRows = DSK_WIDE_ROWS;
+static_assert(kMaxRows == 64 || kMaxRows == 96, "DSK_WIDE_ROWS: 64 or 96 rows a step");
 // wide64 (docs/wide64.md): steps of 1..kDecodeRows rows run the decode kernels as before (bit for bit); steps of
 // kDecodeRows + 1 .. kMaxRows rows (several sessions' rows, launch_batch) run the wide body: the dense projections as
 // prefill GEMMs, the MoE as moe_prefill, the attention side in groups of kDecodeRows rows.

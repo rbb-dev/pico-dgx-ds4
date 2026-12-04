@@ -2104,9 +2104,18 @@ static void test_head4() {
 // gemv_bf16_norm_rows with pre (the rows normalised once: DSGB10_HEADG=2) against the head kernel that normalises in every
 // CTA, and both against calls of 16 rows, bit for bit, on the recorded head slice, coded and plain, at 17..64 rows (17, 32,
 // 48 and 64 among them), with the rows built from the 8 recorded ones.
+// The most rows a row-group call takes in this build: the library's (64, or 96 with cmake -DDSK_WIDE_ROWS=96). TK_RG_MAX=96 on a
+// test built against the 64-row library (cmake target test_kernels_red) asks for the calls the library refuses: the RED run.
+#ifndef TK_RG_MAX
+#define TK_RG_MAX dsk::kWideRows
+#endif
+static constexpr int kRgMax = TK_RG_MAX;
+static Npy Lr(const std::string& name);  // below: a reference file where the folder has it, else a synthetic stand-in
+// the inputs a test read from files (reported by the head test and at the end)
+static std::string g_syn_used, g_file_used;
 static void test_headrg() {
-  Npy w = L("head_w"), x8 = L("head_x"), nw = L("norm_w");
-  const int N = w.shape[0], K = w.shape[1], R = 64;
+  Npy w = Lr("head_w"), x8 = Lr("head_x"), nw = Lr("norm_w");
+  const int N = w.shape[0], K = w.shape[1], R = kRgMax;
   std::vector<uint16_t> hx((size_t)R * K);
   const uint16_t* h8 = x8.as<uint16_t>();
   for (int i = 0; i < R; ++i)
@@ -2125,10 +2134,19 @@ static void test_headrg() {
   int raw = 0;
   uint8_t* X = dsk::bf16x_encode(W, N, K, &bytes, &raw, 0);
   const dsk::GemvCfg cfg{2, 1, 16};
-  printf("head, wide (17..64 rows) with pre-normalised rows: [%d x %d]\n", N, K);
+  printf("head, wide (17..%d rows) with pre-normalised rows: [%d x %d]\n", R, N, K);
+  // the coded head has both of its paths in this input: tiles kept raw (exponents spanning more than 16 values) and tiles coded. A
+  // reference file or the synthetic stand-in (one row of 64 scaled by 64) must give more than none and fewer than all of them raw.
+  const size_t tiles = (size_t)(N / 8) * (2 * K / 64);
+  printf("  head inputs:%s%s; %d of %zu tiles raw\n", g_file_used.empty() ? "" : " files", g_file_used.c_str(), raw, tiles);
+  if (raw <= 0 || (size_t)raw >= tiles) {
+    printf("  FAIL: the coded head needs raw and coded tiles both (%d of %zu raw): this input runs one path only\n", raw, tiles);
+    g_fail++;
+  }
   for (int coded = 1; coded >= 0; --coded) {
     const uint8_t* Wc = coded ? X : W;
-    for (int M : {17, 24, 32, 33, 47, 48, 49, 63, 64}) {
+    for (int M : {17, 24, 32, 33, 47, 48, 49, 63, 64, 65, 80, 81, 96}) {
+      if (M > R) continue;
       CUDA_CHECK(cudaMemset(y0, 0xFF, (size_t)R * N * 4));
       CUDA_CHECK(cudaMemset(y1, 0xFF, (size_t)R * N * 4));
       CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)R * N * 4));
@@ -2146,8 +2164,8 @@ static void test_headrg() {
       printf("  %-5s %2d rows %s: %zu logits differ 16-row calls vs the per-CTA wide kernel, %zu per-CTA vs pre-normalised (of %zu)\n",
              coded ? "coded" : "plain", M, ok ? "ok  " : "FAIL", d01, d12, (size_t)M * N);
     }
-    for (int M : {32, 48, 64})
-      for (int rep = 0; rep < 2; ++rep)
+    for (int M : {32, 48, 64, 80, 96})
+      for (int rep = 0; rep < 2 && M <= R; ++rep)
         for (int pre = 0; pre < 2; ++pre) {
           CUDA_CHECK(cudaDeviceSynchronize());
           timespec t0, t1;
@@ -2163,10 +2181,9 @@ static void test_headrg() {
 
 // A reference file where the folder has it, else a synthetic stand-in of the same dtype, shape and layout (fixed seed per name).
 // Fp8: e4m3 bytes without NaN, exponents 4..11; Scale: ue8m0 bytes 118..125; Act: bf16 in about +-2 with a few outliers; Norm: bf16
-// near 1; Wbf: bf16 weights of about +-0.06.
-enum class Syn { Fp8, Scale, Act, Norm, Wbf };
+// near 1; Wbf: bf16 weights of about +-0.06; Head: the same with one row in 64 scaled by 64 (the coded head's raw tiles).
+enum class Syn { Fp8, Scale, Act, Norm, Wbf, Head };
 struct SynSpec { const char* name; Syn kind; std::vector<size_t> shape; };
-static std::string g_syn_used, g_file_used;
 static Npy Lr(const std::string& name) {
   static const SynSpec specs[] = {
       {"wq_a_w", Syn::Fp8, {320, 5120}},   {"wq_a_s", Syn::Scale, {10, 160}},  {"wq_a_x", Syn::Act, {8, 5120}},
@@ -2178,7 +2195,10 @@ static Npy Lr(const std::string& name) {
       {"woa_w", Syn::Fp8, {2048, 4096}},   {"woa_s", Syn::Scale, {64, 128}},   {"woa_x", Syn::Act, {8, 8192}},
       {"moe_x", Syn::Act, {8, 5120}},      {"moe_shw1", Syn::Fp8, {576, 5120}}, {"moe_shs1", Syn::Scale, {18, 160}},
       {"moe_shw3", Syn::Fp8, {576, 5120}}, {"moe_shs3", Syn::Scale, {18, 160}}, {"moe_shw2", Syn::Fp8, {5120, 576}},
-      {"moe_shs2", Syn::Scale, {160, 18}}};
+      {"moe_shs2", Syn::Scale, {160, 18}},
+      // the vocabulary head's slice of a rank (32,320 rows) and its 8 input rows: the weight as Wbf, one row in 64 scaled by 64, so that
+      // the tiles holding it span more than 16 exponents (kept raw) and the rest are coded: both of the coded head's paths run
+      {"head_w", Syn::Head, {32320, 5120}}, {"head_x", Syn::Act, {8, 5120}}};
   const std::string path = g_dir + "/" + name + ".npy";
   if (FILE* f = fopen(path.c_str(), "rb")) {
     fclose(f);
@@ -2213,7 +2233,8 @@ static Npy Lr(const std::string& name) {
       float v = (float)(rnd() % 20001) / 10000.f - 1.f;  // [-1, 1]
       if (sp->kind == Syn::Act) v = v * 2.f * (rnd() % 97 == 0 ? 8.f : 1.f);
       if (sp->kind == Syn::Norm) v = 1.f + 0.5f * v;
-      if (sp->kind == Syn::Wbf) v *= 0.06f;
+      if (sp->kind == Syn::Wbf || sp->kind == Syn::Head) v *= 0.06f;
+      if (sp->kind == Syn::Head && (i / sp->shape[1]) % 64 == 0) v *= 64.f;
       uint32_t u;
       memcpy(&u, &v, 4);
       d[i] = (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);  // round to nearest even
@@ -2230,8 +2251,8 @@ static Npy Lr(const std::string& name) {
 // given row (5 r + 3) % 8 rotated by 32 r elements. The controls (a path that must differ) are in the RMSNorm part.
 template <class T>
 static std::vector<T> rows64(const T* h8, size_t cols, size_t unit = 32) {
-  std::vector<T> v(64 * cols);
-  for (int r = 0; r < 64; ++r) {
+  std::vector<T> v((size_t)kRgMax * cols);
+  for (int r = 0; r < kRgMax; ++r) {
     const T* src = h8 + (size_t)(r < 8 ? r : (5 * r + 3) % 8) * cols;
     const size_t rot = r < 8 ? 0 : (unit * (size_t)r) % cols;
     for (size_t c = 0; c < cols; ++c) v[r * cols + c] = src[(c + rot) % cols];
@@ -2296,12 +2317,12 @@ static double time_ms(F&& f, int reps = 20) {
 }
 // TK_RG_ROWS=64 or 17,64 (test_rg only): only these row counts run, in the bit rows and the TIME lines. Unset: all.
 static std::vector<int> g_rg_rows;
-static bool rg_on(int m) { return g_rg_rows.empty() || std::find(g_rg_rows.begin(), g_rg_rows.end(), m) != g_rg_rows.end(); }
+static bool rg_on(int m) { return m <= kRgMax && (g_rg_rows.empty() || std::find(g_rg_rows.begin(), g_rg_rows.end(), m) != g_rg_rows.end()); }
 static void rg_verdict(const char* what, int m, size_t d) {
   g_fail += d != 0;
   printf("  %-44s M=%2d %s %zu outputs differ from the 8-row calls\n", what, m, d ? "FAIL" : "ok  ", d);
 }
-static const int kRgM[] = {9, 16, 17, 32, 48, 64};
+static const int kRgM[] = {9, 16, 17, 32, 48, 64, 65, 80, 81, 96};  // the ones past kRgMax are skipped (rg_on)
 
 // rg: the exact shared steps' row-group kernels. Proves: each moe_rows output equals the 8-row calls' bit for bit (gq 0, 2, 4, raw and
 // code scales); the shared expert's tasks launched on a second stream and joined before the down (phases 2 | 1 | 4) give the same bits
@@ -2317,7 +2338,7 @@ static void test_rg() {
     for (const char* p = e;;) {
       char* end;
       const long v = strtol(p, &end, 10);
-      if (end == p || v < 1 || v > 64 || (*end && *end != ',')) die("test_kernels rg: TK_RG_ROWS=%s is not a comma list of row counts 1..64", e);
+      if (end == p || v < 1 || v > kRgMax || (*end && *end != ',')) die("test_kernels rg: TK_RG_ROWS=%s is not a comma list of row counts 1..%d", e, kRgMax);
       g_rg_rows.push_back((int)v);
       if (!*end) break;
       p = end + 1;
@@ -2352,20 +2373,20 @@ static void test_rg() {
     dsk::tile_fp8(dwn, dwt, N, K, 0);
     auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(nx.as<uint16_t>(), K)));
     auto* dnw = dev<__nv_bfloat16>(nw);
-    auto *yref = dev_alloc<__nv_bfloat16>((size_t)64 * K), *y2 = dev_alloc<__nv_bfloat16>((size_t)64 * K);
-    uint8_t *q = dev_alloc<uint8_t>((size_t)64 * K), *qs = dev_alloc<uint8_t>((size_t)64 * K / 32);
+    auto *yref = dev_alloc<__nv_bfloat16>((size_t)kRgMax * K), *y2 = dev_alloc<__nv_bfloat16>((size_t)kRgMax * K);
+    uint8_t *q = dev_alloc<uint8_t>((size_t)kRgMax * K), *qs = dev_alloc<uint8_t>((size_t)kRgMax * K / 32);
     dsk::GemvCfg cfg{1, 1, 8};
     cfg.tiled = true;
-    const dsk::Fp8Seg seg{dwt, ds, dev_alloc<__nv_bfloat16>((size_t)64 * N), N};
-    for (int r0 = 0; r0 < 64; r0 += 8)  // the reference: the fused kernel's normed rows, 8 rows a call
+    const dsk::Fp8Seg seg{dwt, ds, dev_alloc<__nv_bfloat16>((size_t)kRgMax * N), N};
+    for (int r0 = 0; r0 < kRgMax; r0 += 8)  // the reference: the fused kernel's normed rows, 8 rows a call
       dsk::gemv_fp8_norm(dx + (size_t)r0 * K, dnw, 1e-20f, 8, &seg, 1, K, cfg, 0, yref + (size_t)r0 * K);
     for (int m : kRgM) {
       if (!rg_on(m)) continue;
-      CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)64 * K * 2));
+      CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)kRgMax * K * 2));
       dsk::rmsnorm(dx, dnw, m, K, 1e-20f, y2, q, qs, 0, 32 * cfg.wn * cfg.wk);
       rg_verdict("rmsnorm, the fused kernels' threads", m, diffd(y2, yref, (size_t)m * K));
     }
-    CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)64 * K * 2));
+    CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)kRgMax * K * 2));
     dsk::rmsnorm(dx, dnw, 64, K, 1e-20f, y2, q, qs, 0, 0);  // the control: D / 8 threads, another order of the squares
     const size_t dc = diffd(y2, yref, (size_t)64 * K);
     g_fail += dc == 0;
@@ -2384,8 +2405,8 @@ static void test_rg() {
       std::vector<uint16_t> hx = rows64(x.as<uint16_t>(), K);
       std::fill(hx.begin() + (size_t)21 * K, hx.begin() + (size_t)22 * K, (uint16_t)0);  // a row of zeros (inside G 2, 3 and 4's live rows)
       auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(hx));
-      uint8_t *dq = dev_alloc<uint8_t>((size_t)64 * K), *dqs = dev_alloc<uint8_t>((size_t)64 * K / 32);
-      dsk::act_quant(dx, 64, K, dq, dqs, 0);
+      uint8_t *dq = dev_alloc<uint8_t>((size_t)kRgMax * K), *dqs = dev_alloc<uint8_t>((size_t)kRgMax * K / 32);
+      dsk::act_quant(dx, kRgMax, K, dq, dqs, 0);
       dsk::Fp8Seg seg[2], ref[2], grp[2];
       std::vector<void*> frees;
       size_t wbytes = 0;
@@ -2394,14 +2415,14 @@ static void test_rg() {
         const int N = w.shape[0];
         uint8_t *dwn = dev(w), *dwt = dev_alloc<uint8_t>((size_t)N * K), *ds = dev(sc);
         dsk::tile_fp8(dwn, dwt, N, K, 0);
-        seg[i] = {dwt, ds, dev_alloc<__nv_bfloat16>((size_t)64 * N), N};
-        ref[i] = {dwt, ds, dev_alloc<__nv_bfloat16>((size_t)64 * N), N};
+        seg[i] = {dwt, ds, dev_alloc<__nv_bfloat16>((size_t)kRgMax * N), N};
+        ref[i] = {dwt, ds, dev_alloc<__nv_bfloat16>((size_t)kRgMax * N), N};
         frees.insert(frees.end(), {dwn, dwt, ds, seg[i].y, ref[i].y});
         wbytes += (size_t)N * K;
       }
       dsk::GemvCfg cfg{1, 1, sh.wk};
       cfg.tiled = true;
-      for (int r0 = 0; r0 < 64; r0 += 8) {  // the reference: 8-row calls
+      for (int r0 = 0; r0 < kRgMax; r0 += 8) {  // the reference: 8-row calls
         for (int i = 0; i < nseg; ++i) grp[i] = ref[i], grp[i].y = ref[i].y + (size_t)r0 * ref[i].N;
         dsk::gemv_fp8_multi(dq + (size_t)r0 * K, dqs + (size_t)r0 * K / 32, 8, grp, nseg, K, cfg, 0);
       }
@@ -2409,7 +2430,7 @@ static void test_rg() {
         for (int m : kRgM) {
           if (!rg_on(m)) continue;
           size_t d = 0;
-          for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)64 * seg[i].N * 2));
+          for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)kRgMax * seg[i].N * 2));
           dsk::GemvCfg cm = cfg;
           cm.mt = m > 16 ? mt : 1;
           dsk::gemv_fp8_rows(dq, dqs, m, seg, nseg, K, cm, 0);
@@ -2422,14 +2443,15 @@ static void test_rg() {
         // the tile's own test: untile(tile(x)) = x, dead rows zeros and the scale 127
         {
           const int P = K / 64, KB = K / 32;
-          std::vector<uint8_t> hq((size_t)64 * K), hs((size_t)64 * KB);
+          std::vector<uint8_t> hq((size_t)kRgMax * K), hs((size_t)kRgMax * KB);
           CUDA_CHECK(cudaMemcpy(hq.data(), dq, hq.size(), cudaMemcpyDeviceToHost));
           CUDA_CHECK(cudaMemcpy(hs.data(), dqs, hs.size(), cudaMemcpyDeviceToHost));
           size_t bad = 0, checked = 0;
-          for (int m : {17, 24, 33, 49, 64}) {
+          for (int m : {17, 24, 33, 49, 64, 65, 80, 81, 96}) {
+            if (m > kRgMax) continue;
             const int G = (m + 15) / 16;
-            uint8_t *dat = dev_alloc<uint8_t>(dsk::atile_bytes(K, G)), *dsc = dev_alloc<uint8_t>(dsk::atile_scale_bytes(K));
-            CUDA_CHECK(cudaMemset(dat, 0xAB, dsk::atile_bytes(K, G)));
+            uint8_t *dat = dev_alloc<uint8_t>(dsk::atile_bytes(K, kRgMax / 16)), *dsc = dev_alloc<uint8_t>(dsk::atile_scale_bytes(K));
+            CUDA_CHECK(cudaMemset(dat, 0xAB, dsk::atile_bytes(K, kRgMax / 16)));
             CUDA_CHECK(cudaMemset(dsc, 0xAB, dsk::atile_scale_bytes(K)));
             dsk::atile_fp8(dq, dqs, m, K, dat, dsc, false, 0);
             std::vector<uint8_t> ha(dsk::atile_bytes(K, G)), hsc(dsk::atile_scale_bytes(K));
@@ -2453,11 +2475,11 @@ static void test_rg() {
               for (int k = 0; k < K; ++k, ++checked) bad += rq[(size_t)r * K + k] != (r < m ? hq[(size_t)r * K + k] : 0);
             for (int p = 0; p < P; ++p)
               for (int gs = 0; gs < 16; ++gs)
-                for (int q = 0; q < 4; ++q)
+                for (int q = 0; q < (G > 4 ? 8 : 4); ++q)  // groups 4..7 (a call of 65 rows or more): the second block, 2 K bytes behind the first
                   for (int h = 0; h < 2; ++h, ++checked) {
                     const int row = 16 * q + gs;
                     const uint8_t want = q < G && row < m ? hs[(size_t)row * KB + 2 * p + h] : 127;
-                    bad += hsc[((size_t)(p * 16 + gs) * 4 + q) * 2 + h] != want;
+                    bad += hsc[(size_t)(q / 4) * 2 * K + ((size_t)(p * 16 + gs) * 4 + q % 4) * 2 + h] != want;
                   }
             cudaFree(dat), cudaFree(dsc);
           }
@@ -2465,11 +2487,11 @@ static void test_rg() {
           printf("  %-44s %s %zu of %zu bytes differ (untile(tile(x)) = x; dead rows zeros, scales 127)\n",
                  (std::string("tile ") + sh.name).c_str(), bad ? "FAIL" : "ok  ", bad, checked);
         }
-        uint8_t *dat = dev_alloc<uint8_t>(dsk::atile_bytes(K, 4)), *dsc = dev_alloc<uint8_t>(dsk::atile_scale_bytes(K));
+        uint8_t *dat = dev_alloc<uint8_t>(dsk::atile_bytes(K, kRgMax / 16)), *dsc = dev_alloc<uint8_t>(dsk::atile_scale_bytes(K));
         for (int w : {4, 8, 16})
-          for (int m : {17, 24, 32, 33, 48, 49, 63, 64}) {
+          for (int m : {17, 24, 32, 33, 48, 49, 63, 64, 65, 80, 81, 96}) {
             if (!rg_on(m)) continue;
-            for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)64 * seg[i].N * 2));
+            for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)kRgMax * seg[i].N * 2));
             dsk::GemvCfg cm = cfg;
             cm.rs = w;
             dsk::atile_fp8(dq, dqs, m, K, dat, dsc, false, 0);
@@ -2477,7 +2499,7 @@ static void test_rg() {
             size_t d = 0, past = 0;
             for (int i = 0; i < nseg; ++i) {
               d += diffd(seg[i].y, ref[i].y, (size_t)m * seg[i].N);
-              std::vector<uint16_t> hy((size_t)64 * seg[i].N);  // a row past M stays unwritten (0xFFFF)
+              std::vector<uint16_t> hy((size_t)kRgMax * seg[i].N);  // a row past M stays unwritten (0xFFFF)
               CUDA_CHECK(cudaMemcpy(hy.data(), seg[i].y, hy.size() * 2, cudaMemcpyDeviceToHost));
               for (size_t k = (size_t)m * seg[i].N; k < hy.size(); ++k) past += hy[k] != 0xFFFF;
             }
@@ -2485,7 +2507,7 @@ static void test_rg() {
             snprintf(what, sizeof what, "%s rs W=%d", sh.name, w);
             rg_verdict(what, m, d + past);
             if (w == 16 && m == 64) {  // the same through gemv_fp8_rows (the tile in the scratch)
-              for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)64 * seg[i].N * 2));
+              for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)kRgMax * seg[i].N * 2));
               dsk::gemv_fp8_rows(dq, dqs, m, seg, nseg, K, cm, 0);
               size_t d2 = 0;
               for (int i = 0; i < nseg; ++i) d2 += diffd(seg[i].y, ref[i].y, (size_t)m * seg[i].N);
@@ -2494,9 +2516,9 @@ static void test_rg() {
             }
           }
         for (int ctl : {1, 2})  // RED controls: slice ends one step later; slices summed in reverse. Each must differ.
-          for (int m : {33, 64}) {
+          for (int m : {33, 64, 96}) {
             if (!rg_on(m) || sh.wk < 2) continue;
-            for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)64 * seg[i].N * 2));
+            for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)kRgMax * seg[i].N * 2));
             dsk::GemvCfg cm = cfg;
             cm.rs = 16;
             dsk::atile_fp8(dq, dqs, m, K, dat, dsc, false, 0);
@@ -2508,7 +2530,7 @@ static void test_rg() {
                    ctl == 1 ? "slice ends +1 step" : "slices summed reversed", m, d ? "ok  " : "FAIL", d);
           }
         const int wrs = !strcmp(sh.name, "wq_a + wkv") ? 4 : 16;
-        for (int m : {17, 32, 64}) {
+        for (int m : {17, 32, 48, 64, 80, 96}) {
           if (!rg_on(m)) continue;
           dsk::GemvCfg cm = cfg, cr = cfg;
           cm.rs = wrs;
@@ -2530,13 +2552,13 @@ static void test_rg() {
           dsk::Fp8Seg alt[2];
           for (int i = 0; i < nseg; ++i) {
             alt[i] = ref[i];
-            alt[i].y = dev_alloc<__nv_bfloat16>((size_t)64 * ref[i].N);
+            alt[i].y = dev_alloc<__nv_bfloat16>((size_t)kRgMax * ref[i].N);
           }
           for (int r0 = 0; r0 < mc; r0 += 8) {
             for (int i = 0; i < nseg; ++i) grp[i] = alt[i], grp[i].y = alt[i].y + (size_t)r0 * alt[i].N;
             dsk::gemv_fp8_multi(dq + (size_t)r0 * K, dqs + (size_t)r0 * K / 32, std::min(8, mc - r0), grp, nseg, K, cr, 0);
           }
-          for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)64 * seg[i].N * 2));
+          for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)kRgMax * seg[i].N * 2));
           dsk::gemv_fp8_rows(dq, dqs, mc, seg, nseg, K, cfg, 0);
           size_t d = 0;
           for (int i = 0; i < nseg; ++i) d += diffd(seg[i].y, alt[i].y, (size_t)mc * seg[i].N);
@@ -2548,17 +2570,17 @@ static void test_rg() {
         }
       }
       // control, reported: the prefill GEMM against the 8-row calls (another order of sums; not a pass line)
-      for (int m : {17, 64}) {
+      for (int m : {17, 64, 96}) {
         if (!rg_on(m)) continue;
-        for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)64 * seg[i].N * 2));
+        for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)kRgMax * seg[i].N * 2));
         dsk::gemm_fp8_p(dq, dqs, m, seg, nseg, K, 0);
         size_t d = 0;
         for (int i = 0; i < nseg; ++i) d += diffd(seg[i].y, ref[i].y, (size_t)m * seg[i].N);
         printf("  control %-12s M=%2d: the prefill GEMM differs from the 8-row calls at %zu outputs\n", sh.name, m, d);
       }
       int last_m = 0;
-      for (int m : {17, 32, 64}) last_m = rg_on(m) ? m : last_m;
-      for (int m : {17, 32, 64}) {
+      for (int m : {17, 32, 48, 64, 80, 96}) last_m = rg_on(m) ? m : last_m;
+      for (int m : {17, 32, 48, 64, 80, 96}) {
         if (!rg_on(m)) continue;
         const double tw = time_ms([&] { dsk::gemm_fp8_p(dq, dqs, m, seg, nseg, K, 0); });
         const double tg = time_ms([&] {
@@ -2587,16 +2609,16 @@ static void test_rg() {
     uint8_t *dgn = dev(gw), *dgt = dev_alloc<uint8_t>(gw.data.size());
     dsk::tile_fp8(dgn, dgt, E, 2 * K, 0);
     auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(nx.as<uint16_t>(), K)));
-    float *l1 = dev_alloc<float>((size_t)64 * E), *l2 = dev_alloc<float>((size_t)64 * E);
+    float *l1 = dev_alloc<float>((size_t)kRgMax * E), *l2 = dev_alloc<float>((size_t)kRgMax * E);
     const dsk::GemvCfg cfg{1, 1, 8};
-    for (int r0 = 0; r0 < 64; r0 += 8) dsk::gemv_bf16(dx + (size_t)r0 * K, 8, dgt, E, K, l1 + (size_t)r0 * E, nullptr, cfg, false, 0);
+    for (int r0 = 0; r0 < kRgMax; r0 += 8) dsk::gemv_bf16(dx + (size_t)r0 * K, 8, dgt, E, K, l1 + (size_t)r0 * E, nullptr, cfg, false, 0);
     for (int m : kRgM) {
       if (!rg_on(m)) continue;
-      CUDA_CHECK(cudaMemset(l2, 0xFF, (size_t)64 * E * 4));
+      CUDA_CHECK(cudaMemset(l2, 0xFF, (size_t)kRgMax * E * 4));
       dsk::gemv_bf16_rows(dx, m, dgt, E, K, l2, cfg, 0);
       rg_verdict("gate", m, diffd(l1, l2, (size_t)m * E));
     }
-    for (int m : {17, 32, 64}) {
+    for (int m : {17, 32, 48, 64, 80, 96}) {
       if (!rg_on(m)) continue;
       const double tw = time_ms([&] { dsk::gemm_bf16_p(dx, m, dgt, E, K, l2, 0); });
       const double tg = time_ms([&] {
@@ -2616,24 +2638,24 @@ static void test_rg() {
     uint8_t *dw = dev(w), *ds = dev(sc), *dwt = dev_alloc<uint8_t>(w.data.size());
     dsk::tile_fp8(dw, dwt, N, K, 0);
     auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(x.as<uint16_t>(), (size_t)G * K)));
-    auto *y1 = dev_alloc<__nv_bfloat16>((size_t)64 * N), *y2 = dev_alloc<__nv_bfloat16>((size_t)64 * N);
-    auto *q1 = dev_alloc<uint8_t>((size_t)64 * N), *s1 = dev_alloc<uint8_t>((size_t)64 * N / 32);
-    auto *q2 = dev_alloc<uint8_t>((size_t)64 * N), *s2 = dev_alloc<uint8_t>((size_t)64 * N / 32);
+    auto *y1 = dev_alloc<__nv_bfloat16>((size_t)kRgMax * N), *y2 = dev_alloc<__nv_bfloat16>((size_t)kRgMax * N);
+    auto *q1 = dev_alloc<uint8_t>((size_t)kRgMax * N), *s1 = dev_alloc<uint8_t>((size_t)kRgMax * N / 32);
+    auto *q2 = dev_alloc<uint8_t>((size_t)kRgMax * N), *s2 = dev_alloc<uint8_t>((size_t)kRgMax * N / 32);
     const dsk::GemvCfg cfg{1, 4, 4};
     const size_t ldx = (size_t)G * K;
-    for (int r0 = 0; r0 < 64; r0 += 8)
+    for (int r0 = 0; r0 < kRgMax; r0 += 8)
       dsk::gemv_woa(dx + r0 * ldx, 8, dwt, ds, N, K, N / G, y1 + (size_t)r0 * N, cfg, false, 0, q1 + (size_t)r0 * N,
                     s1 + (size_t)r0 * N / 32);
     for (int m : kRgM) {
       if (!rg_on(m)) continue;
-      CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)64 * N * 2));
-      CUDA_CHECK(cudaMemset(q2, 0xFF, (size_t)64 * N));
-      CUDA_CHECK(cudaMemset(s2, 0xFF, (size_t)64 * N / 32));
+      CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)kRgMax * N * 2));
+      CUDA_CHECK(cudaMemset(q2, 0xFF, (size_t)kRgMax * N));
+      CUDA_CHECK(cudaMemset(s2, 0xFF, (size_t)kRgMax * N / 32));
       dsk::gemv_woa_rows(dx, m, dwt, ds, N, K, N / G, y2, cfg, 0, q2, s2);
       rg_verdict("wo_a + act_quant", m,
                  diffd(y1, y2, (size_t)m * N) + diffd(q1, q2, (size_t)m * N) + diffd(s1, s2, (size_t)m * N / 32));
     }
-    for (int m : {17, 32, 64}) {
+    for (int m : {17, 32, 48, 64, 80, 96}) {
       if (!rg_on(m)) continue;
       const double tw = time_ms([&] { dsk::gemm_woa_p(dx, m, dwt, ds, N, K, N / G, nullptr, q2, s2, 0); });
       const double tg = time_ms([&] {
@@ -2701,21 +2723,22 @@ static void test_rg() {
     };
     const dsk::MoeWeights poolc = with_code(pool, "moe pool"), poolc98 = with_code(pool98, "moe pool98");
     auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(x.as<uint16_t>(), D)));
-    uint8_t *dq = dev_alloc<uint8_t>((size_t)64 * D), *dqs = dev_alloc<uint8_t>((size_t)64 * D / 32);
-    dsk::act_quant(dx, 64, D, dq, dqs, 0);
+    uint8_t *dq = dev_alloc<uint8_t>((size_t)kRgMax * D), *dqs = dev_alloc<uint8_t>((size_t)kRgMax * D / 32);
+    dsk::act_quant(dx, kRgMax, D, dq, dqs, 0);
     uint8_t *ws8 = dev_alloc<uint8_t>(dsk::moe_workspace_bytes()), *wsr = dev_alloc<uint8_t>(dsk::moe_rows_workspace_bytes());
     CUDA_CHECK(cudaMemset(ws8, 0, dsk::moe_workspace_bytes()));
-    uint8_t* wsp = dev_alloc<uint8_t>(dsk::moe_prefill_workspace_bytes(64, kPoolE));
-    float *y1 = dev_alloc<float>((size_t)64 * D), *y2 = dev_alloc<float>((size_t)64 * D);
-    int* didx = dev_alloc<int>(384);
-    float* dwts = dev_alloc<float>(384);
+    uint8_t* wsp = dev_alloc<uint8_t>(dsk::moe_prefill_workspace_bytes(kRgMax, kPoolE));
+    float *y1 = dev_alloc<float>((size_t)kRgMax * D), *y2 = dev_alloc<float>((size_t)kRgMax * D);
+    int* didx = dev_alloc<int>(kRgMax * 6);
+    float* dwts = dev_alloc<float>(kRgMax * 6);
     {  // k_moe_down_ra: what the compiler and the occupancy calculator say (the design wants 2 blocks an SM)
       for (int cs = 0; cs < 2; ++cs) {
         int regs = 0;
         size_t smem = 0;
         const int occ = dsk::moe_down_ra_blocks_per_sm(cs, &regs, &smem);
-        printf("  k_moe_down_ra %s: %d registers a thread, %zu B of static shared memory a block, %d blocks an SM by cudaOccupancyMaxActiveBlocksPerMultiprocessor (128 threads)\n",
-               cs ? "code" : "raw ", regs, smem, occ);
+        printf("  k_moe_down_ra %s, built for %d rows: %d registers a thread, %zu B of static shared memory a block, %d blocks an SM by cudaOccupancyMaxActiveBlocksPerMultiprocessor (128 threads)\n",
+               cs ? "code" : "raw ", kRgMax, regs, smem, occ);
+        g_fail += occ < 2;  // pass line 4: two blocks an SM at every row count the build takes (80 and 96 share the 96-row kernel)
       }
     }
     const char* rname[] = {"moe spread", "moe shared", "moe same 6", "moe copy-like", "moe serving-like", "moe odd union"};
@@ -2723,12 +2746,12 @@ static void test_rg() {
     // popularity curve p(rank) ~ (rank + 1)^-0.75 (a fixed LCG, rank r = expert (37 r + 5) % 128), so that rows overlap the way a
     // router's rows do. The 0.75 was chosen by a host simulation to give a union of about 107 experts at 64 rows, the figure
     // DESIGN.md 13.3 gives for serving (ESTIMATED there, interpolated); the union the run really has is printed on every line.
-    std::vector<int> serving(384);
+    std::vector<int> serving(kRgMax * 6);
     {
       double cdf[kPoolE], tot = 0;
       for (int r = 0; r < kPoolE; ++r) cdf[r] = (tot += std::pow(r + 1.0, -0.75));
       uint32_t sr = 77031;
-      for (int r = 0; r < 64; ++r)
+      for (int r = 0; r < kRgMax; ++r)
         for (int k = 0; k < 6; ++k)
           for (;;) {
             sr = sr * 1664525u + 1013904223u;
@@ -2770,11 +2793,11 @@ static void test_rg() {
       // HASH-1: the decode path's outputs at 1..8 rows (the serving-like rows' picks; raw and code scales), FNV-1a over the y bytes.
       // A build that changes the decode kernels must print the same hashes as the build before it: the rows above time it, these
       // check its bits (rg's own reference is these kernels, so it cannot).
-      CUDA_CHECK(cudaMemcpy(didx, serving.data(), 384 * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(didx, serving.data(), kRgMax * 6 * 4, cudaMemcpyHostToDevice));
       {
-        std::vector<float> hw(384);
-        for (int i = 0; i < 384; ++i) hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
-        CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 384 * 4, cudaMemcpyHostToDevice));
+        std::vector<float> hw(kRgMax * 6);
+        for (int i = 0; i < kRgMax * 6; ++i) hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
+        CUDA_CHECK(cudaMemcpy(dwts, hw.data(), kRgMax * 6 * 4, cudaMemcpyHostToDevice));
       }
       for (int cs = 0; cs < 2; ++cs) {
         printf("  HASH-1 %s:", cs ? "code" : "raw ");
@@ -2815,28 +2838,28 @@ static void test_rg() {
     }
     // routing 5: 39 experts (an ODD union: the shared half-units of k_moe_down_ra then straddle the old kernel's rounds); bit rows only
     for (int routing = 0; routing < 6; ++routing) {
-      std::vector<int> hi(384);
-      std::vector<float> hw(384);
-      for (int r = 0; r < 64; ++r)
+      std::vector<int> hi(kRgMax * 6);
+      std::vector<float> hw(kRgMax * 6);
+      for (int r = 0; r < kRgMax; ++r)
         for (int k = 0; k < 6; ++k) {
           const int i = r * 6 + k;
           hi[i] = routing == 0 ? (i * 37 + 11) % kPoolE : routing == 1 ? (r * 3 + k * 5) % 40 : routing == 2 ? (k * 9 + 1) % 40
                   : routing == 3 ? (k < 4 ? k * 11 + 2 : 40 + 20 * (k - 4) + r / 5) : routing == 4 ? serving[i] : (r * 3 + k * 5) % 39;
           hw[i] = 0.05f + 0.9f * (float)((i * 7919) % 101) / 101.f;
         }
-      CUDA_CHECK(cudaMemcpy(didx, hi.data(), 384 * 4, cudaMemcpyHostToDevice));
-      CUDA_CHECK(cudaMemcpy(dwts, hw.data(), 384 * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(didx, hi.data(), kRgMax * 6 * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(dwts, hw.data(), kRgMax * 6 * 4, cudaMemcpyHostToDevice));
       std::vector<int> un(hi);
       std::sort(un.begin(), un.end());
       const size_t nun = std::unique(un.begin(), un.end()) - un.begin();
-      for (int r0 = 0; r0 < 64; r0 += 8)  // the reference: 8-row calls (the engine's variants: up 0, down 4)
+      for (int r0 = 0; r0 < kRgMax; r0 += 8)  // the reference: 8-row calls (the engine's variants: up 0, down 4)
         dsk::moe(dq + (size_t)r0 * D, dqs + (size_t)r0 * D / 32, 8, didx + r0 * 6, dwts + r0 * 6, pool, ws8, y1 + (size_t)r0 * D,
                  dsk::MoeCfg{}, 0);
       for (int cs = 0; cs < 2; ++cs)
         for (int gq : {0, 2, 4})
           for (int m : kRgM) {
             if (!rg_on(m)) continue;
-            CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)64 * D * 4));
+            CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)kRgMax * D * 4));
             CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
             dsk::moe_rows(dq, dqs, m, didx, dwts, cs ? poolc : pool, wsr, y2, 0, gq);
             char what[64];
@@ -2849,10 +2872,11 @@ static void test_rg() {
       // Its control: the same sequence with the shared launch skipped (the workspace holds 0xAB there) must differ.
       for (int cs = 0; cs < 2; ++cs)
         for (int m : kRgM) {
+          if (!rg_on(m)) continue;
           const dsk::MoeWeights& pw = cs ? poolc : pool;
           for (int skip = 0; skip < 2; ++skip) {
             CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)64 * D * 4));
+            CUDA_CHECK(cudaMemset(y2, 0xFF, (size_t)kRgMax * D * 4));
             CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
             // the memsets run on the legacy stream, which the non-blocking streams below do not wait for: finish them first, or
             // the 0xAB fill can land after the shared launch has written its slots
@@ -2892,8 +2916,8 @@ static void test_rg() {
       // phases (the shared launch on a side stream, the routed up, the join, the down). The controls (setter 2: a tile's routed experts
       // summed in descending order; 3: no bf16 rounding of a unit's output) must differ from k_moe_down_rg, or these rows cannot fail.
       {
-        float *y3 = dev_alloc<float>((size_t)64 * D), *y1b = dev_alloc<float>((size_t)64 * D), *y4 = dev_alloc<float>((size_t)64 * D);
-        for (int r0 = 0; r0 < 64; r0 += 8)  // the 98 % pool's 8-row reference
+        float *y3 = dev_alloc<float>((size_t)kRgMax * D), *y1b = dev_alloc<float>((size_t)kRgMax * D), *y4 = dev_alloc<float>((size_t)kRgMax * D);
+        for (int r0 = 0; r0 < kRgMax; r0 += 8)  // the 98 % pool's 8-row reference
           dsk::moe(dq + (size_t)r0 * D, dqs + (size_t)r0 * D / 32, 8, didx + r0 * 6, dwts + r0 * 6, pool98, ws8, y1b + (size_t)r0 * D,
                    dsk::MoeCfg{}, 0);
         float* YR[2] = {y1, y1b};
@@ -2906,7 +2930,7 @@ static void test_rg() {
                 if (!rg_on(m)) continue;
                 for (int ra = 0; ra < 2; ++ra) {
                   dsk::set_moe_down_async(ra);
-                  CUDA_CHECK(cudaMemset(ra ? y3 : y2, 0xFF, (size_t)64 * D * 4));
+                  CUDA_CHECK(cudaMemset(ra ? y3 : y2, 0xFF, (size_t)kRgMax * D * 4));
                   CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
                   dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, ra ? y3 : y2, 0, gq);
                 }
@@ -2920,7 +2944,7 @@ static void test_rg() {
                   for (int nch : {1, 4}) {
                     dsk::set_moe_down_async(1);
                     dsk::set_moe_down_nch(nch);
-                    CUDA_CHECK(cudaMemset(y4, 0xFF, (size_t)64 * D * 4));
+                    CUDA_CHECK(cudaMemset(y4, 0xFF, (size_t)kRgMax * D * 4));
                     CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
                     dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, y4, 0, gq);
                     dsk::set_moe_down_nch(3);
@@ -2940,7 +2964,7 @@ static void test_rg() {
               if (!rg_on(m)) continue;
               dsk::set_moe_down_async(1);
               CUDA_CHECK(cudaDeviceSynchronize());
-              CUDA_CHECK(cudaMemset(y3, 0xFF, (size_t)64 * D * 4));
+              CUDA_CHECK(cudaMemset(y3, 0xFF, (size_t)kRgMax * D * 4));
               CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
               CUDA_CHECK(cudaDeviceSynchronize());
               cudaStream_t sm, ss;
@@ -2979,7 +3003,7 @@ static void test_rg() {
                   for (int ff : {0, f}) {
                     dsk::set_moe_up_form(ff);
                     float* yo = ff ? y3 : y2;
-                    CUDA_CHECK(cudaMemset(yo, 0xFF, (size_t)64 * D * 4));
+                    CUDA_CHECK(cudaMemset(yo, 0xFF, (size_t)kRgMax * D * 4));
                     CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
                     dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, yo, 0, gq);
                   }
@@ -3001,7 +3025,7 @@ static void test_rg() {
               for (int ctl : {2, 3}) {
                 for (int ra : {0, ctl}) {
                   dsk::set_moe_down_async(ra);
-                  CUDA_CHECK(cudaMemset(ra ? y3 : y2, 0xFF, (size_t)64 * D * 4));
+                  CUDA_CHECK(cudaMemset(ra ? y3 : y2, 0xFF, (size_t)kRgMax * D * 4));
                   CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
                   dsk::moe_rows(dq, dqs, mc, didx, dwts, *PW[pi][cs], wsr, ra ? y3 : y2, 0, 0);
                 }
@@ -3015,7 +3039,7 @@ static void test_rg() {
         CUDA_CHECK(cudaDeviceSynchronize());
         cudaFree(y3), cudaFree(y1b);
       }
-      for (int m : {17, 32, 64}) {
+      for (int m : {17, 32, 48, 64, 80, 96}) {
         if (!rg_on(m)) continue;
         const double tw = time_ms([&] { dsk::moe_prefill(dq, dqs, m, didx, dwts, kPoolE, pool, wsp, y2, 0); }, 10);
         const double tg = time_ms([&] {
@@ -3042,7 +3066,7 @@ static void test_rg() {
       //  plain (moe_prefill): phases 1 bucketing, 2 shared expert, 4 routed up (k_moe_up_ws), 8 down (k_moe_down_p, the combine
       //    fused at these sizes), 16 combine. Its bucketing re-zeroes the fused combine's counters, so up and down are timed
       //    WITH the bucketing (1 | 4 and 1 | 8 | 16) and the bucketing alone (1) is printed; "alone" = the difference of two medians.
-      for (int m : {17, 32, 64}) {
+      for (int m : {17, 32, 48, 64, 80, 96}) {
         if (!rg_on(m) || routing == 5) continue;
         const char* mode = g_cold ? "cold" : "warm";
         auto mp = [&](int ph) { dsk::MoePCfg c; c.phases = ph; return c; };

@@ -35,7 +35,7 @@ struct RowCand {   // one rank's view of one row
 };
 static_assert(sizeof(RowCand) % 16 == 0, "RowCand");
 constexpr int kHdr = 16;  // rank 0's control word, padded
-// a rank's contribution: the control word and a RowCand per block (RB = sample's max_rows: kLowRows or kMaxRows)
+// a rank's contribution: the control word and a RowCand per row (RB = sample's max_rows: kLowRows, kDecodeRows, kStdWideRows or kMaxRows)
 template <int RB>
 constexpr uint32_t kBytes = kHdr + RB * sizeof(RowCand);
 constexpr int kChunks = sizeof(RowCand) / 16;
@@ -93,9 +93,10 @@ __device__ __forceinline__ int bin_of(float m, float l) {
 }
 
 // RB rows (the step's at most RB): the instance of kLowRows is the kernel of before B4, launch and bytes alike,
-// the one of kDecodeRows serves steps of 9..16 rows; both a block per row (G = RB). wide64: kMaxRows rows in G = 16
+// the one of kDecodeRows serves steps of 9..16 rows; both a block per row (G = RB). wide64: kStdWideRows rows in G = 16
 // blocks (a kernel that waits must have every block resident), block g taking rows g, g + 16, .. in turn, each row
-// by the same arithmetic.
+// by the same arithmetic; the 96-row instance (a 96 build, steps of 65 to 96 rows) is the same kernel with 6 rows a block, and
+// the instance of 64 stays for the steps of 17 to 64 rows.
 template <int RB>
 constexpr int sample_grid() { return RB < 16 ? RB : 16; }
 template <int RB>
@@ -111,6 +112,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   __shared__ int ci[kCand];
   constexpr int G = sample_grid<RB>(), PER = RB / G;
   __shared__ __align__(16) RowCand all[PER][kRanks];
+  static_assert(RB % G == 0 && (size_t)PER * kRanks * sizeof(RowCand) <= 16 * 1024, "sample: a block's rows' candidates fit its shared memory");
   __shared__ float uv[kRanks * kCand];
   __shared__ int ui[kRanks * kCand];
   __shared__ uint32_t s_ctl, s_ctl_hi;
@@ -456,11 +458,14 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
   else if (max_rows == kDecodeRows)
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
                  fb, counter, ss, relax, lpmin);
-  else if (max_rows == kMaxRows)
+  else if (max_rows == kStdWideRows)
+    attn::launch(k_sample<kStdWideRows>, dim3(sample_grid<kStdWideRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
+                 outs, fb, counter, ss, relax, lpmin);
+  else if (kMaxRows > kStdWideRows && max_rows == kMaxRows)  // a 96 build: the instance of the steps of 65 to 96 rows
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
                  outs, fb, counter, ss, relax, lpmin);
   else
-    die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
+    die("sample: max_rows %d (%d, %d, %d or %d)", max_rows, kLowRows, kDecodeRows, kStdWideRows, kMaxRows);
 }
 
 }  // namespace model::ops

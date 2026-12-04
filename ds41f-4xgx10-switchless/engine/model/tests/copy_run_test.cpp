@@ -336,6 +336,19 @@ void h4_settings() {
   say(cap_idx(8) == 0 && cap_idx(32) == 1 && cap_idx(64) == 2, "H4: the ladder's top by ROWS");
   say(exact_mask(8) == 0 && exact_mask(32) == (1 << 3) && exact_mask(64) == ((1 << 3) | (1 << 7)), "H4: the exact buckets by ROWS");
   say(bucket_rows(kBucket32) == 32 && bucket_rows(kBucket64) == 64, "H4: the bucket indices name 32 and 64 rows");
+  // the table of ten (the wide bodies of a 96 build): the eight before, then 80 and 96 rows; a copy step never reaches them (63 drafts at most)
+  {
+    const int want[10] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96};
+    bool ok = true;
+    for (int i = 0; i < 10; ++i) ok = ok && bucket_rows(i) == want[i];
+    say(ok, "H4: the buckets are 20 24 28 32 40 48 56 64 80 96 rows");
+    say(bucket_of_rows(17) == 0 && bucket_of_rows(33) == 4 && bucket_of_rows(64) == 7, "H4: 17 to 64 rows keep their buckets");
+    say(bucket_of_rows(65) == 8 && bucket_of_rows(80) == 8 && bucket_of_rows(81) == 9 && bucket_of_rows(96) == 9,
+        "H4: 65 to 80 rows are bucket 8, 81 to 96 bucket 9");
+    say((exact_mask(64) >> 8) == 0 && (exact_mask(32) >> 8) == 0, "H4: no exact body past bucket 7: a long step stays within 64 rows");
+    say(copy_fit(64, exact_mask(64)) == 63 && copy_fit(95, exact_mask(64)) == 63,
+        "H2: more than 63 drafts fit to 63 (the 64-row body), never to a body of 80 or 96 rows");
+  }
   // the same on two ranks, or the start stops: Settings compares word for word
   Settings a{1, 8, 64, 32, 0}, b = a;
   say(std::memcmp(&a, &b, sizeof a) == 0, "H4: equal settings compare equal");
