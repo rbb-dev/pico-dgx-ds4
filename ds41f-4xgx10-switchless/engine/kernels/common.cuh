@@ -204,6 +204,15 @@ __device__ __forceinline__ void cp_bulk(uint32_t dst, const void* src, uint32_t 
 // thread and composes with the synchronisation around it: every reader fences, a __syncwarp, then one lane issues the copy.
 __device__ __forceinline__ void fence_proxy_async_smem() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 
+// True in exactly one lane of the warp (PTX ISA, elect.sync, sm_90: the same lane every time). Every lane of the warp calls it. For one
+// lane's work that every lane could write as `if (lane == 0)`: the compiler wraps that form in a loop over the active lanes (an ELECT, the
+// operands broadcast, a branch back), elect.sync does not.
+__device__ __forceinline__ bool elect_one_sync() {
+  uint32_t one;
+  asm volatile("{\n .reg .pred q;\n elect.sync _|q, 0xffffffff;\n selp.u32 %0, 1, 0, q;\n}" : "=r"(one));
+  return one != 0;
+}
+
 // Programmatic dependent launch: let the next kernel in the stream start launching, and wait for
 // the previous one (its memory included) before touching anything it produced. Both are no-ops for
 // a kernel launched without the PDL attribute.

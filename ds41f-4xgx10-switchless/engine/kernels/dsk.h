@@ -366,6 +366,13 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
 // 3: each expert's output added without its bf16 rounding).
 int moe_down_async();
 void set_moe_down_async(int v);
+// DSGB10_DOWN_NCH=3|1|4 (unset: 3, today's code and launch; anything else dies; read once, at the first call): k_moe_down_ra's form for the code
+// scales: 3 a unit's weights in three bulk copies and its code words in a fourth, 1 one bulk copy a unit, the code words by a plain load a
+// unit ahead, the union built in two parts with the first unit asked for between them, and the pass's operands in k_moe_up_rg's form 3
+// (moe.cu, DownRaSmem): the same bits; 4 today's three copies with that pass form alone (same bits). A test control; the raw-scale kernel
+// and the controls of set_moe_down_async keep NCH 3.
+int moe_down_nch();
+void set_moe_down_nch(int v);  // tests: 1, 3 or 4
 // DSK_MOE_UPF=0..3 (unset: 3, the served form): how the exact MoE's up kernel (k_moe_up_rg) brings a routed task's operands
 // to its MMAs (moe.cu); the same bits in every form. set_moe_up_form: the kernel test's way to time each form in one run.
 int moe_up_form();

@@ -2892,7 +2892,7 @@ static void test_rg() {
       // phases (the shared launch on a side stream, the routed up, the join, the down). The controls (setter 2: a tile's routed experts
       // summed in descending order; 3: no bf16 rounding of a unit's output) must differ from k_moe_down_rg, or these rows cannot fail.
       {
-        float *y3 = dev_alloc<float>((size_t)64 * D), *y1b = dev_alloc<float>((size_t)64 * D);
+        float *y3 = dev_alloc<float>((size_t)64 * D), *y1b = dev_alloc<float>((size_t)64 * D), *y4 = dev_alloc<float>((size_t)64 * D);
         for (int r0 = 0; r0 < 64; r0 += 8)  // the 98 % pool's 8-row reference
           dsk::moe(dq + (size_t)r0 * D, dqs + (size_t)r0 * D / 32, 8, didx + r0 * 6, dwts + r0 * 6, pool98, ws8, y1b + (size_t)r0 * D,
                    dsk::MoeCfg{}, 0);
@@ -2916,6 +2916,23 @@ static void test_rg() {
                 const size_t dold = diffd(y2, y3, (size_t)m * D);
                 g_fail += dold != 0;
                 if (dold) printf("  %-44s M=%2d FAIL %zu outputs differ from k_moe_down_rg\n", what, m, dold);
+                if (cs) {  // NCH 1 (DSGB10_DOWN_NCH=1: one bulk copy a unit, the code words a unit ahead, the pass's operands in form 3) and NCH 3 + D2 (DSGB10_DOWN_NCH=4: today's three copies, the pass's operands in form 3) against the 8-row calls, k_moe_down_rg and NCH 3, over the whole y
+                  for (int nch : {1, 4}) {
+                    dsk::set_moe_down_async(1);
+                    dsk::set_moe_down_nch(nch);
+                    CUDA_CHECK(cudaMemset(y4, 0xFF, (size_t)64 * D * 4));
+                    CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+                    dsk::moe_rows(dq, dqs, m, didx, dwts, *PW[pi][cs], wsr, y4, 0, gq);
+                    dsk::set_moe_down_nch(3);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    char what1[112];
+                    snprintf(what1, sizeof what1, "%s %s", what, nch == 1 ? "NCH 1" : "NCH 3 + D2");
+                    rg_verdict(what1, m, diffd(YR[pi], y4, (size_t)m * D));
+                    const size_t d3 = diffd(y3, y4, (size_t)m * D), drg = diffd(y2, y4, (size_t)m * D);
+                    g_fail += d3 != 0 || drg != 0;
+                    if (d3 || drg) printf("  %-44s M=%2d FAIL %zu outputs differ from NCH 3, %zu from k_moe_down_rg\n", what1, m, d3, drg);
+                  }
+                }
               }
         for (int pi = 0; pi < 2; ++pi)
           for (int cs = 0; cs < 2; ++cs)

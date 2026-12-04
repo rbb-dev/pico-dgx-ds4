@@ -17,6 +17,14 @@ target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)
 
+# k_moe_down_ra's NCH 1 (one bulk copy a unit, ...) against NCH 3 and k_moe_down_rg: bits, the controls that must differ, TIME-A (tests/test_moedown.cu);
+# moe.cu built a second time with its test hooks (DSK_DOWNFIX_TEST) into this binary only; the engine's moe.cu object is the library's, unchanged.
+# Built on request only.
+add_library(dsk_moe_down OBJECT EXCLUDE_FROM_ALL moe.cu)
+target_compile_definitions(dsk_moe_down PRIVATE DSK_DOWNFIX_TEST=1)
+add_executable(test_moedown EXCLUDE_FROM_ALL tests/test_moedown.cu $<TARGET_OBJECTS:dsk_moe_down>)
+target_link_libraries(test_moedown dsk_kernels)
+
 add_executable(bench_kernels tests/bench_kernels.cu)
 target_link_libraries(bench_kernels dsk_kernels)
 # whether the e4m3 x e2m1 MMA ignores the e2m1 container's padding bits, and the unpack forms' SASS (not run by the build)
