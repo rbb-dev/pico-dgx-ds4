@@ -25,7 +25,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 # build: 4 groups of 16 rows) or 96 (6 groups: steps of 65 to 96 rows). Every target gets it, so the kernels, the model, the server and the
 # tests agree on one limit (a mismatch is a static_assert in model/ops.h). A 96 build is a separate build directory: -DDSK_WIDE_ROWS=96.
 # The row limit of a start is DSGB10_WIDE (model/spec.cu), at most this.
-set(DSK_WIDE_ROWS 64 CACHE STRING "rows of the widest step and of the widest row-group call: 64 or 96")
+set(DSK_WIDE_ROWS 96 CACHE STRING "rows of the widest step and of the widest row-group call: 64 or 96")
 if(NOT DSK_WIDE_ROWS STREQUAL "64" AND NOT DSK_WIDE_ROWS STREQUAL "96")
   message(FATAL_ERROR "DSK_WIDE_ROWS must be 64 or 96, not ${DSK_WIDE_ROWS}")
 endif()

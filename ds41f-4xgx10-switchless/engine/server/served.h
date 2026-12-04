@@ -46,8 +46,9 @@ inline constexpr Flag kFlags[] = {
 };
 inline constexpr Env kEnv[] = {
     {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},       {"DSGB10_PF_TUNE", "hc,small,down"},
-    {"DSGB10_BUDGET", "1"},        {"DSGB10_DRAFT1", "6"},           {"DSGB10_WIDE", "64"},
-    {"DSGB10_WIDE_COST", "24,2.2,57,1.1"},                           {"DSGB10_HEAD4_C1", "1"},
+    {"DSGB10_BUDGET", "1"},        {"DSGB10_WIDE_S", "3"},           {"DSGB10_DOWN_NCH", "4"},
+    {"DSGB10_DRAFT_MAX", "7"},     {"DSGB10_DRAFT_DYN", "4"},        {"DSGB10_DRAFT1", "4"},           {"DSGB10_WIDE", "96"},
+    {"DSGB10_WIDE_COST", "15.5,3.33,57,1.1"},                           {"DSGB10_HEAD4_C1", "1"},
     {"DSGB10_CF_ALPHA", "1.0"},    {"DSGB10_BATCH_CF", "1"},         {"DSGB10_BATCH_TRIM", "1"},
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                            {"DSGB10_CERT", "1"},
     {"DSGB10_RING_DIRECT", "2"},   {"DSGB10_WIDE_SH", "1"},          {"DSGB10_WIDE_AR", "2"},
@@ -55,6 +56,8 @@ inline constexpr Env kEnv[] = {
     // exact shared steps: a request's bits are the same alone and beside others (docs/batching.md)
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},      {"DSGB10_WIDE_EXACT_MT", "2"},
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "1"},    {"DSK_MOE_DOWN", "1"},
+    // the store: every pair a move copies is summed on the device; a pair that differs stops the rank (model/state.cu)
+    {"DSGB10_MOVE_CHECK", "1"},
 };
 #else
 inline constexpr Flag kFlags[1] = {{nullptr, nullptr, false}};

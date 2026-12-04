@@ -164,7 +164,7 @@ struct Cmd {
   int32_t spec = 0;
   int32_t spec_drafts = 5;   // drafts verified per step, at most
   float spec_thresh = -1.f;  // verify d_j while survival[j - 1] >= this; < 0: lambda * dC (SpecRate)
-  float spec_cost[3] = {19.4f, 3.6f, 3.3f};  // ms: a step of one row, each further row (dC), a draft pass
+  float spec_cost[3] = {16.06f, 2.77f, 2.73f};  // ms: a step of one row, each further row (dC), a draft pass
   int32_t spec_force = -1;   // kCmdRows: draft from this token, not the sampled one (teacher-forced checks)
   int32_t spec_probe[model::ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // kCmdRows, EXPERIMENT: SpecCfg::probe
   // the gate (model::ops kGate*): kGateThresh uses spec_thresh / spec_cost, the others spec_row_ms, the

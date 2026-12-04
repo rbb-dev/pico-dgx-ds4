@@ -628,7 +628,8 @@ void Model::Impl::make_store() {
 #endif
   store_dev = std::make_unique<EngineDev>(*this);
   core = std::make_unique<StoreCore>(g, *store_dev, calloc.get());
-  {  // every build, off unless asked for: every moved pair is summed on the device and the rank stops when one differs (the same on four ranks)
+  {  // every build; on in the served settings (served.h), off in the other modes unless asked for: every moved pair is summed on
+     // the device and the rank stops when one differs (the same on four ranks)
     const char* mc = std::getenv("DSGB10_MOVE_CHECK");
     core->move_check = mc && std::atoi(mc) != 0;
   }

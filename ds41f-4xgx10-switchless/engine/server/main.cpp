@@ -450,7 +450,7 @@ struct Args {
   std::string node_stats_addr, node_stats_rails[2];  // from the fleet file: that address, the rails' devices
   int spec_drafts = -1;  // -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
   float spec_thresh = -1.f;
-  float spec_cost[3] = {19.4f, 3.6f, 3.3f};
+  float spec_cost[3] = {16.06f, 2.77f, 2.73f};
   int spec_gate = model::ops::kGateThresh;
   float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
 };
