@@ -348,7 +348,7 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
     *counter += 1;
     cudaGraphSetConditional(hsw, (unsigned)ops::spec_body(d->rows));  // wide64: a bucket's body past kDecodeRows
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
-    cudaGraphSetConditional(hpass, (unsigned)(S - 1));
+    cudaGraphSetConditional(hpass, (unsigned)ops::pass_body(S));  // a body for every count 1 .. kMaxSess (spec_batch.h)
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
   }
 }
@@ -804,7 +804,12 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 131072;  // wide64: the one-pass drafter's 80 rows of wq_a + wkv (72 KB)
+  // The one-pass drafter's largest gather, for kWideRows rows: the hc projection chunks, this rank's 10 chunks of 25 floats a row (1,000 B a
+  // row, dspark.cu bmix), and wq_a + wkv's outputs (320 + 128 bf16, 896 B a row). A block of a fixed size died from 27 entries in one pass.
+  static constexpr uint32_t kRowBytes = 10 * 25 * 4;
+  static constexpr uint32_t kBlock = ((uint32_t)dspark::kWideRows * kRowBytes + 255) / 256 * 256;
+  static_assert(kBlock >= (uint32_t)dspark::kWideRows * kRowBytes, "the gather block holds the hc chunks of a pass of kWideRows rows");
+  static_assert(kBlock >= (uint32_t)dspark::kWideRows * (320 + 128) * 2, "the gather block holds wq_a + wkv of a pass of kWideRows rows");
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -1008,7 +1013,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     sp.mhd = halloc<uint16_t>((size_t)ops::kOutSlots * kMaxSessRows * dspark::kMainK);
 #endif
   sp.ss = dalloc<ops::SpecState>(ops::kMaxSess);  // [0] the one-session step's; B3's entries' [k]
-  sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: 16
+  sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: every line served, up to 32
   sp.row0 = dalloc<int>(ops::kMaxSess);
   sp.stab = dalloc<int>((size_t)ops::kMaxSess * dspark::kMaxAcc);
   // B3 phase 2a: the draft passes over the entries (spec_batch_passes' list and tables, the draft module's
@@ -1411,11 +1416,12 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
     pp.type = cudaGraphNodeTypeConditional;
     pp.conditional.handle = hpass;
     pp.conditional.type = cudaGraphCondTypeSwitch;
-    pp.conditional.size = sp.bents;
+    pp.conditional.size = ops::pass_bodies(sp.bents);
     cudaGraphNode_t psw;
     CUDA_CHECK(cudaGraphAddNode(&psw, g, tail.data(), nullptr, tail.size(), &pp));
-    for (int S = 1; S <= sp.bents; ++S) {
-      cudaGraph_t body = pp.conditional.phGraph_out[S - 1];
+    for (int pb = 0; pb < ops::pass_bodies(sp.bents); ++pb) {
+      const int S = pb + 1;  // the entries this body runs: a body for every count, no padding (spec_batch.h)
+      cudaGraph_t body = pp.conditional.phGraph_out[pb];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
       // wide64: DSGB10_DRAFT1=T: T or more entries draft in one pass (Draft::draft_batch_wide), not passes of 3
       const int per = draft1_min() > 0 && S >= draft1_min() ? S : dspark::kBatchEnts;
@@ -1571,6 +1577,17 @@ void Model::Impl::spec_graphs() {
     std::printf("spec: %zu batch step graph%s of up to %d entries (%zu nodes in its bodies) in %.1f s (CPU), %.2f GiB "
                 "of device memory\n", spec->bgraphs.size(), spec->bgraphs.size() == 1 ? "" : "s", spec->bents,
                 spec->bnodes, (double)(clock() - t1) / CLOCKS_PER_SEC, ((double)free1 - (double)free2) / 1073741824.0);
+  // The report of what the entries past 16 add: the batch graphs' memory in MiB a rank, with the bodies they hold, and the draft module's
+  // buffers beside it (the one-pass drafter's arena is sized by kWideRows). Compare it with the line of the engine before this build (the
+  // same start, 16 entries): the difference comes out of the pool's side of the start-up promise.
+  if (rank == 0)
+    std::printf("spec: batch step graphs: %.1f MiB a rank for %zu graph%s; each graph holds %d row bodies, %d draft-pass bodies (1 to %d "
+                "entries, one each) and %d accepts; draft module's batch buffers %.1f MiB a rank (kWideRows %d)\n",
+                ((double)free1 - (double)free2) / 1048576.0, spec->bgraphs.size(), spec->bgraphs.size() == 1 ? "" : "s",
+                (opt.bgraph_bodies > 0 ? std::min(kDecodeRows, opt.bgraph_bodies) : kDecodeRows) +
+                    (spec_wide_rows() > kDecodeRows ? ops::spec_body(spec_wide_rows()) - kDecodeRows + 1 : 0),
+                ops::pass_bodies(spec->bents), spec->bents, spec->bents,
+                spec->draft ? (double)spec->draft->batch_arena_bytes() / 1048576.0 : 0.0, (int)dspark::kWideRows);
 }
 
 void Model::Impl::spec_use_slot(int s) {
@@ -1612,7 +1629,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
     hist_put(hist, pos0, R, tokens);
-    engram_prepare(pos0, R, seq);
+    engram_prepare(pos0, R, seq, R);  // the one-session step: a graph of exactly these rows
   }
   const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
@@ -1718,7 +1735,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     ++R;
   }
   for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
-    in.tokens[r] = 0;
+    in.tokens[r] = in.tokens[R - 1];  // its token too, as a verify step's layout does (spec_batch.h): the pad rows compute row R - 1's values and add no experts
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
@@ -1732,7 +1749,11 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    engram_rows(R, in.tokens, in.pos, in.slot, seq);
+    // the body that runs the step gathers the Engram cells for the rows of its bucket (a wide bucket of 20, 24, 28, 32 rows past 16): the lookup
+    // is laid out for those rows, the pad rows looking up row R - 1's n-grams again, as a verify step's does (engram_late_rows)
+    const int body_rows = ops::spec_body_rows(R);
+    if (body_rows < R) die("model: a given step of %d rows in a body of %d", R, body_rows);
+    engram_rows(R, in.tokens, in.pos, in.slot, seq, body_rows);
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);

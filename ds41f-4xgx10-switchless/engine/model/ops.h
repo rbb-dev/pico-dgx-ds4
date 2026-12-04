@@ -27,7 +27,10 @@ enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
 //   being the tokens per ms of the steps so far.
 enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
-constexpr int kMaxSess = 16;  // sessions in a step, at most (docs/batching.md, B2; wide64: no longer kMaxRows)
+// Sessions (entries) in a step, at most: the lines the engine serves (docs/batching.md, B2; wide64: no longer kMaxRows). Every decoder is an entry
+// of one run, so up to this many requests decode with no turns; each step takes as many of them as the cost table says (server/turns.h). A
+// step of up to 16 entries runs the bodies it always ran. The control word has a cancel bit for each (server/ctl_word.h: bit 32 + k).
+constexpr int kMaxSess = 32;
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
 // row_budget): a step of at most 8 rows runs the kernels and launches it ran.
@@ -112,7 +115,7 @@ enum : uint32_t { kSampApprox = 1 };
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {
   uint32_t seq;  // StepIn::step + 1, written last
-  uint32_t ctl;  // rank 0's control word as the step read it
+  uint32_t ctl;  // rank 0's control word as the step read it: its low half (the high half is ctl_hi, at the end of the struct)
   int32_t rows;  // rows of row[]: the step's rows; a verify step's: the tokens it emits (accepted drafts,
                  // then the token after them), row[j] and top_*[j] from row j's distribution
   int32_t n_top;  // the most top logprobs of any session; row r has its own session's n_top
@@ -138,6 +141,7 @@ struct SampleOut {
   // one-session step uses entry 0; copy_chance the shared first-token chance by match bucket in 1/65535.
   uint32_t copy_obs[kMaxSess];
   uint32_t copy_chance[4];
+  uint32_t ctl_hi;  // the control word's high half (the entries' cancel bits, server/ctl_word.h); a new field goes at the end
 };
 // The device's side of speculative steps (spec.cu), in device memory: what a spec step's sampling
 // decided, and the rows of the verify step after it.
@@ -154,7 +158,8 @@ struct SpecState {
 // greedy (ties to the lowest id), Gumbel-max over the whole vocabulary (temperature only), or
 // temperature -> top-k -> top-p over the candidates' union with one uniform from (seed, position). Each
 // row by its own session's parameters, samp[sess[r]].
-// Rank 0 also sends *ctl (host memory, read when the kernel runs), which comes back in SampleOut::ctl.
+// Rank 0 also sends *ctl (the 64-bit control word in host memory, read when the kernel runs), which comes back in SampleOut::ctl (low half)
+// and ::ctl_hi (high half).
 // Out: outs[in->step % kOutSlots] and the tokens in fb [kMaxRows] (device, the next step's feedback).
 // Spec steps (in->spec, ss given): the draft in row j + 1 of a verify step is accepted when it is row j's
 // sample. Greedy, that is the longest matching prefix; sampled, it is speculative sampling with the
@@ -166,7 +171,7 @@ struct SpecState {
 // max_rows (kLowRows or kMaxRows, row_budget): the grid, a block per row, and the bytes each rank posts; the
 // step's rows must not exceed it (a captured launch serves every step of its graph: the one-session spec graph's
 // kLowRows, a batch graph's kMaxRows).
-void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
+void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
             int max_rows = kDecodeRows);
 

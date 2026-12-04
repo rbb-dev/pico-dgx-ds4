@@ -37,11 +37,11 @@ inline constexpr int kMaxHidden = 64;  // rows of a main_hidden buffer, at most:
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
-inline constexpr int kBatchEnts = 3, kBatchRows = kDraftModel * kBatchEnts, kMaxEnts = 16;
+inline constexpr int kBatchEnts = 3, kBatchRows = kDraftModel * kBatchEnts, kMaxEnts = 32;
 // wide64 (one-pass drafter): a pass of more than kBatchEnts entries (up to kWideEnts, kWideRows rows) runs its dense
 // projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
 // 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
-inline constexpr int kWideEnts = 16, kWideRows = kDraftModel * kWideEnts, kCandStride = kWideEnts;
+inline constexpr int kWideEnts = 32, kWideRows = kDraftModel * kWideEnts, kCandStride = kWideEnts;
 inline constexpr int kRanks = 4;
 inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
 inline constexpr int kVocab = 129280, kVocabRank = kVocab / kRanks, kMarkov = 256;
@@ -294,6 +294,7 @@ class Draft {
   };
   void enable_batch();
   void draft_batch(const BatchPass& p, cudaStream_t s);
+  size_t batch_arena_bytes() const;              // the batch buffers' bytes (0 before enable_batch)
   int* batch_start() const;                      // device [kMaxEnts]: accept()'s start_out + k
   const int* batch_ids(int k) const;             // [6]
   const int* batch_tokens(int k) const { return batch_ids(k) + 1; }

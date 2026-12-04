@@ -56,6 +56,7 @@
 #include "server/reclaim.h"
 #include "server/rows_loan.h"
 #include "server/split_pace.h"
+#include "server/ctl_word.h"
 #include "server/turns.h"
 #include "server/wait_note.h"
 #include "server/vit_sched.h"
@@ -1820,8 +1821,13 @@ class Server {
     return n - choose(*src, src->slot >= 0, p, n).q;
   }
 
-  // The decoders' step (ms) for the piece size: a line through two measured points, by the number of decoding sessions (at most 16)
-  double step_ms() const { return rot_.empty() ? 0.0 : 25.77 + 15.9 * (double)(std::min<size_t>(rot_.size(), 16) - 1); }
+  // The decoders' step (ms) for the piece size: a line through two measured points, by the number of decoding sessions (at most 16), and
+  // past 16 sessions 0.55 ms a session (what a session adds to a full step, ESTIMATED: WIDE-DESIGN 14.7's table, 143.2 ms at 16 to 153.2 at 32)
+  double step_ms() const {
+    if (rot_.empty()) return 0.0;
+    const size_t n = std::min<size_t>(rot_.size(), model::ops::kMaxSess);
+    return 25.77 + 15.9 * (double)(std::min<size_t>(n, 16) - 1) + (n > 16 ? 0.55 * (double)(n - 16) : 0.0);
+  }
 
   // The device time of an image request's read while sessions decode (0: not an image request, or nobody decodes)
   // What read_whole adds to an image request's read: for a request with pixels the run's edge (measured: il::Edge), else one step
@@ -3124,15 +3130,33 @@ class Server {
   double last_step_ms_ = 0;
   double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : step_model_ms(n); }
   // The prior of a step's ms with n sessions, before a run has given its own: the medians measured on the served engine (batch lines of
-  // the seeded runs): 2, 3, 4, 8 and 16 sessions 40, 48, 63, 82 and 143 ms, a line between them; one session 25.77 ms. A step's time is not
-  // a function of the session count (it rose from 83 to 137 ms through a response), so a plan never uses a mean by session count.
+  // the seeded runs): 2, 3, 4, 8 and 16 sessions 40, 48, 63, 82 and 143 ms, a line between them; one session 25.77 ms. Past 16 sessions the
+  // full steps at the 64-row limit, ESTIMATED from the sessions' union (WIDE-DESIGN 14.7): 24 sessions 146.5 ms, 32 sessions 153.2 ms; the
+  // engine's own batch lines at 24 and 32 users replace them. A step's time is not a function of the session count (it rose from 83 to 137 ms
+  // through a response), so a plan never uses a mean by session count.
   double step_model_ms(size_t n) const {
-    const size_t i = std::min<size_t>(std::max<size_t>(n, 1), 16);
-    static const double at[5][2] = {{2, 40}, {3, 48}, {4, 63}, {8, 82}, {16, 143}};
+    const size_t i = std::min<size_t>(std::max<size_t>(n, 1), model::ops::kMaxSess);
+    static const double at[7][2] = {{2, 40}, {3, 48}, {4, 63}, {8, 82}, {16, 143}, {24, 146.5}, {32, 153.2}};
     if (i < 2) return 25.77;
-    for (int j = 1; j < 5; ++j)
+    for (int j = 1; j < 7; ++j)
       if ((double)i <= at[j][0]) return at[j - 1][1] + (at[j][1] - at[j - 1][1]) * ((double)i - at[j - 1][0]) / (at[j][0] - at[j - 1][0]);
-    return at[4][1];
+    return at[6][1];
+  }
+  // DSGB10_SESS_MAX (test only, the comparison arm): at most this many entries in a run, as the engine ran with 16. Unset or 0: every line served.
+  static int sess_max_control() {
+    static const int v = [] {
+      const char* e = getenv("DSGB10_SESS_MAX");
+      return e ? atoi(e) : 0;
+    }();
+    return v;
+  }
+  // DSGB10_STEP_GROUPS (test only, a control): 1 or 2 forces the groups a run of more than 16 entries steps in; unset or 0: the cost table decides.
+  static int step_groups_control() {
+    static const int v = [] {
+      const char* e = getenv("DSGB10_STEP_GROUPS");
+      return e ? atoi(e) : 0;
+    }();
+    return v;
   }
   // The waiters that can sit in a run of factor fac: the same factor, a line of their own, not waiting for the pool, not parked
   size_t can_sit(int fac) {
@@ -3173,7 +3197,7 @@ class Server {
   double burst_blocked_ = 0;     // no forced step before this time (a forced run that decoded nothing)
 
   // A run: the requests at the front of the turns, as many as there are slots (at most a batch step's entries,
-  // model::ops::kMaxSess; with more slots the rest take turns, --slice), each with its session live
+  // model::ops::kMaxSess, 32: every line served decodes in the run, no request waits a turn; with more slots the rest take turns, --slice), each with its session live
   // in its slot (one that lost its slot resumes first, in a slot taken from a request further back), decode
   // together (batch_loop, a row of each per step) or one alone (the speculative loop, with drafts). Each runs
   // to its end, or until a new request that can have a slot pauses them all (prefill first), or, while
@@ -3188,7 +3212,7 @@ class Server {
     std::deque<Flight> later;  // big_slots: flights that need a big slot while every one is in this run
     // a run holds what one batch step takes (kMaxSess entries) and what the slots hold, whichever is less; the others
     // wait in rot_ and, with time-slicing, take their turn when this run's turns end (each turn goes to the back)
-    const size_t cap = std::min<size_t>(slot_.size(), model::ops::kMaxSess);
+    const size_t cap = turns::run_cap(slot_.size(), model::ops::kMaxSess, sess_max_control());
     FacBusy busy_facs(fac_busy_);  // the factors of the flights taken out of the turns: their windows stay while this run builds
     int ext_waits = 0;             // flights of this pass that wait for the pool to extend their reservation
     int holders = 0;               // flights of this pass with a live line (the standstill's test)
@@ -3455,7 +3479,7 @@ class Server {
     issue(c);
     std::vector<int32_t> samples;
     bool ctl = false, cancel = false, pause = false;
-    uint32_t word = 0;  // rank 0's control word: bit 0 stops the response, kCtlWatch toggles for the watch, kCtlSplit for the imager's ride
+    uint64_t word = 0;  // rank 0's control word: bit 0 stops the response, kCtlWatch toggles for the watch, kCtlSplit for the imager's ride
     RideWatch rw;
     RideSplit rs;
     pause_why_ = lendpace::Why::None;
@@ -3541,6 +3565,11 @@ class Server {
     c.slot = e[0].slot;
     c.flags = o_.spec ? kBatchSolo : 0;
     if (o_.turn_rule && drafts) c.flags |= kBatchKeep;              // a pause keeps the queued step's tokens
+    // the groups the run's entries take the steps in (1: every entry in every step), from the cost table by the entries and the row limit; every
+    // rank reads the answer from the command
+    c.groups = !drafts ? 1 : step_groups_control() > 0 ? std::min(2, step_groups_control()) : turns::step_groups(n, m_.spec_batch_rows());
+    // DSGB10_NO_AHEAD=1 (test only, a control): no step is queued behind the one running, so every pause meets a loop with nothing queued
+    if (drafts && getenv("DSGB10_NO_AHEAD") && atoi(getenv("DSGB10_NO_AHEAD")) > 0) c.ahead = 0;
     if (o_.turn_rule && turns && drafts) c.turn_steps = tsteps;  // every rank stops launching after that many steps
     if (drafts) {
       c.spec = 1;
@@ -3562,7 +3591,7 @@ class Server {
     const double t_dec = now_s();
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
-    uint32_t ctl = 0;
+    uint64_t ctl = 0;  // rank 0's control word (ctl_word.h): the entries' cancel bits are 32 + k, the pause and the rides are in the low half
     RideWatch rw;
     RideSplit rs;
     std::vector<std::vector<int32_t>> samples(n);
@@ -3593,7 +3622,7 @@ class Server {
       if (cancel[k] || ended[k]) return;
       if (Io::cancelled(f.rq)) {  // its entry's bit: it ends after the step that reads it
         cancel[k] = 1;
-        m_.set_ctl(ctl |= 1u << k);
+        m_.set_ctl(ctl |= ctlw::entry_bit(k));
         // a cancel ends like a stop or a length end (the contract above: its DONE goes out at once while the others go on): the DONE now, no token after it, its slot counted as freed
         // for the pause check below. The run-end loop sends no second DONE (done_sent); why[k] is kCancelled by cancel[k]. PICO_OLD_RULES: the DONE waited for the run's end.
 #ifndef PICO_OLD_RULES
@@ -3867,7 +3896,7 @@ class Server {
     bool flipped = false;
     uint64_t seq = 0;  // the reading count at the flip
   };
-  void ride_watch(RideWatch& r, uint32_t& word, bool pausing, double t) {
+  void ride_watch(RideWatch& r, uint64_t& word, bool pausing, double t) {
     if (!mem_watch_on()) return;
     ride_watch_end(r, t);
     if (!memwatch::ride_due(true, t, watch_at_, pausing, r.flipped)) return;
@@ -4510,7 +4539,7 @@ class Server {
   bool stall_noted_ = false;
   uint64_t reader_waits_total_ = 0;
   bool reader_wait_noted_ = false;
-  void ride_split(RideSplit& r, uint32_t& word, bool pausing, double t) {
+  void ride_split(RideSplit& r, uint64_t& word, bool pausing, double t) {
     if (!o_.imager) return;
     if (!r.started) {
       const model::Model::SplitStats a = m_.split_stats();
@@ -4669,7 +4698,7 @@ class Server {
   // `pausing`: a pause or cancel is already asked. `pause_bit`: the control word's bit this run pauses with (1 for a single run, kCtlPause for a
   // batch). True when it asked for the pause itself (a reason is kept for pause_note). The control word is read when a step's sample kernel runs,
   // so a bit set here, after the step was queued, is read by the step that is running or the next one.
-  bool step_hook(RideWatch& rw, RideSplit& rs, uint32_t& word, bool pausing, uint32_t pause_bit) {
+  bool step_hook(RideWatch& rw, RideSplit& rs, uint64_t& word, bool pausing, uint32_t pause_bit) {
     const double t = now_s();
     ride_watch(rw, word, pausing, t);
     ride_split(rs, word, pausing, t);

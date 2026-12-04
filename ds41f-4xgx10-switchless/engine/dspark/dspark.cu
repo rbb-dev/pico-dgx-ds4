@@ -989,6 +989,7 @@ struct Draft::Buf {
   // B3 phase 2a: a batch pass's buffers (enable_batch), draft()'s at kBatchRows rows, in their own arena; per
   // entry its anchor and results (bstart, bids [8], bconf [16]); the Markov chain's candidates [kDraft][4]
   void* batch_arena = nullptr;
+  size_t batch_bytes = 0;  // its size (the start line reports it)
   int *bstart, *bids;
   float* bconf;
   float *bcfo, *bcfr, *bcfrec, *bcfgrec;  // enable_cf_batch: the MLP's results and inputs per entry [16], the rows' records
@@ -1391,10 +1392,13 @@ void Draft::enable_batch() {
     if (pass == 0) {
       CUDA_CHECK(cudaMalloc(&b.batch_arena, off));
       CUDA_CHECK(cudaMemset(b.batch_arena, 0, off));
+      b.batch_bytes = off;
       base = static_cast<char*>(b.batch_arena);
     }
   }
 }
+
+size_t Draft::batch_arena_bytes() const { return b_->batch_bytes; }
 
 int* Draft::batch_start() const {
   if (!b_->batch_arena) die("dspark::Draft: batch_start() before enable_batch()");

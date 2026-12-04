@@ -409,7 +409,7 @@ class Model {
   const SampleOut& wait(uint64_t n);
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
-  void set_ctl(uint32_t v);
+  void set_ctl(uint64_t v);
   // Prefill: positions [a, a + M) (M <= Options::prefill_rows) through every layer, with the tokens of
   // set_tokens(). Window snapshots (state_snap) of session `handle` at the positions `snaps`, all in
   // (a, a + M], are taken on the way. With sp the last row is sampled: returns its step number (wait()

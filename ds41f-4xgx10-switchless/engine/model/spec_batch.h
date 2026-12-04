@@ -54,6 +54,14 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
   return R;
 }
 
+// The draft pass's switch over the entries on (S of them): a body for every count, 1 .. kMaxSess, body S - 1 running S entries. A padded
+// body (a bucket of 20, 24, 28, 32 entries with the last entry repeated) is not built: a repeated entry's two result writes are not shown to
+// be the same bits (the pass calls some kernels in groups of 15 rows, and a last call of 8 rows or fewer takes another kernel), so every
+// count has its own body until a test shows, on all four ranks, that the repeat changes no id, confidence, survival or window byte.
+__host__ __device__ inline int pass_body(int S) { return S < 1 ? 0 : S - 1; }  // the switch body of S entries on
+__host__ __device__ inline int pass_body_ents(int S) { return S < 1 ? 1 : S; }  // the entries that body runs
+__host__ __device__ inline int pass_bodies(int entries) { return entries; }     // bodies for runs of up to `entries`
+
 // B3 phase 2a: the draft passes of a batch step (dspark::Draft::draft_batch). bent [kMaxSess]: the entries on in
 // entry order (the compact list; the rest 0); pstab [kMaxSess * kBatchDrafts]: their rows' slot tables, the c-th entry
 // on at rows [kBatchDrafts c, kBatchDrafts c + kBatchDrafts) (pass p takes bent + 3 p and pstab + 3 p * kBatchDrafts; the rest slot

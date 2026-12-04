@@ -101,7 +101,7 @@ Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	2	dalloc<uint32_t
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	dalloc<int32_t>(kMaxRows)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	dalloc<bf16>((size_t)kMaxRows * kDim)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	halloc<ops::SampleOut>(ops::kOutSlots)
-Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	halloc<uint32_t>(1)
+Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	halloc<uint64_t>(1)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	halloc<uint8_t>(kEngramSegMax)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	halloc<uint32_t>((size_t)R * kEngramCols)
 Fixed	step buffers and graphs	model/model.cu	Model::Impl::Impl	1	halloc<uint64_t>(2)

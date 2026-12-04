@@ -50,7 +50,7 @@ inline bool watch_only(int n_ops, OpAt op_at, int watch_op) {
 #endif
 }
 
-// The watch's bit in rank 0's control word (bits 0-15 are the entries', bit 31 is the pause).
+// The watch's bit in rank 0's control word (its low half; the entries' cancel bits are in the high half, bit 32 + k, ctl_word.h; bit 31 is the pause).
 constexpr uint32_t kCtlBit = 1u << 30;
 // The split's ride bit: a toggle like the watch's, read in the same step's output on every rank; the ride's own work is one
 // host all-gather and the store's bookkeeping, between two steps, the run going on.

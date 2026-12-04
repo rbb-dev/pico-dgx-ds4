@@ -19,6 +19,9 @@ add_executable(split_pace_test tests/split_pace_test.cpp)
 # turns.h: which waiting request leads the next run (host only)
 add_executable(turns_test tests/turns_test.cpp)
 
+# ctl_word.h: rank 0's 64-bit control word, an entry's cancel bit at 32 + k, the low half as it was (host only)
+add_executable(ctl_word_test tests/ctl_word_test.cpp)
+
 # reclaim.h: which lines give way, the window plan's actions, the window close, the live set (host only)
 add_executable(reclaim_test tests/reclaim_test.cpp)
 

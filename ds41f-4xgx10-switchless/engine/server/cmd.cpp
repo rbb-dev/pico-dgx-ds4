@@ -25,6 +25,7 @@
 #include "model/copy.h"
 #include "model/copy_run.h"
 #include "model/nvtx.h"
+#include "server/ctl_word.h"
 #include "server/mem_watch.h"
 
 namespace srv {
@@ -659,7 +660,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
                                  const OnBatch& on, const OnStep& step) {
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
-  static_assert(model::ops::kMaxSess < 29, "the cancel bits are the entries' (bit 29 is kCtlSplit, bit 30 is kCtlWatch, bit 31 is kCtlPause)");
+  static_assert(model::ops::kMaxSess <= ctlw::kEntries, "an entry's cancel bit is 32 + k of the control word (ctl_word.h): the low half is the controls'");
   if (n < 1 || n > model::ops::kMaxSess) die("batch: %d entries (1..%d)", n, model::ops::kMaxSess);
   std::vector<BatchEnd> end(n);
   // per entry: its steps launched, its row in the last step launched, sampling (live) or with its last
@@ -754,7 +755,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       const int32_t t = o.row[r].token;
       if (on) on(k, o, r);
       ++x.sampled;
-      if (o.ctl & (1u << k)) stop(k, kEndCancel);
+      if (ctlw::entry_set(ctlw::of(o), k)) stop(k, kEndCancel);
       else if (std::find(e[k].stop, e[k].stop + e[k].n_stop, t) != e[k].stop + e[k].n_stop) stop(k, kEndStop);
       else if (x.sampled >= e[k].max_new) stop(k, kEndLength);
       else if (o.ctl & kCtlPause) stop(k, kEndPause);           // one that ends here ends, not pauses
@@ -902,6 +903,18 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   };
   std::deque<Step> q;  // launched, not yet waited for: the one running, then the one queued behind it
   auto on_now = [&](int k) { return live[k] && !(ending[k] && pend[k]); };
+  // The groups of entries that take the steps in turn (turns::step_groups, from rank 0's command: every rank takes the same entries in the
+  // same step). One group: every entry in every step. Two: the steps alternate between them; an entry that rests keeps its bonus token and its
+  // drafts on the device (the gate writes an entry's next rows only when it is on) and comes back with no restart; one that stopped and has its
+  // last rows to run joins the next step whichever group it is, and the run's first step (given: one row each) takes every entry.
+  const int groups = n > 16 ? std::min(2, std::max(1, (int)c.groups)) : 1;
+  int last_group = -1;
+  auto group_has = [&](int g) {
+    for (int k = 0; k < n; ++k)
+      if (turns::group_of(k, groups) == g && on_now(k)) return true;
+    return false;
+  };
+  auto peek_group = [&] { return groups < 2 ? -1 : turns::next_group(last_group, groups, group_has); };  // the group the next launch takes
   // A turn of c.turn_steps steps: no step is launched past it, so none is in flight when its last one is read. A pause (rank 0's
   // control word) launches no step more either: the step already queued runs, its tokens are the entries' own, and they stop after it.
   const bool keep_q = (c.flags & kBatchKeep) != 0;  // the turn rule: a pause keeps the queued step (rank 0 sets it with the rule on)
@@ -930,8 +943,22 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     model::SpecBatch b;
     Step s;
     int S = 0, bound = 0, lim = INT32_MAX;
-    for (int k = 0; k < n; ++k)
-      if (on_now(k)) ++S;
+    const int cur = given ? -1 : peek_group();
+    if (cur >= 0) last_group = cur;
+    // the entries in this step: the group's own, then (groups only) the entries of the other group that stopped and have their last rows to
+    // run, while the step's rows still fit the limit (turns::joiner_fits; the others wait for their own group's step)
+    std::vector<char> take(n, 0);
+    {
+      int rows_in = 0;
+      for (int k = 0; k < n; ++k)
+        if (turns::in_step(k, groups, cur, on_now(k), given || groups < 2)) take[k] = 1, ++S, rows_in += given ? 1 : nx[k].rows;
+      if (!given && groups > 1) {
+        const int lim_rows = S >= 6 ? m.spec_batch_rows() : model::kDecodeRows;
+        for (int k = 0; k < n; ++k)
+          if (!take[k] && on_now(k) && ending[k] && turns::joiner_fits(rows_in, nx[k].rows, lim_rows)) take[k] = 1, ++S, rows_in += nx[k].rows;
+      }
+    }
+    auto takes = [&](int k) { return take[k] != 0; };
     // DSGB10_BUDGET=1: every entry may draft up to the rows left after one per entry, and the
     // device's gate keeps the step within kMaxRows by survival across the entries (lossless)
     static const bool budget = getenv("DSGB10_BUDGET") && atoi(getenv("DSGB10_BUDGET")) > 0;
@@ -947,7 +974,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
     for (int k = 0; k < n; ++k) {
-      b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
+      b.on[k] = s.on[k] = takes(k) ? 1 : 0;
       b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
       b.token[k] = nx[k].tok[0], b.pos0[k] = nx[k].pos0;
       b.cfg.pos_end = std::max(b.cfg.pos_end, pos_end[k]);
@@ -1042,7 +1069,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         if (on) on(k, o, r);
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);
-        if (o.ctl & (1u << k)) stop = true, d.why = kEndCancel;
+        if (ctlw::entry_set(ctlw::of(o), k)) stop = true, d.why = kEndCancel;
         for (int q2 = 0; !stop && q2 < e[k].n_stop; ++q2)
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
@@ -1058,7 +1085,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         continue;
       }
       ending[k] = 1;
-      const turns::Settle how = turns::settle(!q.empty() && q.front().on[k], H[k] > F[k] && H[k] <= feed[k], may_launch(),
+      // With groups "fed by the next step" holds only when nothing is queued and the launch that follows in this turn of the loop is this entry's
+      // group's (the others finish at once: no entry waits across steps)
+      const bool next_takes = groups < 2 || (q.empty() && turns::group_of(k, groups) == peek_group());
+      const turns::Settle how = turns::settle(!q.empty() && q.front().on[k], H[k] > F[k] && H[k] <= feed[k], may_launch() && next_takes,
                                               d.why == kEndPause || d.why == kEndTurn);
       if (how == turns::Settle::Pend) {  // its rows in the step queued still run: the KV of its last token too
         pend[k] = 1;
@@ -1097,6 +1127,20 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     ride(wctl);
     if (step) step();
   }
+  // The loop's end: no step is queued and none launches more. Every entry still live is settled (turns::settle_at_end): one that stopped and
+  // waits for its group's step is finished as it stopped; one that rests (the other group's, when a pause or the turn's last step was read
+  // with none of its steps queued) is finished as paused or turn-over, its history ending before its last token, which the next run feeds.
+  // Without this it would leave with the default end (a stop, nothing fed). Then none may be live.
+  for (int k = 0; k < n; ++k) {
+    const turns::AtEnd how = turns::settle_at_end(live[k] != 0, ending[k] != 0, pend[k] != 0);
+    if (how == turns::AtEnd::Keep) continue;
+    if (how == turns::AtEnd::Rests) end[k].why = paused ? kEndPause : kEndTurn;
+    const int kv_end = turns::kv_end_unfed(H[k], F[k]);
+    snaps(k, kv_end);
+    finish(k, kv_end);
+  }
+  for (int k = 0; k < n; ++k)
+    if (live[k]) die("spec batch: entry %d is still live at the end of the run", k);
   m.use_slot(slot0);
   if (st) *st = stats;
   return end;

@@ -2,7 +2,8 @@
 // GPU; the CMake target spec_batch_test). Random entries on and off, random rows per entry within the
 // budget, random samples with matches planted: the device's layout of a verify step (k_spec_in_batch)
 // and the verdicts per entry (k_sample) must equal what each entry gets in a step of its own under the
-// one-session rule; a given step's row0 and verdicts too.
+// one-session rule; a given step's row0 and verdicts too. Runs of 17 to 32 entries (a step takes every decoder): the layout, the
+// verdicts and the draft passes' compact list and bodies (one for every count).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -39,7 +40,16 @@ int lone_rows(int R, const int32_t* fb, const int32_t* tok, bool verify) {
 
 }  // namespace
 
+static_assert(kMaxSess == 32, "RED: a step takes up to 32 entries (the head's kMaxSess was 16)");
+
 int main() {
+  // the draft pass's bodies: one for every count 1 .. 32, no padded body (a repeated entry's writes are not shown to be the same bits)
+  {
+    bool ok = true;
+    for (int S = 1; S <= kMaxSess; ++S) ok = ok && pass_body(S) == S - 1 && pass_body_ents(S) == S;
+    check(ok, "pass bodies: every count of 1 to 32 entries has a body of its own running exactly that many entries", 0);
+    check(pass_bodies(16) == 16 && pass_bodies(kMaxSess) == 32, "pass bodies: 16 for a run of 16 entries (the bodies of before), 32 for 32", 0);
+  }
   constexpr int kIters = 20000;
   for (int it = 0; it < kIters; ++it) {
     StepIn d{};
@@ -56,7 +66,8 @@ int main() {
       S += d.sess_on[k];
     }
     if (!S) d.sess_on[rnd() % ns] = 1, S = 1;
-    const int cap = std::min(kBatchDrafts, (kDecodeRows - S) / S);
+    const int rows_lim = ns > kDecodeRows ? kMaxRows : kDecodeRows;  // a run of 17 to 32 entries has the wide steps' rows
+    const int cap = std::max(0, std::min(kBatchDrafts, (rows_lim - S) / S));
     int want_R = 0, row0_ref[kMaxSess] = {};
     for (int k = 0; k < ns; ++k) {
       ss[k].next_rows = 1 + (int)(rnd() % (cap + 1));
@@ -69,6 +80,7 @@ int main() {
     int row0[kMaxSess];
     const int R = spec_batch_layout(d, ss, row0);
     check(R == want_R && d.rows == R && R >= 1 && R <= kMaxRows, "layout: the row count is the entries' sum", it);
+    check(spec_body_rows(R) >= R && spec_body(R) >= 0, "layout: a wide body holds the step's rows (up to kMaxRows)", it);
     for (int k = 0; k < ns; ++k) {
       check(row0[k] == row0_ref[k], "layout: row0", it);
       if (!d.sess_on[k]) continue;
@@ -86,6 +98,7 @@ int main() {
     int bent[kMaxSess], pstab[kMaxSess * kBatchDrafts];
     const int Sp = spec_batch_passes(d, bent, pstab);
     check(Sp == S, "passes: the count is the entries on", it);
+    check(pass_body(Sp) == Sp - 1, "passes: the switch runs body S - 1", it);
     int c = 0;
     for (int k = 0; k < ns; ++k) {
       if (!d.sess_on[k]) continue;

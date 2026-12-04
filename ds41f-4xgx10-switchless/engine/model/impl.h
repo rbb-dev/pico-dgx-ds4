@@ -373,7 +373,7 @@ struct Model::Impl {
   uint32_t* in_ctr;          // device: steps started (step_in's slot)
   int32_t* fb;               // device [kMaxRows]: the last step's sampled tokens
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
-  uint32_t* ctl_h;           // pinned: rank 0's control word
+  uint64_t* ctl_h;           // pinned: rank 0's control word (64 bits: server/ctl_word.h)
   uint32_t* samp_ctr;        // device: the sampler's completion count
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
@@ -550,11 +550,13 @@ struct Model::Impl {
     CUDA_CHECK(cudaEventRecord(e, s));
     CUDA_CHECK(cudaStreamWaitEvent(st, e, 0));
   }
-  void engram_prepare(int pos0, int R, const uint64_t seq[2], int pad_to = 0);
+  // pad_to: the rows of the body that runs the step (R for a body of exactly R rows); every caller names it, so that the gathered segments and
+  // offsets are the body's
+  void engram_prepare(int pos0, int R, const uint64_t seq[2], int pad_to);
   void engram_submit(int R, const uint64_t seq[2]);  // the store's requests for the rows' ids
   // a batch step's rows: each one's token into its slot's history, then its session's hashes
   void engram_rows(int R, const int32_t* tok, const int32_t* pos, const int32_t* slot, const uint64_t seq[2],
-                   int pad_to = 0);
+                   int pad_to);
   void engram_apply(int L, int R);
   void project(const bf16* stream, int L, int h, int R);
   void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0);

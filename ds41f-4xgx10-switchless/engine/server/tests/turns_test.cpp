@@ -295,6 +295,110 @@ int main() {
     check(n.read == 1000, "no turn, no pause: the run goes on");
     check(!turns::stops_at_pause(true) && turns::stops_at_pause(false), "an entry stops after the queued step, or now with none queued");
   }
+  // ---- test 4: a step takes every session of a run of 17 to 32; the per-step choice (groups) from the cost table ----
+  {
+    check(turns::run_cap(32, 32, 0) == 32, "RED: a run holds 32 entries when 32 lines are served and the engine takes 32 (the head's cap was 16)");
+    check(turns::run_cap(24, 32, 0) == 24 && turns::run_cap(40, 32, 0) == 32, "a run holds the lines served, at most the entries the engine compiles; the rest take turns");
+    check(turns::run_cap(32, 32, 16) == 16 && turns::run_cap(8, 32, 16) == 8, "DSGB10_SESS_MAX=16 keeps the entry limit of before (the comparison arm)");
+    check(turns::run_cap(32, 16, 0) == 16, "an engine compiled for 16 entries holds 16");
+    // the choice: everyone, or two groups of half
+    for (int n = 1; n <= 24; ++n)
+      check(turns::step_groups(n, 64) == 1, "every entry of up to 24 decoders takes every step at the 64-row limit (halves of 12 are inside the table's error)");
+    check(turns::step_groups(32, 64) == 2, "32 decoders at the 64-row limit: two groups of 16 (0.4253 against 0.4112 tokens a ms, +3.4 %)");
+    check(turns::step_groups(31, 64) == 1, "31 decoders at 64 rows: halves are inside the table's error");
+    for (int n = 17; n <= 32; ++n)
+      check(turns::step_groups(n, 96) == 1 && turns::step_groups(n, 80) == 1, "with the 80- and 96-row bodies every entry takes every step, at every count to 32");
+    check(turns::step_groups(32, 32) == 1 && turns::step_groups(32, 16) == 1, "a limit under 64 rows never splits (no table)");
+    check(turns::step_groups(16, 64) == 1 && turns::step_groups(3, 64) == 1, "runs of 16 entries or fewer are never split: the step of today");
+    {  // the control: a wrong table picks the wrong side (the check above is not satisfied by any table)
+      const turns::StepTable wrong = {4, {{12, 0.60}, {16, 0.60}, {24, 0.43}, {32, 0.41}}};
+      check(turns::step_groups(24, 64, wrong) == 2 && turns::step_groups(24, 64) == 1,
+            "control: a table that makes 12 and 16 sessions fast picks two groups at 24, where the true table keeps every entry: the wrong table picks the wrong side");
+      const turns::StepTable flat = {4, {{12, 0.42}, {16, 0.42}, {24, 0.42}, {32, 0.42}}};
+      check(turns::step_groups(32, 64, flat) == 1, "control: a flat table (no gain from halves) keeps every entry in every step");
+      check(turns::step_groups(28, 64, turns::step_table(64), 0.0) == 2 && turns::step_groups(28, 64) == 1,
+            "control: with no margin 28 decoders would split (halves 0.7 % faster); the table's own error of 3 % keeps every entry in every step");
+    }
+    check(std::fabs(turns::step_table(64).rate(16) - 0.4253) < 1e-9 && turns::step_table(64).rate(20) > 0.4253 &&
+              turns::step_table(64).rate(40) == turns::step_table(64).rate(32),
+          "the table: its points, a line between them, the ends held");
+    // the groups' schedule: step j takes group j % 2; an entry that rests keeps its rows; an entry that ended its tokens joins the next step
+    {
+      const int n = 32, groups = 2;
+      std::vector<int> nx(n, -1), ons(n, 0);  // the step whose result each entry's next rows come from; the steps it took part in
+      std::vector<char> live(n, 1), ending(n, 0);
+      int cur = -1;
+      bool kept = true;
+      for (int j = 0; j < 12; ++j) {
+        const bool given = j == 0;
+        cur = turns::next_group(cur, groups, [&](int g) {
+          for (int k = 0; k < n; ++k)
+            if (live[k] && turns::group_of(k, groups) == g) return true;
+          return false;
+        });
+        for (int k = 0; k < n; ++k) {
+          const int before = nx[k];
+          const bool on = turns::in_step(k, groups, cur, live[k], given);
+          if (on) nx[k] = j, ++ons[k];
+          kept = kept && (on || nx[k] == before);  // an entry that rests keeps the rows its last step chose
+        }
+      }
+      bool counts = true;
+      for (int k = 0; k < n; ++k) counts = counts && ons[k] == (k % 2 == 0 ? 6 : 7);
+      check(counts, "groups of two over 12 steps: the given first step takes every entry, then group 0 is in 5 steps and group 1 in 6");
+      check(kept, "an entry that rests keeps its rows: nothing of its is written in a step it is not in");
+      int worst_gap = 0;
+      for (int k = 0; k < n; ++k) worst_gap = std::max(worst_gap, 11 - nx[k]);
+      check(worst_gap <= 1, "groups of two: no entry goes more than two steps without rows (its last step is one of the last two)");
+    }
+    {
+      const int n = 8, groups = 2;
+      std::vector<char> live(n, 1);
+      check(turns::in_step(2, groups, 0, true, false) && !turns::in_step(3, groups, 0, true, false) && turns::in_step(3, groups, 1, true, false),
+            "a step takes the entries of its group (entry k is in group k % 2)");
+      check(turns::in_step(3, groups, 0, true, true), "the run's first step is given: every live entry is in it");
+      check(!turns::in_step(2, groups, 0, false, false), "an entry that is not live is in no step");
+      // an entry of the other group that stopped joins only while the step's rows fit the limit (64): 16 own entries of 4 rows fill it
+      check(!turns::joiner_fits(64, 4, 64) && turns::joiner_fits(60, 4, 64) && turns::joiner_fits(48, 4, 64),
+            "RED: a joiner past the row limit is refused (it would be cut off the layout): 64 rows in, 4 more do not fit; 60 in, 4 do");
+      check(turns::joiner_fits(51, 3, 64) && !turns::joiner_fits(62, 3, 64), "a joiner of 3 rows: fits to 61 rows in");
+      for (int k = 0; k < n; ++k) live[k] = turns::group_of(k, groups) == 1;
+      check(turns::next_group(1, groups, [&](int g) { for (int k = 0; k < n; ++k) if (live[k] && turns::group_of(k, groups) == g) return true; return false; }) == 1,
+            "a group with no live entry is skipped: the other group's step comes again");
+      check(turns::next_group(0, 2, [](int) { return false; }) == -1, "no live entry in any group: no step");
+      check(turns::next_group(5, 1, [](int g) { return g == 0; }) == 0, "one group: always that group");
+    }
+  }
+  // ---- test 5: the loop's end with two groups: a pause (or the turn's last step) read in one group's step, none of the other's queued ----
+  {
+    const int n = 32, groups = 2;
+    enum Why { kDefaultStop, kPaused, kTurnOver, kStoppedAsItDid };
+    std::vector<char> live(n, 1), ending(n, 0), pend(n, 0);
+    std::vector<int> why(n, kDefaultStop), fed(n, 0), H(n, 0), F(n, 0);
+    for (int k = 0; k < n; ++k) F[k] = 100 + k, H[k] = F[k] + 1;  // every entry ran the given step: its last token is not fed
+    ending[4] = 1, why[4] = kStoppedAsItDid;  // an entry of group A that stopped in the step just read, waiting for A's next step
+    for (int k = 0; k < n; ++k) {  // the loop ends: every live entry is settled
+      const turns::AtEnd how = turns::settle_at_end(live[k], ending[k], pend[k]);
+      if (how == turns::AtEnd::Keep) continue;
+      if (how == turns::AtEnd::Rests) why[k] = kPaused;
+      fed[k] = turns::kv_end_unfed(H[k], F[k]) - 100;  // finish(): the history's KV ends here
+      live[k] = 0;
+    }
+    bool all_ended = true, none_default = true, rest_paused = true, before_last = true;
+    for (int k = 0; k < n; ++k) {
+      all_ended = all_ended && !live[k];
+      none_default = none_default && why[k] != kDefaultStop;
+      if (turns::group_of(k, groups) == 1) rest_paused = rest_paused && why[k] == kPaused;
+      before_last = before_last && turns::kv_end_unfed(H[k], F[k]) == F[k] + 1;
+    }
+    check(all_ended, "RED: a run of two groups that stops launching with nothing queued: every live entry has an end (none stays live)");
+    check(none_default, "RED: none keeps the default end (a stop with nothing fed)");
+    check(rest_paused && before_last, "RED: a resting entry is paused, its history ending before its last token (F + 1)");
+    check(why[4] == kStoppedAsItDid && turns::settle_at_end(true, true, false) == turns::AtEnd::Ended, "an entry that stopped and waits is finished as it stopped");
+    check(turns::settle_at_end(true, false, true) == turns::AtEnd::Keep && turns::settle_at_end(false, false, false) == turns::AtEnd::Keep,
+          "an entry a queued step still carries, or one already finished, is left alone");
+    check(turns::kv_end_unfed(10, 12) == 11 && turns::kv_end_unfed(13, 12) == 13, "the history ends before the last token: H + 1 when H <= F, else F + 1");
+  }
   std::printf("%s\n", fails ? "turns_test FAILED" : "turns_test passed");
   return fails ? 1 : 0;
 }

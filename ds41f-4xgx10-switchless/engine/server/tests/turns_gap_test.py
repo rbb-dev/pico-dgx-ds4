@@ -121,6 +121,7 @@ def main():
     ap.add_argument('--max-new', type=int, default=512)
     ap.add_argument('--bound-ms', type=float, default=2000, help="the server's --wait-bound-ms")
     ap.add_argument('--step-ms', type=float, default=200, help='slack: one step and the client')
+    ap.add_argument('--max-gap-ms', type=float, default=0, help='with every decoder in each step (32 lines served, users <= lines): the longest gap of any request is at most this, ms (about two steps, 400); 0: not checked')
     ap.add_argument('--copies', action='store_true', help='row 4c: the burst is one prompt and one seed, sent by every user')
     ap.add_argument('--journal', help='the engine journal of this run (rows 4b and 9)')
     ap.add_argument('--control', help='the lone arrival\'s first token on the engine before the change (JSON)')
@@ -137,6 +138,8 @@ def main():
         print('  req %d first %.3f gap %.3f end %.3f' % (i, first, gap, end))
     worst = max(g for _, _, g, _ in rows)
     check(worst <= bound, 'row 4a: the longest gap of any request %.3f s is at most the bound %.2f s, no allowance' % (worst, bound))
+    if a.max_gap_ms > 0:
+        check(worst * 1e3 <= a.max_gap_ms, 'row S: every decoder is in each step, no turns: the longest gap of any request %.0f ms is at most %.0f ms (two steps; at 24 and 32 users the head\'s turns made it the bound, 2 s)' % (worst * 1e3, a.max_gap_ms))
     h = a.users // 2
     m1 = statistics.median(end for i, _, _, end in rows if i < h)
     m2 = statistics.median(end for i, _, _, end in rows if i >= h)

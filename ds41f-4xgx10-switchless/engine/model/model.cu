@@ -436,7 +436,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   fb = dalloc<int32_t>(kMaxRows);
   emb_slot = dalloc<bf16>((size_t)kMaxRows * kDim);
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
-  ctl_h = halloc<uint32_t>(1);
+  ctl_h = halloc<uint64_t>(1);
   samp_ctr = dalloc<uint32_t>(1);
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
@@ -1368,7 +1368,7 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
       if (late.on) die("model: a step waits for its tokens");
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
       hist_put(hist, pos0, R, tokens);
-      engram_prepare(pos0, R, seq);
+      engram_prepare(pos0, R, seq, R);  // a graph of exactly these rows
     }
   }
   return run_step(n, R, scan_ctx(pos_last), flags, sink, pos0);
@@ -1431,7 +1431,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
       std::copy(in.slot, in.slot + kMaxRows, late.slot);  // units
     } else {
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-      engram_rows(R, b.tokens, b.pos, in.slot, seq);
+      engram_rows(R, b.tokens, b.pos, in.slot, seq, R);  // a graph for each row count
     }
   }
   return run_step(n, R, scan_ctx(pos_last), b.flags, b.sink, b.pos[0]);
@@ -1470,7 +1470,7 @@ void Model::Impl::engram_late(int pos0, int R, const int32_t* tokens) {
   if (R < 1 || R > kMaxRows) die("model: engram_late(%d, %d)", pos0, R);
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
   hist_put(hist, pos0, R, tokens);
-  engram_prepare(pos0, R, late.seq, spec && spec->xlong && R > kDecodeRows ? ops::spec_body_rows(R) : 0);  // a long copy step: its body's rows
+  engram_prepare(pos0, R, late.seq, spec && spec->xlong && R > kDecodeRows ? ops::spec_body_rows(R) : R);  // a long copy step: its body's rows
   late.on = false;
 }
 
@@ -1478,7 +1478,7 @@ void Model::Impl::engram_late_batch(const int32_t* tokens) {
   if (!store) return;
   if (!late.on || !late.batch || late.any) die("model: engram_late_batch with no batch step waiting for its tokens");
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
-  engram_rows(late.R, tokens, late.pos, late.slot, late.seq);
+  engram_rows(late.R, tokens, late.pos, late.slot, late.seq, late.R);  // launch_batch: a graph for each row count
   late.on = false;
 }
 
@@ -1931,7 +1931,7 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
   d_->engram_late_rows(R, tokens, pos, slot);
 }
 const SampleOut& Model::wait(uint64_t n) { return d_->wait(n); }
-void Model::set_ctl(uint32_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }
+void Model::set_ctl(uint64_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }
 void Model::step(const Ctl& c, int32_t* sampled, Sink* sink) {
   Sampling sp;
   sp.temperature = c.temperature;

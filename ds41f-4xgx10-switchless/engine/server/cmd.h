@@ -182,6 +182,10 @@ struct Cmd {
   // rank stops launching at that many steps, with no step in flight, and ends the entries still decoding with kEndTurn: the count is
   // in the command, so no clock is read on any rank and every rank stops at the same step.
   int32_t turn_steps = 0;
+  // kCmdSpecBatch: the groups of entries that take the steps in turn (turns::step_groups; 1: every entry in every step). Rank 0 decides it
+  // when the run is formed, from the entries and the row limit, and the command carries it, so every rank takes the same entries in the same
+  // step. Entry k is in group k % groups. The run's first step (a given step, one row each) takes every entry.
+  int32_t groups = 1;
 };
 
 Cmd bcast(comm::Ring& ring, const Cmd& mine);
@@ -274,8 +278,8 @@ struct SpecRate {
 // tok_j at pos0 + j (tok_0 = token) and samples tok_{j+1}; as in decode_loop, the next step is queued
 // before a step ends, with its tokens left to the device, and a session that ends keeps its row in the
 // step already queued, which only adds the KV of its last sampled token.
-// Rank 0's control word: bit k ends entry k (its place in this run, below kMaxSess = 16, never its slot: slots go to 64
-// bit 30 is kCtlWatch and bit 31 is kCtlPause) after the step that reads it (a cancel);
+// Rank 0's control word (64 bits, ctl_word.h): bit 32 + k ends entry k (its place in this run, below kMaxSess = 32, never its slot: slots
+// go to 64) after the step that reads it (a cancel); the low half keeps the controls: bit 29 is kCtlSplit, bit 30 is kCtlWatch and bit 31 is kCtlPause;
 // kCtlPause ends every session there that its stop ids and max_new do not end (kEndPause), and with
 // kBatchSolo the last session decoding pauses too (for the speculative loop). A paused session's row in
 // the queued step is sampled too, within max_new: its tok_sampled, not fed yet, is the next to feed, at

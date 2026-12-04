@@ -193,18 +193,20 @@ Counts run_single(const char* name, const std::vector<int32_t>& S, int prompt, i
   return C;
 }
 
-// ---- 2. the batch kernel with entries that join and leave ----
-void run_batch(cudaStream_t st) {
-  const int kE = 2;
-  std::vector<int32_t> S[kE] = {stream(30000, 40, 80, 20), stream(30000, 40, 60, 150)};
-  const int ctx[kE] = {30064, 30064};
-  Index ix(ctx, kE, (size_t)16 << 20, st);
+// ---- 2. the batch kernel with entries that join and leave: 2 entries, and 17, 24 and 32 (a step takes every decoder; the gate's copy part
+// has one thread an entry, shared arrays by kMaxSess and the outcomes folded in entry order). A step holds at most 8 entries' rows at once
+// (8 rows each, kMaxRows 64), the entries rotating in and out of it. ----
+void run_batch(cudaStream_t st, int kE) {
+  std::vector<std::vector<int32_t>> S(kE);
+  for (int k = 0; k < kE; ++k) S[k] = k % 2 ? stream(30000, 40, 60, 150) : stream(30000, 40, 80, 20);
+  const std::vector<int> ctx(kE, 30064);
+  Index ix(ctx.data(), kE, (size_t)16 << 20, st);
   Learn L;
   learn_init(&L, prior_table());
   std::vector<Ref> ref;
   ref.reserve(kE);
   std::vector<std::vector<int32_t>> rows(kE);
-  int pos0[kE];
+  std::vector<int> pos0(kE);
   const int prompt = 200;
   for (int k = 0; k < kE; ++k) {
     const std::vector<int32_t> pr(S[k].begin(), S[k].begin() + prompt);
@@ -233,12 +235,21 @@ void run_batch(cudaStream_t st) {
   const int pos_end = 29900;
   long idle_words_nonzero = 0, steps_run = 0;
   for (int i = 0; i < 1500; ++i) {
-    bool on[kE];
-    on[0] = rnd() % 4 != 0, on[1] = rnd() % 3 != 0;  // entries join and leave the step
-    if (!on[0] && !on[1]) on[rnd() % 2] = true;
+    std::vector<char> on(kE, 0);
+    if (kE == 2) {
+      on[0] = rnd() % 4 != 0, on[1] = rnd() % 3 != 0;  // entries join and leave the step
+      if (!on[0] && !on[1]) on[rnd() % 2] = true;
+    } else {  // up to 8 entries on, from a window that moves round the entries (every entry comes back), each on with chance 3 in 4
+      int taken = 0;
+      for (int q = 0; q < kE && taken < 8; ++q) {
+        const int k = (i * 3 + q) % kE;
+        if (rnd() % 4 != 0) on[k] = 1, ++taken;
+      }
+      if (!taken) on[(i * 3) % kE] = 1;
+    }
     ops::StepIn in{};
-    ops::SpecState ss[kE] = {};
-    int row0[kE] = {}, r = 0;
+    std::vector<ops::SpecState> ss(kE);
+    int row0[ops::kMaxSess] = {}, r = 0;
     bool room = true;
     for (int k = 0; k < kE; ++k) {
       if (!on[k]) continue;
@@ -253,7 +264,7 @@ void run_batch(cudaStream_t st) {
     }
     if (!room) break;
     in.rows = r, in.nsess = kE, in.step = (uint32_t)(500 + i), in.spec = ops::kSpecVerify, in.sbatch = 1, in.force = -1;
-    in.gate = ops::kGateThresh, in.copy = kRows | kAdapt, in.copy_min = kOrder, in.rbudget = kDecodeRows;
+    in.gate = ops::kGateThresh, in.copy = kRows | kAdapt, in.copy_min = kOrder, in.rbudget = kE == 2 ? kDecodeRows : 0;  // 8 entries of 8 rows would meet the budget: the reference has none
     for (int k = 0; k < kE; ++k)
       in.sess_on[k] = on[k] ? 1 : 0, in.sess_slot[k] = k, in.scap[k] = ops::kDrafts, in.spos_end[k] = pos_end, in.sthresh[k] = thresh;
     put_in(din, in);
@@ -264,13 +275,13 @@ void run_batch(cudaStream_t st) {
     test::gate_batch(din, dss, dtok, 8, dsurv, 8, outs, Args{ix.dev(), drow0}, st);
     CUDA_CHECK(cudaStreamSynchronize(st));
     const ops::SampleOut& o = outs[in.step % ops::kOutSlots];
-    Taken tk[kE];
+    std::vector<Taken> tk(kE);
     for (int k = 0; k < kE; ++k) {
       if (!on[k]) continue;
       ref[k].run(L, ss[k].pos0, ss[k].count, in.tokens + row0[k], ss[k].bonus, thresh, pos_end, kOrder);
       tk[k] = ref[k].tk;
     }
-    fold_all(L, tk, kE);
+    fold_all(L, tk.data(), kE);
     Learn dl;
     std::vector<UnitLearn> du;
     ix.learn_copy(&dl, &du);
@@ -398,7 +409,10 @@ int main() {
     const char* name = variant ? "one session, copies that fail" : "one session, phrases";
     run_single(name, S, 300, 6000, st);
   }
-  run_batch(st);
+  for (const int entries : {2, 17, 24, 32}) {
+    std::printf("batch of %d entries\n", entries);
+    run_batch(st, entries);
+  }
   run_attach(st);
   time_kernels(st);
   std::printf("copy_gate_test: %d checks, %d failures\n", checks, fails);

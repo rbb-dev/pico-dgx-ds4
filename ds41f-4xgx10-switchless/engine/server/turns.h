@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -154,5 +155,91 @@ inline Settle settle(bool queued_on, bool last_unfed, bool may_launch_more, bool
 inline bool step_before_prompt(double oldest_age_ms, double prompt_ms, double first_step_ms, double G) {
   return G > 0 && oldest_age_ms + prompt_ms + first_step_ms > G;
 }
+
+// ---- the sessions a step takes ----
+
+// How many entries a run holds: the slots served and the entries the engine compiles (ops::kMaxSess), less the test's control
+// (DSGB10_SESS_MAX, > 0: at most that many, as the engine ran with 16). With more requests than that the rest take turns.
+inline size_t run_cap(size_t slots, int compiled_entries, int control_limit) {
+  size_t cap = std::min<size_t>(slots, compiled_entries > 0 ? (size_t)compiled_entries : 0);
+  if (control_limit > 0) cap = std::min<size_t>(cap, (size_t)control_limit);
+  return cap;
+}
+
+// The measured cost of a full step by the sessions in it, for one row limit: tokens a ms (the step's tokens over its GPU ms) at a few
+// session counts, a line between them and the ends held. ESTIMATED from the sessions' union and the rows-to-tokens curve (WIDE-DESIGN
+// 14.7) except the 16 sessions at 64 rows, which is measured (60.9 tokens in 143.2 ms) and the 12 sessions' 0.419 (the most measured for 12
+// sessions, their full 64-row steps); the engine's batch lines at 24 and 32 users replace the other points. At 32 decoders the two sides
+// are 3 % apart on an estimate against a margin of 3 %: the arms DSGB10_STEP_GROUPS=1 and =2 decide that point. `first` is the fewest sessions the table speaks for: below it no choice is made.
+struct StepPoint {
+  int sessions;
+  double rate;
+};
+struct StepTable {
+  int n;
+  StepPoint at[4];
+  int first() const { return at[0].sessions; }
+  double rate(int s) const {
+    if (s <= at[0].sessions) return at[0].rate;
+    for (int i = 1; i < n; ++i)
+      if (s <= at[i].sessions)
+        return at[i - 1].rate + (at[i].rate - at[i - 1].rate) * (double)(s - at[i - 1].sessions) / (double)(at[i].sessions - at[i - 1].sessions);
+    return at[n - 1].rate;
+  }
+};
+// The table of the row limit a step runs under (the body's rows): 64 or fewer, 80, 96 and more.
+inline const StepTable& step_table(int rows_limit) {
+  static const StepTable t64 = {4, {{12, 0.419}, {16, 0.4253}, {24, 0.4273}, {32, 0.4112}}};
+  static const StepTable t80 = {3, {{16, 0.434}, {24, 0.4709}, {32, 0.4690}, {32, 0.4690}}};
+  static const StepTable t96 = {3, {{16, 0.438}, {24, 0.5123}, {32, 0.5102}, {32, 0.5102}}};
+  return rows_limit <= 64 ? t64 : rows_limit <= 80 ? t80 : t96;
+}
+
+// How many groups of entries take the steps in turn: 1 (every entry in every step) unless two groups of half are modelled faster
+// by more than the table's own error (`margin`, 3 %: the cost fit read 4 ms low on steps it had not seen). Runs of at most 16 entries
+// and a half the table does not cover (fewer than its first session count) are never split. The same on every rank: rank 0 decides
+// from the entries it holds and the row limit, and the command carries the answer.
+inline int step_groups(int entries, int rows_limit, const StepTable& t, double margin = 0.03) {
+  if (entries <= 16 || rows_limit < 64) return 1;
+  const int half = (entries + 1) / 2;
+  if (half < t.first()) return 1;
+  return t.rate(half) > t.rate(entries) * (1.0 + margin) ? 2 : 1;
+}
+inline int step_groups(int entries, int rows_limit) { return step_groups(entries, rows_limit, step_table(rows_limit)); }
+
+// The group entry k belongs to, made when the run is formed and kept to its end.
+inline int group_of(int k, int groups) { return groups > 1 ? k % groups : 0; }
+
+// The end of a run's loop (no step is queued and none launches more: a pause, the turn's last step, or every entry done): what becomes of an
+// entry. One that is not live, or whose last rows a queued step still carries (`pend`), is left to that step. One that stopped (`ending`)
+// and has not been settled is finished as it stopped. One that was live and resting (the other group's, when a pause or the turn's last step
+// was read in a group's step with none of the other's queued) is finished as paused or turn-over, its history ending before its last token:
+// the loop settles an entry only in a step it was on in, so without this it would leave with the default end (a stop, nothing fed).
+enum class AtEnd { Keep, Ended, Rests };
+inline AtEnd settle_at_end(bool live, bool ending, bool pend) {
+  if (!live || pend) return AtEnd::Keep;
+  return ending ? AtEnd::Ended : AtEnd::Rests;
+}
+// Where the KV of an entry finished with its last token unfed ends: H the history's end, F the last position whose KV is final.
+inline int kv_end_unfed(int H, int F) { return H <= F ? H + 1 : F + 1; }
+
+// The group whose step comes next: the first after `last` (cyclic) with an entry that can run; -1 when none has. has(g): group g holds
+// a live entry. With one group it is that group while it holds one.
+template <class Has>
+int next_group(int last, int groups, Has has) {
+  for (int i = 1; i <= groups; ++i) {
+    const int g = ((last + i) % groups + groups) % groups;
+    if (has(g)) return g;
+  }
+  return -1;
+}
+
+// Whether entry k is in the step of group `cur`: live, and of that group; or a given step (the first of a run: one row each, every entry).
+inline bool in_step(int k, int groups, int cur, bool live, bool given) { return live && (given || group_of(k, groups) == cur); }
+
+// An entry of the other group that stopped (its last token still to be fed) joins the step of group `cur` when the rows the step then holds
+// still fit the row limit: its rows are those its last step chose, and the group's own were budgeted for the group alone. When they do
+// not fit it waits for its own group's step, or is finished with its history ending before its last token when the run launches no more.
+inline bool joiner_fits(int rows_in_step, int rows_of_entry, int rows_cap) { return rows_in_step + rows_of_entry <= rows_cap; }
 
 }  // namespace turns
