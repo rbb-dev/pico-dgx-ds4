@@ -178,6 +178,10 @@ struct Cmd {
   int32_t tenant = 1;
   // kCmdVit: the image (see kCmdVit); kCmdImages: vit_reg 1 = the flight's n spans are pixel images, their rows still to be written
   int32_t vit_key = 0, vit_span = 0, vit_row0 = 0, vit_nh = 0, vit_nw = 0, vit_b0 = 0, vit_b1 = 0, vit_reg = 0;
+  // kCmdSpecBatch: the run is a turn of this many steps, the same for every entry (0: no turn, the run goes on to its ends). Every
+  // rank stops launching at that many steps, with no step in flight, and ends the entries still decoding with kEndTurn: the count is
+  // in the command, so no clock is read on any rank and every rank stops at the same step.
+  int32_t turn_steps = 0;
 };
 
 Cmd bcast(comm::Ring& ring, const Cmd& mine);
@@ -211,7 +215,8 @@ uint64_t run_rows(model::Model& m, const Cmd& c);
 // emits its accepted drafts and the token after them, and chooses the next step's rows, which is queued
 // before it ends with its rows left to the device. Stops act per token: what follows a stop token in
 // its step is dropped.
-enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause };
+// kEndTurn: kCmdSpecBatch's turn of Cmd::turn_steps steps is over (the entries' own ends and a pause come first)
+enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndTurn };
 struct DecodeEnd {
   int sampled = 0;     // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;         // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now
@@ -274,7 +279,8 @@ struct SpecRate {
 // kCtlPause ends every session there that its stop ids and max_new do not end (kEndPause), and with
 // kBatchSolo the last session decoding pauses too (for the speculative loop). A paused session's row in
 // the queued step is sampled too, within max_new: its tok_sampled, not fed yet, is the next to feed, at
-// pos0 + fed.
+// pos0 + fed. With drafts (kCmdSpecBatch) and kBatchKeep a pause launches no step more and the step already
+// queued runs and counts: its tokens are the entries' own, and they stop after it.
 struct BatchEntry {
   int32_t slot = 0;
   int32_t handle = -1;     // the session whose window snapshots are taken (snap_every, as kCmdDecode's)
@@ -308,7 +314,9 @@ void split_ride_set(const RideReq& r);      // rank 0: what the next ride asks f
 uint64_t split_ride_count();                // rank 0: rides run so far
 void split_ride_take_longest(uint64_t* ns); // rank 0: the longest ride since the last call, ns (reset)
 void split_ride_run(model::Model& m, const RideReq& mine);
-enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags
+// kCmdBatch's and kCmdSpecBatch's flags. kBatchKeep (kCmdSpecBatch, the turn rule): a pause launches no step more and the step already
+// queued runs and counts (its tokens are the entries'); without it a pause ends the entries at once and the queued step's tokens are dropped
+enum : uint32_t { kBatchSolo = 1, kBatchKeep = 2 };
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;      // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now

@@ -66,9 +66,12 @@
 //                nothing is kept), none unused for --keep-days (30; while serving too, a mop-up); --disk-tag T names the files
 //                rank<r>.T.spill and .index (rank 0's server.T.index), so that runs of another tag
 //                never touch them (the service's: service). --slots N: up to N requests decode
-//                together, a row each per step (one alone: with drafts). --slice N: a request that
-//                comes while others decode pauses them and is prefilled; while more requests decode
-//                than there are slots, they take turns of N tokens (default 64; 0: no turns, and a
+//                together, a row each per step (one alone: with drafts). A request that comes while others decode
+//                pauses them and is prefilled; while more requests decode than there are slots they take turns by
+//                the turn rule (turns.h): the request longest without a token decodes first, a turn is a number of steps
+//                from --wait-bound-ms (default 2000: the longest a request goes without a token while others decode;
+//                0: no turns), the same for every entry. --slice N (a test control, given: the older rule exactly): turns
+//                of N tokens, a request out of its prompt or paused first in line, a turn's end last (0: no turns, and a
 //                request that would need the slot of another in flight waits for one to free).
 //                --engram-vram off|on|require (default off): the Engram row cache's first slots (touched by the CPU only)
 //                go into the GB10's display reservation (~2 GiB a headless Spark never uses), which the pool's sizing
@@ -421,7 +424,9 @@ struct Args {
   bool bgraph_noif = false;   // DIAGNOSTICS: the entries' accepts without if nodes
   bool bgraph_check = false;  // DIAGNOSTICS: the one-session draft of every entry after the batch
                               // step's pass over them, and the words that differ, printed by --mode batch
-  int slice = 64;  // serve: time-slicing's turns, in tokens (0: none)
+  int slice = 64;  // serve: time-slicing's turns, in tokens (0: none); only with --slice given (slice_set): without it the turn rule runs
+  bool slice_set = false;
+  int wait_bound_ms = 2000;  // serve: the turn rule's bound: the longest a request goes without a token while others decode (0: no turns)
   int grow_ahead = 131072;  // serve: positions of response a reservation reaches past where it is
   int ssd_flush_s = 30;     // serve: seconds between checkpoints while idle; without the imager also the idle age for writing a conversation's pieces
   bool kv_split = false;    // serve: --kv-split tiered|max: a stored conversation is split into quarter slots (docs/engine.md)
@@ -572,7 +577,8 @@ Args parse(int argc, char** argv) {
     else if (s == "--batch") a.batch = val();
     else if (s == "--batch-tf") a.batch_tf = true;
     else if (s == "--batch-rows") a.batch_rows = std::atoi(val().c_str());
-    else if (s == "--slice") a.slice = std::atoi(val().c_str());
+    else if (s == "--slice") a.slice = std::atoi(val().c_str()), a.slice_set = true;
+    else if (s == "--wait-bound-ms") a.wait_bound_ms = std::atoi(val().c_str());
     else if (s == "--grow-ahead") a.grow_ahead = std::atoi(val().c_str());
     else if (s == "--ssd-flush-s") a.ssd_flush_s = std::atoi(val().c_str());
     else if (s == "--kv-split") {
@@ -663,6 +669,7 @@ Args parse(int argc, char** argv) {
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.slice < 0) die("--slice must be >= 0");
+  if (a.wait_bound_ms != 0 && a.wait_bound_ms < 100) die("--wait-bound-ms must be 0 (no turns) or >= 100");
   if (a.grow_ahead < 64) die("--grow-ahead must be >= 64");
   if (a.il.share < 10 || a.il.share > 90) die("--interleave-share must be 10..90 (%% of the time decoders get)");
   if (a.il.gap_ms < 100) die("--interleave-gap-ms must be >= 100");
@@ -1346,7 +1353,10 @@ int main(int argc, char** argv) {
     so.loan_low_groups = a.loan_low_groups, so.loan_high_extra = a.loan_high_extra;
     so.small_rows = a.small_rows;
     so.snap_every = a.snap_every;
-    so.slice = a.slice;
+    // the turn rule is the default; --slice N (given, 0 too) is the test control: the older rule exactly (turns of N tokens, 0: none)
+    so.turn_rule = !a.slice_set;
+    so.wait_bound_ms = a.wait_bound_ms;
+    so.slice = a.slice_set ? a.slice : a.wait_bound_ms > 0 ? 64 : 0;  // with the turn rule o_.slice > 0 only says that turns exist
     so.grow_ahead = a.grow_ahead;
     so.ssd_flush_s = a.ssd_flush_s;
     so.kv_split = a.kv_split;

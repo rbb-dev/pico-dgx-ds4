@@ -26,6 +26,8 @@ struct ServeOptions {
   bool snap_thin = true;           // keep them dense near a session's end only (serve.cpp keep_snap); false
                                    // (--snap-all): every one kept
   bool ced = true;                 // CED prefill (docs/ced.md) for turns of at least 128 new positions
+  bool turn_rule = true;           // the turn rule (turns.h): the request longest without a token first, a turn of steps from wait_bound_ms, a freed seat refilled when it pays. false (--slice N given): the older rule, below
+  int wait_bound_ms = 2000;        // --wait-bound-ms: the longest a request may go without a token while others decode (the turn rule's one setting; 0: no turns)
   int slice = 64;                  // time-slicing (docs/batching.md): a new request pauses the requests
                                    // decoding and is prefilled; while more of them decode than there are
                                    // slots (Model::slots), they take turns of this many tokens. 0: no turns

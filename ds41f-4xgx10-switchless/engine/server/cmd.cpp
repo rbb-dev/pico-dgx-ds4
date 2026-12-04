@@ -3,6 +3,7 @@
 #include "dspark/dspark.h"
 #include "server/cmd.h"
 #include "server/ride_wire.h"
+#include "server/turns.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -901,6 +902,12 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   };
   std::deque<Step> q;  // launched, not yet waited for: the one running, then the one queued behind it
   auto on_now = [&](int k) { return live[k] && !(ending[k] && pend[k]); };
+  // A turn of c.turn_steps steps: no step is launched past it, so none is in flight when its last one is read. A pause (rank 0's
+  // control word) launches no step more either: the step already queued runs, its tokens are the entries' own, and they stop after it.
+  const bool keep_q = (c.flags & kBatchKeep) != 0;  // the turn rule: a pause keeps the queued step (rank 0 sets it with the rule on)
+  int launched_n = 0;
+  bool paused = false;
+  auto may_launch = [&] { return !paused && (c.turn_steps <= 0 || launched_n < c.turn_steps); };
   // a verify step's rows, as the device lays them out (the entries on in order, each its nx), for its
   // Engram lookups: once the step before it has reported (nx), and before it is waited for
   auto late_rows = [&](Step& s) {
@@ -958,6 +965,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);
+    ++launched_n;
   };
   // the next step may be queued before the one running ends when every entry decoding fits it: its
   // rows start at most where the running step's end (every draft accepted), at or below feed
@@ -974,7 +982,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   for (int k = 0; k < n; ++k) any_live |= live[k] != 0;
   if (any_live) {
     launch(true, false);
-    if (c.ahead && fits()) launch(false, true);
+    if (c.ahead && fits() && may_launch()) launch(false, true);
   }
   uint64_t prev_id = 0;
   int prev_R = 0;
@@ -1004,6 +1012,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
+    if (keep_q && (o.ctl & kCtlPause)) paused = true;  // every rank reads the same word: the same step
+    const bool turn_over = c.turn_steps > 0 && launched_n >= c.turn_steps;
     for (int k = 0; k < n; ++k) {
       if (!s.on[k]) continue;
       DecodeEnd& d = end[k];
@@ -1037,7 +1047,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
       }
-      if (!stop && (o.ctl & kCtlPause)) stop = true, d.why = kEndPause;
+      if (!stop && !keep_q && (o.ctl & kCtlPause)) stop = true, d.why = kEndPause;  // without kBatchKeep: at once, the queued step's tokens dropped
+      // a pause or the turn's last step: with a step queued behind this one the entry goes on through it (its tokens count), else it stops
+      if (!stop && (paused || turn_over) && turns::stops_at_pause(!q.empty() && q.front().on[k])) stop = true, d.why = paused ? kEndPause : kEndTurn;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
       // positions p0 .. F hold their final KV; the history now ends at H
       F[k] = p0 + er - 1, H[k] = p0 + u;
@@ -1046,11 +1058,13 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         continue;
       }
       ending[k] = 1;
-      if (!q.empty() && q.front().on[k]) {  // its rows in the step queued still run: the KV of its last token too
+      const turns::Settle how = turns::settle(!q.empty() && q.front().on[k], H[k] > F[k] && H[k] <= feed[k], may_launch(),
+                                              d.why == kEndPause || d.why == kEndTurn);
+      if (how == turns::Settle::Pend) {  // its rows in the step queued still run: the KV of its last token too
         pend[k] = 1;
-      } else if (H[k] > F[k] && H[k] <= feed[k] && d.why != kEndPause) {  // the next step launched feeds its last token
+      } else if (how == turns::Settle::FedByNext) {  // the next step launched feeds its last token
         pend[k] = 0;
-      } else {
+      } else {  // nothing more will launch (a pause, the turn's last step): it is finished now, its history ends before its last token
         const int kv_end = H[k] <= F[k] ? H[k] + 1 : F[k] + 1;
         snaps(k, kv_end);
         finish(k, kv_end);
@@ -1074,11 +1088,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     bool any = false;
     for (int k = 0; k < n; ++k) any |= on_now(k);
-    if (q.empty() && any) {  // not queued ahead: the rows are known now, its lookups go at once
+    if (q.empty() && any && may_launch()) {  // not queued ahead: the rows are known now, its lookups go at once
       launch(false, false);
       late_rows(q.back());
     }
-    if (c.ahead && q.size() == 1 && fits()) launch(false, true);
+    if (c.ahead && q.size() == 1 && fits() && may_launch()) launch(false, true);
     if (g_log_detail) g_t_launch.push_back(now_s());
     ride(wctl);
     if (step) step();

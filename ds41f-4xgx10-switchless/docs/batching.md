@@ -27,7 +27,11 @@ any kernel was written. When it was written the engine ran one request at a time
     - A new request's prefill runs whole while the others wait (prefill first), not in chunks of
       2,048 rows between their steps.
     - The last request decoding in a batch leaves it, to go on alone with drafts.
-    - With more requests than slots, they take turns of `--slice` tokens, as in B1.
+    - With more requests than slots, they take turns. The turn rule (the default; `server/turns.h`): the request longest without a
+      token decodes first, a turn is a number of steps (the same for every entry) derived from `--wait-bound-ms` (default 2000, the
+      longest a request goes without a token while others decode; 0: no turns) and the measured step time, a seat that frees is
+      refilled when that pays, and a pause keeps the step already queued. `--slice N` (a test control) is the older rule: turns of
+      N tokens, as in B1.
   - Open:
     - A request's drafter windows miss the positions it decoded in a batch. When it goes on alone, its
       first drafts see stale windows: they are still verified, so only acceptance suffers, until the

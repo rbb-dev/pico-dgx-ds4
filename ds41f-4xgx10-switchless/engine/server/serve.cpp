@@ -10,8 +10,11 @@
 // per step (batch_loop), or alone through the speculative loop (with drafts). A request that comes while
 // others decode pauses them (prefill first), if it can have a slot: a free one, one whose session no
 // request uses, or, with time-slicing (--slice), the slot of the paused request whose turn comes last.
-// While more requests decode than there are slots, they take turns of --slice tokens. With one slot,
-// one request decodes at a time, and a new one pauses it.
+// While more requests decode than there are slots, they take turns: by the turn rule (turns.h) the request
+// longest without a token decodes first, a turn is a number of steps (the same for every entry) from the one
+// bound --wait-bound-ms and the measured step time, and a seat that frees is refilled when that pays; with
+// --slice N (a test control) turns of N tokens, a request out of its prompt or paused first in line. With one
+// slot, one request decodes at a time, and a new one pauses it.
 //
 // Sessions. Each slot's working state (window rings, compressor carries, compressed caches) belongs to
 // one session, live there. Every other kept session lives in the store (state.cu): its compressed
@@ -631,6 +634,9 @@ struct Flight {
   std::string err;                   // the error its DONE carries when it ends in one
   bool parked = false;               // a standstill parked it on the SSD: its conversation is off its line and comes back when the pool can hold it
   double t_parked = 0;               // when (now_s); the oldest parked flight comes back first
+  turns::Wait wt;                    // the turn rule's tie: whether the last run took it, and when its last wait ended
+  double t_tok = 0;                  // when its last token went out (its first token comes from its prompt): the turn rule's order is the oldest first
+  double gap_max = 0;                // its longest time between two tokens in its response so far, ms (the closing line)
 };
 
 // b's drafts and steps added to a's (a request's decode slices)
@@ -732,12 +738,20 @@ class Server {
         Request rq = std::move(wait_.front());  // nothing runs: what keeps it from a slot never goes by waiting (admit: rescue)
         wait_.pop_front();
         admit(std::move(rq), true);
+      } else if (burst_step_due()) {  // the turn rule: the decoders would pass the bound waiting for the next prompt: one decode step first
+        const double d0 = dec_end_;
+        force_steps_ = 1;
+        run();
+        if (dec_end_ == d0) burst_blocked_ = now_s() + 0.05;  // it decoded nothing (the pool): the prompt goes on
       } else if (io_.pop(e, rot_.empty() ? 250 : 0)) {
+        const double t_p = now_s();
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
         } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
           admit(std::move(e.rq));
+          const double ms = 1e3 * (now_s() - t_p);
+          if (ms > 20 && pfq_.empty()) prompt_ms_ = 0.7 * prompt_ms_ + 0.3 * ms;  // a prompt read whole: what the next one will cost the decoders
         }
       } else if (!rot_.empty()) {
         const double t_run = now_s();
@@ -1761,9 +1775,11 @@ class Server {
       return;
     }
     const Begin b = go(f, false);
-    if (b == Begin::Began) {  // it decodes in the next run, first
+    if (b == Begin::Began) {  // it decodes in the next run, first; with the turn rule behind the requests that have gone longer without a token
       f.t_paused = now_s();
-      rot_.push_front(std::move(f));
+      f.t_tok = f.t_first > 0 ? f.t_first : f.t_paused;
+      f.wt = turns::Wait{false, f.t_tok};  // its first token is its prompt's: it ties behind older waits
+      enter_rot(std::move(f));
       stalled_ = false;
     } else if (b == Begin::Waits) {  // back to the front of the queue it came from, asked again after its retry time
       flying_.erase(f.rq.h.session_id);
@@ -1974,7 +1990,9 @@ class Server {
         if (!ok || r.pos >= r.n) {
           if (pf_end(r)) {  // it decodes from here, first in the next run
             P.f.t_paused = now_s();
-            rot_.push_front(std::move(P.f));
+            P.f.t_tok = P.f.t_first > 0 ? P.f.t_first : P.f.t_paused;
+            P.f.wt = turns::Wait{false, P.f.t_tok};
+            enter_rot(std::move(P.f));
             stalled_ = false;  // a request that just began to decode is not behind an idle command
           }
           drop_long(&P);
@@ -3077,14 +3095,94 @@ class Server {
 
   static constexpr uint32_t kPaused = ~0u, kTurn = ~0u - 1;  // a run's ends that are not the request's
 
+  // The turn rule (turns.h; --slice N keeps the older rule). A request's place in the line is the time of its last token, then its id.
+  static turns::GapKey gap_key(const Flight& f) { return turns::GapKey{f.t_tok, -f.wt.t_wait, f.rq.h.req_id}; }
+  // A request enters the turns with its first token: the older rule puts it at the front; the turn rule behind those longer without a token.
+  void enter_rot(Flight&& f) {
+    if (o_.turn_rule) turns::insert_by_gap(rot_, std::move(f), gap_key);
+    else rot_.push_front(std::move(f));
+  }
+  // A run's first step (ms): what a turn change costs the decoders beyond the step it takes (a first step has one row an entry where a full
+  // step has four) and the time to a waiter's first token. A running mean of the runs' first steps; the prior is the seeded runs' 70 to 76 ms.
+  double first_ms_ = 75.0;
+  // The clock rule's margin (turns::Margin) and the turn it is waiting to measure: when the rule paused a run it kept the gap it forecast for the
+  // request longest without a token (fc_ms_) and that request (fc_req_); that request's first token of the next run gives the gap that happened.
+  turns::Margin margin_;
+  double fc_ms_ = 0;
+  uint64_t fc_req_ = 0;
+  // The request in the turns longest without a token (0: none) and its wait, ms
+  uint64_t oldest_req(double now, double* wait_ms) const {
+    uint64_t id = 0;
+    double t = now;
+    for (const Flight& f : rot_)
+      if (f.t_tok > 0 && !f.parked && f.t_tok < t) t = f.t_tok, id = f.rq.h.req_id;
+    *wait_ms = 1e3 * (now - t);
+    return id;
+  }
+  void first_measured(double ms) { first_ms_ = 0.7 * first_ms_ + 0.3 * ms; }
+  // The time between the last two steps of the run that just ended (ms): the plan's step time (0: none yet)
+  double last_step_ms_ = 0;
+  double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : step_model_ms(n); }
+  // The prior of a step's ms with n sessions, before a run has given its own: the medians measured on the served engine (batch lines of
+  // the seeded runs): 2, 3, 4, 8 and 16 sessions 40, 48, 63, 82 and 143 ms, a line between them; one session 25.77 ms. A step's time is not
+  // a function of the session count (it rose from 83 to 137 ms through a response), so a plan never uses a mean by session count.
+  double step_model_ms(size_t n) const {
+    const size_t i = std::min<size_t>(std::max<size_t>(n, 1), 16);
+    static const double at[5][2] = {{2, 40}, {3, 48}, {4, 63}, {8, 82}, {16, 143}};
+    if (i < 2) return 25.77;
+    for (int j = 1; j < 5; ++j)
+      if ((double)i <= at[j][0]) return at[j - 1][1] + (at[j][1] - at[j - 1][1]) * ((double)i - at[j - 1][0]) / (at[j][0] - at[j - 1][0]);
+    return at[4][1];
+  }
+  // The waiters that can sit in a run of factor fac: the same factor, a line of their own, not waiting for the pool, not parked
+  size_t can_sit(int fac) {
+    size_t n = 0;
+    for (const Flight& f : rot_) {
+      if (f.fac != fac || f.parked || (f.rq.wait.waits() && f.rq.wait.kind == fe::kWaitPool)) continue;
+      const Session* S = find_at(f.rq.h.session_id, f.fac);
+      if (S && S->slot >= 0) ++n;
+    }
+    return n;
+  }
+  // A token of f went out at t: its longest gap and the time of its last
+  static void note_token(Flight& f, double t) {
+    if (f.t_tok > 0) f.gap_max = std::max(f.gap_max, 1e3 * (t - f.t_tok));
+    f.t_tok = t;
+  }
+  // The oldest wait of the requests in the turns, ms (the time since the last token of the one longest without)
+  double oldest_wait_ms(double now) const {
+    double t = now;
+    for (const Flight& f : rot_)
+      if (f.t_tok > 0 && !f.parked) t = std::min(t, f.t_tok);  // a flight parked on the SSD by a standstill waits for memory, not for a turn
+    return 1e3 * (now - t);
+  }
+  // The steps of the turn of a run of n sessions, with the requests now in rot_ waiting: 0 when none waits (no turn)
+  int turn_steps_now(size_t n, size_t cap, double now) const {
+    const int groups = turns::waiting_groups(rot_, cap, [](const Flight& f) { return f.fac; });
+    return turns::turn_steps(turns::turn_ms((double)o_.wait_bound_ms, groups, first_ms_, oldest_wait_ms(now)), plan_step_ms(n));
+  }
+  // Before the next arrival's prompt is processed: whether the request longest without a token would pass the bound waiting for it
+  // (the last prompt's time and a run's start: turns::step_before_prompt). Its one step is one decode step for every decoder (a run's start has a row each)
+  bool burst_step_due() {
+    if (!o_.turn_rule || o_.wait_bound_ms <= 0 || rot_.empty() || !io_.submit_waiting()) return false;
+    const double t = now_s();
+    return t >= burst_blocked_ && turns::step_before_prompt(oldest_wait_ms(t), prompt_ms_, first_ms_, (double)o_.wait_bound_ms);
+  }
+  int force_steps_ = 0;          // a burst's decode step: the next run is one step (loop)
+  double prompt_ms_ = 100.0;     // the time of the last prompt processed whole, ms (a burst: 92 to 107 ms each, measured)
+  double burst_blocked_ = 0;     // no forced step before this time (a forced run that decoded nothing)
+
   // A run: the requests at the front of the turns, as many as there are slots (at most a batch step's entries,
   // model::ops::kMaxSess; with more slots the rest take turns, --slice), each with its session live
   // in its slot (one that lost its slot resumes first, in a slot taken from a request further back), decode
   // together (batch_loop, a row of each per step) or one alone (the speculative loop, with drafts). Each runs
   // to its end, or until a new request that can have a slot pauses them all (prefill first), or, while
   // requests wait for a slot, for a turn of o_.slice tokens. Then they wait again: the paused ones first, in
-  // their order, those whose turn is over last.
+  // their order, those whose turn is over last. The turn rule (o_.turn_rule) takes the request longest without
+  // a token first, ends a turn after the steps turns::turn_steps gives, and puts every request back in that order.
   void run() {
+    const int forced_steps = force_steps_;  // a burst's decode step (loop): asked for this run only
+    force_steps_ = 0;
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
     std::deque<Flight> later;  // big_slots: flights that need a big slot while every one is in this run
@@ -3097,6 +3195,7 @@ class Server {
     std::set<uint64_t> ext_ids;    // the requests put back for an extension (the one with the longest response is the one ended)
     bool start_waits = false;      // a flight of this pass waits at its start for the pool
     int pool_waits = 0;            // flights this pass put back because memory could not be had (the imager's reason, as a request in wait_ is)
+    if (o_.turn_rule) turns::order_by_gap(rot_, gap_key);  // the requests longest without a token first (ties: waited more recently, then id)
     turns::lead_other_factor(rot_, last_fac_, [](const Flight& f) { return f.fac; });  // the factors take turns
     double park_oldest = 0;  // the parked flight that comes back first (the one parked longest ago)
     for (const Flight& x : rot_)
@@ -3256,15 +3355,26 @@ class Server {
 #endif
     if (fl.empty()) return;
     last_fac_ = fl[0].fac;
-    const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
+    // requests wait for a slot: a turn each. The older rule: o_.slice tokens. The turn rule: a number of steps from the bound (a burst's
+    // forced step: one), the same for every entry; none when nobody waits
+    int tsteps = 0;
+    if (o_.turn_rule) {
+      const double tn = now_s();
+      for (Flight& f : fl) turns::formed(f.wt, tn);  // the run's requests: a wait that ends now, unless the run before took them
+      for (Flight& f : rot_) turns::left_out(f.wt);
+      if (forced_steps > 0) tsteps = forced_steps;
+      else if (o_.slice > 0 && !rot_.empty()) tsteps = turn_steps_now(fl.size(), cap, now_s());
+    }
+    const bool turns = o_.turn_rule ? tsteps > 0 : o_.slice > 0 && !rot_.empty();
     std::vector<uint32_t> why(fl.size());
-    if (fl.size() == 1) why[0] = decode_one(fl[0], turns);
-    else decode_batch(fl, turns, why);
+    if (fl.size() == 1) why[0] = decode_one(fl[0], turns, tsteps);
+    else decode_batch(fl, turns, tsteps, why);
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
       if (fl[k].cross) cross(fl[k]);
-      if (why[k] == kPaused) paused.push_back(std::move(fl[k]));
+      if (o_.turn_rule && (why[k] == kPaused || why[k] == kTurn)) enter_rot(std::move(fl[k]));  // in order of the last token, whatever ended the run
+      else if (why[k] == kPaused) paused.push_back(std::move(fl[k]));
       else if (why[k] == kTurn) rot_.push_back(std::move(fl[k]));
       else finish(fl[k], why[k]);
     }
@@ -3313,7 +3423,7 @@ class Server {
 
   // Flight f's run alone, in its slot: the decode loop (speculative with drafts, unless --no-spec) from its
   // next token on. Its end (fe::k*), or kPaused / kTurn.
-  uint32_t decode_one(Flight& f, bool turns) {
+  uint32_t decode_one(Flight& f, bool turns, int tsteps) {
     const fe::SubmitHeader& h = f.rq.h;
     Session* S = find_at(h.session_id, f.fac);
     const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1, max_new = (int)h.max_new_tokens;
@@ -3325,7 +3435,8 @@ class Server {
     c.pos0 = pos;
     c.tokens[0] = f.out.back();
     c.sp = f.sp;
-    c.max_new = std::min(turns ? std::min(left, o_.slice) : left, std::max(1, f.upto - pos));  // a turn; the horizon
+    // a turn; the horizon. A turn of the turn rule is tsteps steps: a step gives a token at least, so tsteps tokens at most hold it
+    c.max_new = std::min(turns ? std::min(left, o_.turn_rule ? tsteps : o_.slice) : left, std::max(1, f.upto - pos));
     c.limit = std::min(m_.slot_ctx(S->slot), cap_of(f.fac));  // positions below the factor's window
     c.n_stop = (int)f.rq.stop.size();
     std::copy(f.rq.stop.begin(), f.rq.stop.end(), c.stop);
@@ -3351,6 +3462,7 @@ class Server {
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
+      note_token(f, now_s());
       if (cancel) return;
       if (Io::cancelled(f.rq)) {
         if (!ctl) m_.set_ctl(word |= 1);  // every rank stops after the step that reads it
@@ -3401,7 +3513,7 @@ class Server {
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
   // (spec_batch_loop) when the server has them and the batch is small enough for a draft each; with
   // drafts the last one left pauses, to go on alone. Each one's end (fe::k*), or kPaused / kTurn, in why.
-  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why) {
+  void decode_batch(std::vector<Flight>& fl, bool turns, int tsteps, std::vector<uint32_t>& why) {
     const int n = (int)fl.size();
     const bool drafts = o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
@@ -3414,7 +3526,9 @@ class Server {
       BatchEntry& x = e[k];
       x.slot = S[k]->slot, x.handle = S[k]->h, x.pos0 = pos, x.token = f.out.back();
       const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
-      x.max_new = std::min(turns ? std::min(left, o_.slice) : left, std::max(1, f.upto - pos));  // a turn; the horizon
+      // a turn; the horizon. The older rule: o_.slice tokens. The turn rule: with drafts the command's turn_steps counts the steps and an
+      // entry's tokens are not capped; without drafts a step is a token, so tsteps tokens
+      x.max_new = std::min(turns ? std::min(left, !o_.turn_rule ? o_.slice : drafts ? left : tsteps) : left, std::max(1, f.upto - pos));
       x.limit = std::min(m_.slot_ctx(S[k]->slot), cap_of(f.fac)), x.snap_every = o_.snap_every;
       x.n_stop = (int)f.rq.stop.size();
       std::copy(f.rq.stop.begin(), f.rq.stop.end(), x.stop);
@@ -3426,6 +3540,8 @@ class Server {
     c.n = n;
     c.slot = e[0].slot;
     c.flags = o_.spec ? kBatchSolo : 0;
+    if (o_.turn_rule && drafts) c.flags |= kBatchKeep;              // a pause keeps the queued step's tokens
+    if (o_.turn_rule && turns && drafts) c.turn_steps = tsteps;  // every rank stops launching after that many steps
     if (drafts) {
       c.spec = 1;
       c.spec_drafts = o_.spec_drafts;
@@ -3456,6 +3572,20 @@ class Server {
     // as the longest of them. The session's next request waits for that end, as any request of a session in
     // flight does; its arrival pauses the run (below).
     std::vector<char> cancel(n, 0), ended(n, 0);
+    // The turn rule: a step's tokens are stamped with one clock read a step (t_step, cleared by the step hook); a seat that frees while others
+    // wait for a turn is refilled (the run is paused, to be formed again with the request longest without a token) when the time left of
+    // the turn at the empty seats' loss is worth a run's start (turns::refill_pays)
+    double t_step = 0, t_hook = 0, L_ms = 0, L_max = 0;
+    int steps_done = 0;
+    double worst_gap = 0;     // the longest gap any request had at its first token of this run, ms (and whose)
+    uint64_t worst_req = 0;
+    const auto refill_due = [&] {
+      if (!o_.turn_rule || !turns || rot_.empty()) return false;
+      int empty = 0;
+      for (int j = 0; j < n; ++j) empty += ended[j] != 0;
+      empty = (int)std::min<size_t>((size_t)empty, can_sit(fl[0].fac));  // only the seats a waiter can fill are lost to the run
+      return turns::refill_pays(empty, std::max(0, tsteps - steps_done) * plan_step_ms((size_t)n));
+    };
     const OnBatch cb = [&](int k, const model::SampleOut& o, int row) {
       Flight& f = fl[k];
       samples[k].push_back(o.row[row].token);
@@ -3477,6 +3607,14 @@ class Server {
         return;
       }
       const int32_t t = o.row[row].token;
+      if (t_step == 0) t_step = now_s();
+      const double t_prev = f.t_tok;
+      note_token(f, t_step);
+      if (o_.turn_rule && steps_done == 0 && t_prev > 0) {  // a request's first token of this run: the gap that happened
+        const double gap = 1e3 * (t_step - t_prev);
+        if (gap > worst_gap) worst_gap = gap, worst_req = f.rq.h.req_id;
+        if (fc_req_ == f.rq.h.req_id && fc_ms_ > 0) margin_.add(fc_ms_, gap), fc_ms_ = 0, fc_req_ = 0;
+      }
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(t);
       // a new request pauses the batch when it can have a slot; one waiting for a slot does when this one
@@ -3490,11 +3628,27 @@ class Server {
         const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
         done(f.rq, stop ? fe::kStop : fe::kLength, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", &tail);
       }
-      if (!(ctl & kCtlPause) && pause_wanted(true, ends))
+      if (!(ctl & kCtlPause) && (pause_wanted(true, ends) || (ends && refill_due())))
         m_.set_ctl(ctl |= kCtlPause);
     };
     const OnStep step = [&] {  // once a step: the flips, the STATS frame and the reasons that pause a run (step_hook)
       step_hook(rw, rs, ctl, (ctl & kCtlPause) != 0, kCtlPause);
+      // A turn ends by the clock (turns::clock_end_due): after every step, with L this run's last step time and F a run's first step, the
+      // run is paused when the request longest without a token in the turns would pass the bound waiting for the step that follows. The
+      // step count of the command is only the plan. Every rank follows the pause through the control word, as for an arrival.
+      const double tn = now_s();
+      const double L = 1e3 * (tn - (steps_done == 0 ? t_dec : t_hook));
+      if (steps_done == 0) first_measured(L);
+      t_hook = tn, L_ms = L, L_max = std::max(L_max, L);
+      ++steps_done, t_step = 0;
+      if (o_.turn_rule && turns && o_.wait_bound_ms > 0 && !(ctl & kCtlPause) && !rot_.empty()) {
+        double age = 0;
+        const uint64_t who = oldest_req(tn, &age);
+        if (turns::clock_end_due(age, (double)o_.wait_bound_ms, L_max, first_ms_, margin_.get(L_max))) {
+          m_.set_ctl(ctl |= kCtlPause);
+          fc_ms_ = age + 3 * L_max + first_ms_, fc_req_ = who;  // the gap forecast for it; its first token of the next run says what it was
+        }
+      }
     };
     std::vector<BatchEnd> end(n);
     std::vector<DecodeEnd> dend;
@@ -3509,6 +3663,10 @@ class Server {
     ride_watch_end(rw);
     ride_split_run_end(rs);
     const double dt = now_s() - t_dec;
+    if (o_.turn_rule && o_.wait_bound_ms > 0 && worst_gap > (double)o_.wait_bound_ms)  // no rule holds a step far longer than all before it (a ride, a watch)
+      std::printf("serve: a turn passed the bound by %.0f ms (req %llu, %.0f ms without a token, bound %d ms)\n", worst_gap - o_.wait_bound_ms,
+                  (unsigned long long)worst_req, worst_gap, o_.wait_bound_ms);
+    if (steps_done > 1) last_step_ms_ = L_ms;  // the next plan's step time: this run's last (a step's time rises through a response)
     std::string ends;
     for (int k = 0; k < n; ++k) {
       Flight& f = fl[k];
@@ -3840,18 +3998,20 @@ class Server {
     }
     // the decode's time: from the first token to the end, less the time paused and resuming
     const double t_dec = f.t_first > 0 ? std::max(0.0, t_end - f.t_first - f.paused_s - f.resume_s) : 0;
+    char gp[48] = "";  // its longest time without a token (the turn rule's bound is held when it stays under it)
+    if (f.gap_max > 0) std::snprintf(gp, sizeof gp, "; longest gap %.2f s", f.gap_max / 1e3);
     char sl[128] = "";  // (a request waits a moment in the turns between its first token and its decode)
     if (f.slices > 1 || f.paused_s >= 0.005 || f.batched)
       std::snprintf(sl, sizeof sl, "; %d slices, paused %.2f s, resumes %.1f ms, %d tokens in batches", f.slices,
                     f.paused_s, 1e3 * f.resume_s, f.batched);
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
-                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
+                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s%s\n",
                 (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, kHow[f.pl.how],
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
                 why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
-                m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
+                m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl, gp);
     const Turn& u = f.tu;
     if (g_log_detail)
       std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
