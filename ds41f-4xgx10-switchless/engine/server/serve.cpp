@@ -1821,12 +1821,9 @@ class Server {
     return n - choose(*src, src->slot >= 0, p, n).q;
   }
 
-  // The decoders' step (ms) for the piece size: a line through two measured points, by the number of decoding sessions (at most 16), and
-  // past 16 sessions 0.55 ms a session (what a session adds to a full step, ESTIMATED: WIDE-DESIGN 14.7's table, 143.2 ms at 16 to 153.2 at 32)
+  // The decoders' step (ms) for the piece size: the last run's measured step carried to this many decoders (turns::decoders_step_ms)
   double step_ms() const {
-    if (rot_.empty()) return 0.0;
-    const size_t n = std::min<size_t>(rot_.size(), model::ops::kMaxSess);
-    return 25.77 + 15.9 * (double)(std::min<size_t>(n, 16) - 1) + (n > 16 ? 0.55 * (double)(n - 16) : 0.0);
+    return turns::decoders_step_ms(std::min<size_t>(rot_.size(), model::ops::kMaxSess), last_step_ms_, last_step_n_);
   }
 
   // The device time of an image request's read while sessions decode (0: not an image request, or nobody decodes)
@@ -3128,20 +3125,14 @@ class Server {
   void first_measured(double ms) { first_ms_ = 0.7 * first_ms_ + 0.3 * ms; }
   // The time between the last two steps of the run that just ended (ms): the plan's step time (0: none yet)
   double last_step_ms_ = 0;
+  size_t last_step_n_ = 0;  // the entries of the run whose last step last_step_ms_ is
   double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : step_model_ms(n); }
   // The prior of a step's ms with n sessions, before a run has given its own: the medians measured on the served engine (batch lines of
   // the seeded runs): 2, 3, 4, 8 and 16 sessions 40, 48, 63, 82 and 143 ms, a line between them; one session 25.77 ms. Past 16 sessions the
   // full steps at the 64-row limit, ESTIMATED from the sessions' union (WIDE-DESIGN 14.7): 24 sessions 146.5 ms, 32 sessions 153.2 ms; the
   // engine's own batch lines at 24 and 32 users replace them. A step's time is not a function of the session count (it rose from 83 to 137 ms
   // through a response), so a plan never uses a mean by session count.
-  double step_model_ms(size_t n) const {
-    const size_t i = std::min<size_t>(std::max<size_t>(n, 1), model::ops::kMaxSess);
-    static const double at[7][2] = {{2, 40}, {3, 48}, {4, 63}, {8, 82}, {16, 143}, {24, 146.5}, {32, 153.2}};
-    if (i < 2) return 25.77;
-    for (int j = 1; j < 7; ++j)
-      if ((double)i <= at[j][0]) return at[j - 1][1] + (at[j][1] - at[j - 1][1]) * ((double)i - at[j - 1][0]) / (at[j][0] - at[j - 1][0]);
-    return at[6][1];
-  }
+  double step_model_ms(size_t n) const { return turns::step_prior_ms(std::min<size_t>(std::max<size_t>(n, 1), model::ops::kMaxSess)); }
   // DSGB10_SESS_MAX (test only, the comparison arm): at most this many entries in a run, as the engine ran with 16. Unset or 0: every line served.
   static int sess_max_control() {
     static const int v = [] {
@@ -3695,7 +3686,7 @@ class Server {
     if (o_.turn_rule && o_.wait_bound_ms > 0 && worst_gap > (double)o_.wait_bound_ms)  // no rule holds a step far longer than all before it (a ride, a watch)
       std::printf("serve: a turn passed the bound by %.0f ms (req %llu, %.0f ms without a token, bound %d ms)\n", worst_gap - o_.wait_bound_ms,
                   (unsigned long long)worst_req, worst_gap, o_.wait_bound_ms);
-    if (steps_done > 1) last_step_ms_ = L_ms;  // the next plan's step time: this run's last (a step's time rises through a response)
+    if (steps_done > 1) last_step_ms_ = L_ms, last_step_n_ = (size_t)n;  // the next plan's step time: this run's last (a step's time rises through a response)
     std::string ends;
     for (int k = 0; k < n; ++k) {
       Flight& f = fl[k];

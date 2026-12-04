@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../interleave.h"
+#include "../turns.h"
 #include "../vit_sched.h"
 
 static int g_bad = 0, g_n = 0;
@@ -409,6 +410,18 @@ int main() {
     check(il::return_fits(310, 310), "room for exactly the lists: units");
     check(il::return_fits(0, 0), "nothing on the SSD: fits");
     check(!il::return_fits(1, 0) && il::return_fits(5, 428), "no room for one list: not units; room for five among 428: units");
+  }
+  {
+    // the decoders' step that sizes the pieces (turns::decoders_step_ms), at the standing gap of 600 ms
+    il::Settings s0;
+    near(turns::decoders_step_ms(16, 0, 0), 143.0, "RED: 16 decoders, no run measured: the measured median, 143 ms (the old line: 264)");
+    eq(il::piece_rows(s0, c, turns::decoders_step_ms(16, 0, 0), true), 4096, "RED: 16 decoders beside a long prompt: 4,096-row pieces (2,048 by the old line)");
+    near(turns::decoders_step_ms(32, 0, 0), 153.2, "RED: 32 decoders, no run measured: 153.2 ms");
+    near(turns::decoders_step_ms(1, 0, 0), 25.77, "one decoder: the one-session step");
+    near(turns::decoders_step_ms(16, 171.6, 16), 171.6, "a measured run of the same size is taken as it is");
+    near(turns::decoders_step_ms(8, 171.6, 16), 171.6 * 82.0 / 143.0, "a measured run of 16 carried to 8 decoders along the prior");
+    near(turns::decoders_step_ms(0, 171.6, 16), 0.0, "nobody decodes: 0");
+    eq(il::piece_rows(s0, c, turns::decoders_step_ms(16, 260.0, 16), true), 2048, "a run measured at 260 ms (a long context) keeps 2,048-row pieces");
   }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;

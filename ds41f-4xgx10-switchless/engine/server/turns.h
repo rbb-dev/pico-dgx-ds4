@@ -90,6 +90,31 @@ inline double turn_ms(double G, int groups, double c, double age) {
   return t > 0 ? t : 0;
 }
 
+// A run's step time (ms) by its entries before any run is measured: the medians of the seeded arms at 2 to 32 users (one entry: the
+// one-session step's 25.77 ms); between the points a line, past 32 the last point.
+inline double step_prior_ms(size_t n) {
+  static const double at[7][2] = {{2, 40}, {3, 48}, {4, 63}, {8, 82}, {16, 143}, {24, 146.5}, {32, 153.2}};
+  if (n < 2) return 25.77;
+  for (int j = 1; j < 7; ++j)
+    if ((double)n <= at[j][0]) return at[j - 1][1] + (at[j][1] - at[j - 1][1]) * ((double)n - at[j - 1][0]) / (at[j][0] - at[j - 1][0]);
+  return at[6][1];
+}
+
+// The decoders' step (ms) beside a prompt read in pieces, for n decoders: the last measured run's step (last_ms, a run of last_n
+// entries) carried to n entries along the prior's shape, so a step that has grown with the context is counted as it is; with no run
+// measured yet, the prior. Nobody decodes: 0. PICO_OLD_RULES: the older line through two points (264 ms at 16 decoders).
+inline double decoders_step_ms(size_t n, double last_ms, size_t last_n) {
+  if (n == 0) return 0.0;
+#ifdef PICO_OLD_RULES
+  (void)last_ms, (void)last_n;
+  const size_t m = std::min<size_t>(n, 32);
+  return 25.77 + 15.9 * (double)(std::min<size_t>(m, 16) - 1) + (m > 16 ? 0.55 * (double)(m - 16) : 0.0);
+#else
+  const double p = step_prior_ms(n);
+  return last_ms > 0 && last_n > 0 ? last_ms * p / step_prior_ms(last_n) : p;
+#endif
+}
+
 // A turn in steps: the turn's ms over the step's ms, at least one step. ms infinite (no turn): 0 (no limit).
 inline int turn_steps(double ms, double step_ms) {
   if (!std::isfinite(ms)) return 0;
