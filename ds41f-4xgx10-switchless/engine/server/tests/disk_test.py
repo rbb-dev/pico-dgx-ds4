@@ -73,7 +73,7 @@ from stats_test import stats  # noqa: E402
 
 
 SNAP_EVERY = 4096    # --snap-every of both servers
-FILLER_NUMBERS = 4   # the filler line: 2,000 positions, 1 + 1 + 1 + 1 numbers
+FILLER_NUMBERS = 4   # the floor's allowance for the filler line (the filler itself is as long as the conversation, see filler())
 
 
 class Proof:
@@ -117,9 +117,11 @@ def run(e, T, n, proof):
     k = [0]
     res, rec = [], {}
 
-    def filler():  # another session's short request: the server parks (and may spill) the one before
+    def filler():  # another session's request: the server parks (and may spill) the one before. It is as long as the conversation:
+        # a take hands out the plain free numbers before any ghost (chunks.h:21-24), so only a request that needs more numbers than
+        # are plain free overwrites the conversation's ghosts, and the conversation's next turn then reads them back from the disk
         k[0] += 1
-        f = e.run(F + k[0], T[200000 + 100 * k[0]:202000 + 100 * k[0]], max_new=2)
+        f = e.run(F + k[0], T[200000 + 100 * k[0]:200000 + 100 * k[0] + n], max_new=2)
         e.release(F + k[0])
         return f
 

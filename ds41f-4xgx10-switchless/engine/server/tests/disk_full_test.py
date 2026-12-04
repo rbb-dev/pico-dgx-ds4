@@ -116,6 +116,9 @@ def run(a):
         peak / 2**20, s['disk_cap_bytes'] / 2**20))
     need(bool(re.search(r'state: session \d+ dropped from the disk tier to make room', log.text())),
          'the log says "dropped from the disk tier to make room" (after %d conversations)' % made)
+    # the server names the dropped conversation when it next reads the store's evicted list (a request's start or its idle pass),
+    # a moment after the store's own line: wait for it
+    log.wait_for(r'serve: session [0-9a-f]{16} evicted to make room', 'the server naming the dropped conversation', seconds=120)
     dropped = [int(x, 16) for x in re.findall(r'serve: session ([0-9a-f]{16}) evicted to make room', log.text())]
     dropped = [d for d in dict.fromkeys(dropped) if S0 < d <= S0 + made]
     need(len(dropped) >= 1, '%d conversation(s) dropped: %s' % (len(dropped), ', '.join('C%d' % (d - S0) for d in dropped)))

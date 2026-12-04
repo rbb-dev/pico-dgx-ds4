@@ -202,11 +202,18 @@ void Writer::leave(bool top) {
   Snapshot s;
   if (g_snap) g_snap(ctx_, &s);
   char b[320];
-  std::snprintf(b, sizeof b, "D %s d=%016llx w=%016llx out=%llu,%llu,%llu,%llu,%llu,%llu free=%llu numbers=%llu\n", ns.c_str(),
+  std::snprintf(b, sizeof b, "D %s d=%016llx w=%016llx out=%llu,%llu,%llu,%llu,%llu,%llu free=%llu numbers=%llu", ns.c_str(),
                 (unsigned long long)s.digest, (unsigned long long)s.wide, (unsigned long long)s.out[0], (unsigned long long)s.out[1],
                 (unsigned long long)s.out[2], (unsigned long long)s.out[3], (unsigned long long)s.out[4],
                 (unsigned long long)s.out[5], (unsigned long long)s.free_numbers, (unsigned long long)s.numbers);
   t += b;
+  if (s.has_zone) t += " zone=" + std::to_string(s.zone);
+  std::string ten;
+  for (int i = 2; i < 16; ++i)
+    if (s.tenant_groups[i] || s.tenant_pending[i])
+      ten += (ten.empty() ? "" : ",") + std::to_string(i) + ":" + std::to_string(s.tenant_groups[i]) + ":" + std::to_string(s.tenant_pending[i]);
+  if (!ten.empty()) t += " ten=" + ten;
+  t += "\n";
   if (!f_) ++pre_n_;
   emit(t);
 }
@@ -251,6 +258,39 @@ bool fields_of(const std::vector<std::string>& t, size_t from, std::vector<Field
     out->push_back({t[i].substr(0, e), t[i].substr(e + 1)});
   }
   return true;
+}
+
+// The fields a D line may carry after its five: zone=<n> (never the allocator's no-zone value), then ten=<id>:<groups>:<in flight>,..
+// with ids 2 to 15 rising and no tenant that has neither; each optional. "" when they are so, else what is wrong.
+std::string d_extras(const std::vector<Field>& f) {
+  size_t i = 5;
+  uint64_t v = 0;
+  if (i < f.size() && f[i].key == "zone") {
+    if (!is_number(f[i].value, &v) || v >= 0xFFFFFFFFull) return "a D line's zone= is a number below 4294967295";
+    ++i;
+  }
+  if (i < f.size() && f[i].key == "ten") {
+    const std::string& s = f[i].value;
+    uint64_t last = 1;
+    size_t p = 0;
+    while (true) {
+      const size_t q = s.find(',', p);
+      const std::string item = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+      const size_t c1 = item.find(':'), c2 = c1 == std::string::npos ? c1 : item.find(':', c1 + 1);
+      uint64_t id = 0, groups = 0, pending = 0;
+      if (c2 == std::string::npos || !is_number(item.substr(0, c1), &id) || !is_number(item.substr(c1 + 1, c2 - c1 - 1), &groups) ||
+          !is_number(item.substr(c2 + 1), &pending) || groups > 0xFFFFFFFFull || pending > 0xFFFFFFFFull)
+        return "a D line's ten= is '<id>:<groups>:<in flight>' for each tenant, separated by commas";
+      if (id < 2 || id > 15 || id <= last) return "a D line's ten= names tenants 2 to 15, lowest first, each once";
+      if (!groups && !pending) return "a D line's ten= names a tenant that holds nothing";
+      last = id;
+      if (q == std::string::npos) break;
+      p = q + 1;
+    }
+    ++i;
+  }
+  if (i < f.size()) return "a D line carries d, w, out, free and numbers, then zone and ten (each optional, in that order): '" + f[i].key + "' is not expected here";
+  return "";
 }
 
 }  // namespace
@@ -348,7 +388,8 @@ bool parse(const std::string& text, Trace* out, std::string* err) {
       if (t.size() != 3) return fail(ln, "an R line is 'R n value'");
       l.f.push_back({"value", t[2]});
     } else {
-      if (!fields_of(t, 2, &l.f) || l.f.size() != 5) return fail(ln, "a D line carries d, w, out, free and numbers");
+      if (!fields_of(t, 2, &l.f) || l.f.size() < 5) return fail(ln, "a D line carries d, w, out, free and numbers");
+      if (const std::string bad = d_extras(l.f); !bad.empty()) return fail(ln, bad);
       Record r;
       r.n = open_n, r.kind = out->lines[open_first].word, r.first = open_first, r.last = out->lines.size();
       out->records.push_back(r);

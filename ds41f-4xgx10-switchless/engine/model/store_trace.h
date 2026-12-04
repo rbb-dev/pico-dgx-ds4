@@ -5,17 +5,23 @@
 // What a trace holds. One file per engine start, <dir>/store.rank<R>.<n>.t1, n the first number not yet used in the
 // directory; text, one line each, `key=value` fields, lists comma-separated, a space or '%' inside a value escaped as %20 / %25:
 //   pico-store-trace 1
-//   geom rank=.. nslots=.. nunits=.. list_len=.. max_ctx=.. image=.. snap=.. end=.. spec=0|1 poison=0|1 host_ring=0|1
+//   geom rank=.. nslots=.. nunits=.. list_len=.. max_ctx=.. image=.. snap=.. end=.. spec=0|1 poison=0|1 host_ring=0|1 split=0|1 imager=0|1 mark=0|1
 //   geom unit_of=a,b,.. slot_ctx=a,b,..
 //   pool numbers=<the allocator's size when the file opens> disk=<the disk tier's file size, 0: none>
 //   pre numbers=<the allocator's size at the first entry before the file opened>      (only when such entries exist)
 //   E n kind key=value ..        the n-th entry, with every argument a replay needs to make the same call
 //   A n name=value               an answer the device, the ring, the clock or the file system gave during it, in order asked
 //   R n value                    what the entry returned, when the caller acts on it
-//   D n d=<hex> w=<hex> out=a,b,c,d,e,f free=<n> numbers=<n>
+//   D n d=<hex> w=<hex> out=a,b,c,d,e,f free=<n> numbers=<n> [zone=<n>] [ten=<id>:<groups>:<in flight>,..]
 //                                after it: the store's digest (Model::store_digest, unchanged), the wide digest, the six
 //                                values of the digest that belong to the windows and the lender (lent.groups, lent.owed,
-//                                lent.n0, el.cur_groups, el.phase, the allocator's size), the allocator's free numbers and size
+//                                lent.n0, el.cur_groups, el.phase, the allocator's size), the allocator's free numbers and size.
+//                                zone: the allocator's lend zone (its first number), written only while there is one. ten: each
+//                                tenant of id 2 to 15 that holds groups or has groups in flight, lowest id first, written only
+//                                when there is one. The zone and the tenants are set between entries, so an entry's D line has
+//                                the values the entry ran under. A file without them has none: the replay sets none.
+//   The geom line's split, imager and mark are the store's settings from its first entry; a file without them (an older one) has
+//   all three off, and its replay turns the imager and mark on at its first image or settle entry.
 //   open                         (only after `pre`) the allocator now has the size of the `pool` line
 //   V m list                     a take of the evicted list: not an entry, not numbered with them (see take_evicted below)
 // An entry nested in another (the store calls itself) writes nothing: its effects and answers belong to the outermost one.
@@ -104,6 +110,9 @@ struct Snapshot {
   uint64_t wide = 0;    // the wide digest
   uint64_t out[6] = {}; // lent.groups, lent.owed, lent.n0, el.cur_groups, el.phase, the allocator's size
   uint64_t free_numbers = 0, numbers = 0;
+  bool has_zone = false;  // the allocator has a lend zone
+  uint32_t zone = 0;      // its first number (set when has_zone)
+  uint32_t tenant_groups[16] = {}, tenant_pending[16] = {};  // each tenant's groups held and in flight; ids 2 to 15 are written
 };
 using SnapshotFn = void (*)(const void* ctx, Snapshot* out);
 // The engine registers its reader of the store once, before main (state.cu).

@@ -1806,6 +1806,7 @@ void add_imager_rows(std::vector<Row>& v) {
                  x->line(0, 1, 100000);
                  x->core->slot_reserve(1, 40, 0), x->core->slot_attach(1, 2);
                  x->core->load(1, 40000, 1, 1);  // B forks A at 40,000: the full pieces below are shared
+                 x->sess(2).saved = 40000;        // B's turn is saved before its line lets go (the server's persist): it holds those positions
                  x->core->slot_release(0), x->core->slot_release(1);
                  x->inv("forked");
                  size_t shared0 = 0;
@@ -2600,8 +2601,113 @@ void add_held_rows(std::vector<Row>& v) {
   v.push_back({"B3: a conversation partly on the SSD is its own class in pool_stats", Rule::kPartlyAsDisk, partly_row, 10, false});
 }
 
+
+// ---- B1: a line that lets its conversation go gives back the numbers nothing was written to -----------------------------------
+
+// A conversation on `slot` that mapped ahead of what it wrote: its lists reach `mapped` positions, `saved` of them are written (tags) and saved.
+void mapped_ahead_line(World& w, int slot, int h, int mapped, int saved) {
+  w.core->slot_reserve(slot, 40, 0);
+  w.core->slot_attach(slot, h);
+  w.core->ensure(slot, mapped);
+  Store::Sess& x = w.core->store_of().sess.at(h);
+  for (int k = 0; k < kKvSlots; ++k)
+    for (size_t i = 0; i < x.lists[k].size(); ++i)
+      if (ent_pos(k, (int)i) < saved) w.dev.wrote(x.lists[k][i].num());
+  w.core->save(h, 0, saved, slot);
+}
+// the list entries of h that start at or past its saved positions: numbers nothing was written to
+int unwritten_entries(World& w, int h) {
+  int n = 0;
+  for (int k = 0; k < kKvSlots; ++k)
+    for (size_t i = 0; i < w.sess(h).lists[k].size(); ++i) n += ent_pos(k, (int)i) >= w.sess(h).saved;
+  return n;
+}
+
+void add_b1_rows(std::vector<Row>& v) {
+  v.push_back({"B1 a: a line that lets go gives back the numbers past what was written; a line that takes it again grows them; two cores equal", Rule::kReleaseKeepsUnwritten,
+               [](World& w, const std::string&) {
+                 World y(400, false, w.core->test_rule);
+                 uint32_t free_before = 0;
+                 for (World* z : {&w, &y}) {
+                   mapped_ahead_line(*z, 0, 1, 50000, 40000);
+                   NEED(unwritten_entries(*z, 1) == 5, "premise: the line mapped 5 numbers past what it wrote (3 lists of 1, one of 2), has " + std::to_string(unwritten_entries(*z, 1)));
+                   if (z == &w) free_before = z->alloc.free();
+                   z->core->slot_release(0);
+                   z->inv("released");
+                 }
+                 NEED(unwritten_entries(w, 1) == 0, "after the release no list holds a number nothing was written to: " + std::to_string(unwritten_entries(w, 1)));
+                 NEED(w.alloc.free() == free_before + 5, "the five numbers are free: " + std::to_string(w.alloc.free()) + " from " + std::to_string(free_before));
+                 NEED(w.sess(1).lists[0].size() == 3 && w.sess(1).lists[3].size() == 5 && w.sess(1).saved == 40000, "what was written stays");
+                 NEED(w.core->digest() == y.core->digest(), "two cores that did the same hold the same state");
+                 for (World* z : {&w, &y}) {
+                   z->core->slot_reserve(0, 40, 0), z->core->slot_attach(0, 1), z->core->ensure(0, 50000);
+                   NEED(z->sess(1).lists[0].size() == 4 && z->sess(1).lists[3].size() == 7, "a line that takes the conversation again grows them");
+                   z->inv("taken again");
+                 }
+                 NEED(w.core->digest() == y.core->digest(), "two cores equal after the line took it again");
+               },
+               400, false});
+  v.push_back({"B1 b: after image, settle and mark a released conversation holds no number", Rule::kReleaseKeepsUnwritten,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir);
+                 mapped_ahead_line(*x, 0, 1, 50000, 40000);
+                 x->core->slot_release(0);
+                 NEED(x->core->image_todo(1) == 14, "premise: the 14 written pieces are to be imaged, the unwritten are not work: " + std::to_string(x->core->image_todo(1)));
+                 x->core->image(1, 1000, {});
+                 x->core->settle(x->core->image_seq(), {});
+                 NEED(x->sess(1).numbers() == 0, "it holds no number: " + std::to_string(x->sess(1).numbers()));
+                 NEED(x->core->image_todo(1) == 0, "nothing is left to image");
+                 x->inv("marked");
+               },
+               400, false});
+  v.push_back({"B1 c: a fork at a bookmark of a released conversation loads and shares the bookmark", Rule::kReleaseKeepsUnwritten,
+               [](World& w, const std::string&) {
+                 mapped_ahead_line(w, 0, 1, 50000, 40000);
+                 if (const Nums* b = w.core->snap_buf(1, 20000))
+                   for (const uint32_t c : *b) w.dev.wrote(c);
+                 w.core->slot_release(0);
+                 NEED(unwritten_entries(w, 1) == 0, "premise: the base holds nothing past what was written");
+                 const std::vector<uint64_t> base = tags_of(w, 1);
+                 w.core->slot_reserve(1, 40, 0), w.core->slot_attach(1, 2);
+                 w.core->load(1, 20000, 1, 1);
+                 w.core->copy_snaps(1, 2, 20000);
+                 w.inv("the fork");
+                 NEED(w.sess(2).saved == 0 || w.sess(2).lists[0].size() == 2, "the fork holds the numbers below its point: " + std::to_string(w.sess(2).lists[0].size()));
+                 NEED(w.sess(2).snaps.count(20000) && w.sess(2).snaps.at(20000) == w.sess(1).snaps.at(20000), "the fork shares the bookmark");
+                 NEED(tags_of(w, 1) == base, "the base is as it was");
+               },
+               400, false});
+  // The fork that takes its base's line: the base's turn is saved after the reservation, then the fork attaches (the base's line lets go)
+  // and loads the base at its point. The base's end bookmark must be work for the imager like everything else the base holds.
+  v.push_back({"B1 end: a base whose line a fork took: its end bookmark is counted as work and marked; what stays in the pool is the prefix the fork holds", Rule::kReleaseKeepsUnwritten,
+               [](World& w, const std::string& dir) {
+                 auto x = imager_world(w, dir);
+                 mapped_ahead_line(*x, 0, 1, 50000, 40000);
+                 x->core->slot_reserve(0, 40, 0);  // the fork's request: the reservation comes first
+                 if (const Nums* e = x->core->end_take(1, 40000))  // the base's turn saved after it
+                   for (const uint32_t c : *e) x->dev.wrote(c);
+                 x->core->slot_attach(0, 2);  // the fork's attach: the base's line lets go
+                 x->core->load(1, 20000, 0, 0);
+                 x->core->copy_snaps(1, 2, 20000);
+                 const Store::Sess& a = x->sess(1);
+                 NEED(!a.end.empty() && a.end_pos == 40000 && a.line < 0 && a.dend == Pool::kNone, "premise: the base is idle and holds its end bookmark with no image");
+                 NEED(end_usable(a.end_pos, a.saved), "premise: the end bookmark is usable at the base's saved positions");
+                 NEED(x->core->image_todo(1) == 14 + 1, "the end bookmark is counted as work: " + std::to_string(x->core->image_todo(1)));
+                 x->core->image(1, 1000, {});
+                 x->core->settle(x->core->image_seq(), {});
+                 NEED(a.end.empty() && a.dend != Pool::kNone, "the end bookmark has its image and is marked");
+                 size_t shared = 0;  // the prefix the fork shares: five numbers (one in each of lists 0-2, two in list 3), held while the fork's line runs
+                 for (const Refs& l : a.lists)
+                   for (const Ref c : l) shared += c.is_number() && x->core->refs[c.num()] == 2;
+                 NEED(a.numbers() == 5 && shared == 5, "the base holds the five numbers the fork shares and nothing else: " + std::to_string(a.numbers()));
+                 x->inv("settled");
+               },
+               400, false});
+}
+
 void add_d417_rows(std::vector<Row>& v) {
   add_d417_host_rows(v);
+  add_b1_rows(v);
   v.push_back({"H9: make_room + vacate on the serving shape, host time under the gate", Rule::kNone, h9_time, 10, false});
   v.push_back({"a conversation on no line that a command names live keeps its pieces through make_room", Rule::kNone, live_named_keeps_pieces, 400, false});
 }
@@ -3148,7 +3254,47 @@ const std::pair<const char*, Rule> kRuleNames[] = {
     {"disk-victim-any", Rule::kDiskVictimAny},   {"give-ignores-refs", Rule::kGiveIgnoresRefs}, {"img-free-leaks", Rule::kImgFreeLeaks},
     {"kept-ignores-run", Rule::kKeptIgnoresRun}, {"unspill-ignores-cap", Rule::kUnspillIgnoresCap},
     {"no-ghost-cut", Rule::kNoGhostCut},        {"mark-ignores-line", Rule::kMarkIgnoresLine}, {"evict-plain", Rule::kEvictPlain},
-    {"settle-unchecked", Rule::kSettleUnchecked}};
+    {"settle-unchecked", Rule::kSettleUnchecked}, {"release-keeps-unwritten", Rule::kReleaseKeepsUnwritten}};
+
+bool g_tell_kept = true;  // off, the replay does not tell the fake which list and piece each kept offset is (a control's seam)
+
+// A kept file's images were written by the run before this one: the fake cannot know whose they are. The core's sessions, made from the
+// kept index, say which list and piece each quarter image and bookmark image is; the fake's trailer for it names them.
+void tell_kept(StoreCore& core, FakeDev& dev) {
+  const Store& s = core.store_of();
+  for (const auto& hx : s.sess) {
+    const Store::Sess& x = hx.second;
+    for (int k = 0; k < kKvSlots; ++k)
+      for (size_t i = 0; i < x.dl[k].size(); ++i)
+        if (x.dl[k][i] != Pool::kNone && s.qimg.count(x.dl[k][i])) dev.kept_at.emplace(x.dl[k][i], std::make_pair(k, (int)i));
+    for (const auto& ps : x.dsnaps) dev.kept_at.emplace(ps.second, std::make_pair((int)Store::kBkWindow, ps.first));
+    if (x.dend != Pool::kNone) dev.kept_at.emplace(x.dend, std::make_pair((int)Store::kBkEnd, x.end_pos));
+  }
+}
+
+// The D line's zone and tenants for the entry: the tenants in `out` (none when absent), the zone on the allocator (none when absent).
+void apply_zone_and_tenants(const std::map<std::string, std::string>& dd, StoreCore::Outside* out, chunks::Alloc* alloc) {
+  for (int i = 0; i < 16; ++i) out->tenant_groups[i] = out->tenant_pending[i] = 0;
+  const auto t = dd.find("ten");
+  if (t != dd.end()) {
+    const std::string& v = t->second;
+    size_t p = 0;
+    while (p < v.size()) {
+      const size_t q = v.find(',', p);
+      const std::string item = v.substr(p, q == std::string::npos ? std::string::npos : q - p);
+      const size_t c1 = item.find(':'), c2 = item.find(':', c1 + 1);
+      const int id = std::atoi(item.substr(0, c1).c_str());
+      if (id >= 2 && id < 16) {
+        out->tenant_groups[id] = (uint32_t)std::strtoull(item.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 10);
+        out->tenant_pending[id] = (uint32_t)std::strtoull(item.substr(c2 + 1).c_str(), nullptr, 10);
+      }
+      if (q == std::string::npos) break;
+      p = q + 1;
+    }
+  }
+  const auto z = dd.find("zone");
+  alloc->set_zone(z != dd.end() ? (uint32_t)std::strtoull(z->second.c_str(), nullptr, 10) : chunks::Alloc::kNoZone);
+}
 
 struct Replay {
   bool ok = true;
@@ -3181,6 +3327,9 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
   g.image_bytes = std::strtoull(g1["image"].c_str(), nullptr, 10), g.snap_bytes = std::strtoull(g1["snap"].c_str(), nullptr, 10);
   g.end_bytes = std::strtoull(g1["end"].c_str(), nullptr, 10);
   g.spec = g1["spec"] == "1", g.poison = g1["poison"] == "1", g.has_ring = g1["host_ring"] == "1";
+  // the store's settings from its first entry; a header without them is an older file: all off, and the first image or settle turns the imager on
+  const bool has_flags = g1.count("imager") != 0;
+  g.split = g1["split"] == "1", g.imager = g1["imager"] == "1", g.mark = g1["mark"] == "1";
   const std::vector<int> uo = parse_csv(g2["unit_of"]), sc = parse_csv(g2["slot_ctx"]);
   for (size_t i = 0; i < uo.size() && i < (size_t)kMaxSlots; ++i) g.unit_of[i] = uo[i], g.slot_ctx[i] = sc[i];
   const uint32_t pool_numbers = (uint32_t)std::strtoull(pool["numbers"].c_str(), nullptr, 10);
@@ -3279,6 +3428,7 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
       }
       rec_out.groups = o64[0], rec_out.owed = o64[1], rec_out.n0 = o64[2], rec_out.cur_groups = o64[3], rec_out.phase = o64[4];
     }
+    apply_zone_and_tenants(dd, &rec_out, &alloc);  // the zone and the tenants the entry ran under: set between entries, so the D line's are its own
     int64_t result = INT64_MIN;
     const uint64_t stale0 = core.stale_cuts;
     try {
@@ -3307,6 +3457,7 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
           return fail(e.n, k, "the kept generation differs from the recorded one (" + why + ")");
       } else if (k == "disk") {
         core.disk(base_of(a["base"]), U("bytes"), U("staging"), I("reuse") != 0, U("run_id"));
+        if (I("reuse") != 0 && g_tell_kept) tell_kept(core, dev);
       } else if (k == "pin") {
         core.pin(parse_csv(a["pin"]), parse_csv(a["live"]), parse_csv(a["last"]));
       } else if (k == "ensure") {
@@ -3358,10 +3509,10 @@ Replay replay(const st::Trace& t, const std::string& trace_path, std::map<std::s
       } else if (k == "spill") {
         core.spill(I("h"));
       } else if (k == "image") {
-        core.g.imager = true, core.g.mark = true;  // a trace of the imager's entries is replayed by a core that has it on
+        if (!has_flags) core.g.imager = true, core.g.mark = true;  // an older file's imager entries are replayed by a core that has it on
         result = core.image(I("h"), I("budget"), parse_csv(a["live"]));
       } else if (k == "settle") {
-        core.g.imager = true, core.g.mark = true;
+        if (!has_flags) core.g.imager = true, core.g.mark = true;
         result = core.settle(U("upto"), parse_csv(a["live"]));
       } else if (k == "split") {
         result = core.split(I("h"), I("budget"));
@@ -3448,7 +3599,7 @@ bool caught(const Replay& r, uint64_t n) { return (!r.ok && r.failed >= n) || (r
 // split and join have no committed trace yet (their recordings come from the server's GPU tests); the scenarios' replay reaches them
 bool recordable(const char* kind) {
   const std::string k = kind;
-  return k != "evict_step" && k != "evict_piece" && k != "split" && k != "join" && k != "image" && k != "settle" && k != "park";  // image and settle: recorded anew in the imager's first window; park: recorded by the first engine start that parks (the scenarios' replay reaches it)
+  return k != "evict_step" && k != "evict_piece" && k != "split" && k != "join" && k != "park";  // park: recorded by the first engine start that parks (the scenarios' replay reaches it)
 }
 
 std::vector<std::string> missing_kinds(const std::vector<st::Trace>& set) {
@@ -3689,6 +3840,419 @@ void arm_scenarios() {
   }
 }
 
+// ---- the zone, the tenants and the store's settings in a recording ---------------------------------------------------------------
+//
+// A served start sets three things outside every store entry: the allocator's lend zone, the groups of the tenants of id 2 and up
+// (the digest's `outside`), and the geometry's split, imager and mark. A recording carries them (the D line's zone= and ten=, the
+// header's split= imager= mark=) and the replay applies them: the zone on the allocator and the tenants before each entry, the
+// flags before the core is made. Each row records from the core over the fake, replays, and then replays edited texts that must fail.
+
+std::string slurp(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// a recording over a world without the ring (the imager's rows' own world)
+std::string record_plain(const std::string& dir, uint32_t numbers, const std::function<void(World&, StoreCore&)>& body) {
+  st::Writer wr(dir);
+  st::Writer* saved = st::g_w;
+  st::g_w = &wr;
+  {
+    World w(numbers, /*ring=*/false);
+    body(w, *w.core);
+  }
+  const std::string path = wr.path();
+  st::g_w = saved;
+  return path;
+}
+
+// the text with `from` replaced by `to` inside D line n; "" when there is no such line or the line has no `from`
+std::string edit_d_line(const std::string& text, uint64_t n, const std::string& from, const std::string& to) {
+  const size_t a = text.find("\nD " + std::to_string(n) + " ");
+  if (a == std::string::npos) return "";
+  const size_t e = text.find('\n', a + 1), f = text.find(from, a + 1);
+  if (f == std::string::npos || f >= e) return "";
+  return text.substr(0, f) + to + text.substr(f + from.size());
+}
+
+// the text with the ` key=value` field taken out of every D line
+std::string strip_d_field(const std::string& text, const std::string& key) {
+  std::string out;
+  size_t p = 0;
+  while (p < text.size()) {
+    const size_t e = text.find('\n', p);
+    std::string line = text.substr(p, e - p);
+    if (line.rfind("D ", 0) == 0) {
+      const size_t k = line.find(" " + key + "=");
+      if (k != std::string::npos) {
+        const size_t sp = line.find(' ', k + 1);
+        line.erase(k, sp == std::string::npos ? std::string::npos : sp - k);
+      }
+    }
+    out += line + "\n";
+    p = e + 1;
+  }
+  return out;
+}
+
+// the replay of an edited text, against the file it came from (the replay finds the kept index beside that path)
+Replay replay_text(const std::string& text, const std::string& path) {
+  st::Trace t;
+  std::string err;
+  if (!st::parse(text, &t, &err)) {
+    Replay r;
+    r.ok = false, r.why = "the edited text does not parse: " + err;
+    return r;
+  }
+  return replay(t, path, nullptr, nullptr);
+}
+
+bool has(const std::string& text, const std::string& what) { return text.find(what) != std::string::npos; }
+
+// T1: the zone is set on the allocator between entries; the D lines carry it and the replay sets it before each entry
+void d425_zone_row() {
+  const std::string dir = tmpdir();
+  const size_t grain = Pool::round(2916352);
+  const std::string d = dir + "/t1";
+  mkdir(d.c_str(), 0700);
+  uint64_t pin_n = 0;
+  const std::string path = record_body(d, 80, [&](World& w, StoreCore& c) {
+    c.disk(d + "/rank0", 20 * grain, 512 << 20, false, 7);
+    c.trace_open();
+    w.line(0, 1, 20000);
+    c.slot_release(0);
+    w.alloc.set_zone(60);  // a window opened: the zone is set on the allocator, between entries
+    pin_n = st::g_w->entries() + 1;
+    c.pin({1}, {}, {});
+    c.pin({}, {}, {});
+    w.alloc.set_zone(50);  // the lender's change
+    c.pin({1}, {}, {});
+    w.alloc.set_zone(chunks::Alloc::kNoZone);  // the window closed
+    c.pin({}, {}, {});
+  });
+  const std::string text = slurp(path);
+  // RED on a recorder that leaves the zone out: the D lines have no zone=
+  check(has(text, " zone=60") && has(text, " zone=50"), "T1 zone: the D lines after the zone was set carry zone=60 and zone=50");
+  std::string why;
+  // RED on a replay that does not set the zone: the first record after it, record pin_n (a pin), differs in its digest
+  check(!fails_with(path, Rule::kNone, &why), "T1 zone: the recording replays equal at every record (the zone set, changed and gone): " + why);
+  {
+    const Replay r = replay_text(strip_d_field(text, "zone"), path);  // the recorder without zone=
+    check(!r.ok && r.failed == pin_n, "T1 zone: control: without zone= the replay fails at the first record after the zone, record " + std::to_string(pin_n) + ": " + r.why);
+  }
+  {
+    const std::string t2 = edit_d_line(text, pin_n, " zone=60", " zone=61");  // one D line's zone changed by 1
+    check(!t2.empty(), "T1 zone: control: the D line of record " + std::to_string(pin_n) + " has zone=60 to change");
+    if (!t2.empty()) {
+      const Replay r = replay_text(t2, path);
+      check(!r.ok && r.failed == pin_n, "T1 zone: control: a zone changed by 1 fails at its own record " + std::to_string(pin_n) + ": " + r.why);
+    }
+  }
+}
+
+// T1b: the zone decides which number a take hands out when the pool holds ghosts on both sides of it
+void d425_zone_steers_row() {
+  const std::string dir = tmpdir();
+  const size_t grain = Pool::round(2916352);
+  const std::string d = dir + "/t1b";
+  mkdir(d.c_str(), 0700);
+  uint64_t ensure_n = 0;
+  uint32_t first_number = 0, with_zone = 0, without_zone = 0;
+  uint32_t ghosts = 0, zone = 0;
+  bool with_is_ghost = false, without_is_plain = false;
+  const std::string path = record_plain(d, 400, [&](World& w, StoreCore& c) {
+    w.core->g.imager = true, w.core->g.mark = true;
+    c.disk(d + "/rank0", 400 * grain, 512 << 20, false, 7);
+    c.trace_open();
+    idle_conversation(w, 0, 1);  // numbers 1 .. 34
+    c.image(1, 1000, {});
+    c.settle(c.image_seq(), {});  // the idle conversation's pieces are ghosts, 1 .. 34
+    ghosts = w.alloc.ghosts();
+    const std::vector<uint32_t> gh = w.alloc.ghosts_from(0);
+    zone = gh.empty() ? 0 : gh[gh.size() / 2];
+    w.alloc.set_zone(zone);  // ghosts below it and in it
+    chunks::Alloc a = w.alloc, b = w.alloc;
+    b.set_zone(chunks::Alloc::kNoZone);
+    with_zone = a.take(), without_zone = b.take();  // the premise: the zone changes the number a take hands out
+    with_is_ghost = w.alloc.is_ghost(with_zone), without_is_plain = !w.alloc.is_ghost(without_zone);
+    c.slot_reserve(1, 40, 0), c.slot_attach(1, 2);
+    c.ensure(1, 20000);
+    ensure_n = st::g_w->entries();
+    first_number = w.sess(2).lists[0].empty() ? 0 : w.sess(2).lists[0][0].num();
+  });
+  check(ghosts == 34, "T1b zone steers a take: premise: 34 ghosts before the zone is set (" + std::to_string(ghosts) + ")");
+  check(with_zone != without_zone && with_zone < zone && with_is_ghost && without_is_plain,
+        "T1b zone steers a take: premise: with the zone a take hands out a ghost below it (" + std::to_string(with_zone) + "), without it a plain number (" +
+            std::to_string(without_zone) + ")");
+  check(first_number != 0 && first_number < zone, "T1b zone steers a take: the new conversation's first number is below the zone, a ghost's (" + std::to_string(first_number) + ")");
+  const std::string text = slurp(path);
+  const std::string zs = " zone=" + std::to_string(zone);
+  check(has(text, zs), "T1b zone steers a take: the D lines carry" + zs);
+  std::string why;
+  check(!fails_with(path, Rule::kNone, &why), "T1b zone steers a take: the replay hands out the recorded numbers, equal at every record: " + why);
+  const std::string t2 = edit_d_line(text, ensure_n, zs, " zone=" + std::to_string(zone + 1));
+  check(!t2.empty(), "T1b zone steers a take: control: the ensure's D line has" + zs + " to change");
+  if (!t2.empty()) {
+    const Replay r = replay_text(t2, path);
+    check(!r.ok && r.failed == ensure_n, "T1b zone steers a take: control: the zone changed by 1 at the ensure fails there (record " + std::to_string(ensure_n) + "): " + r.why);
+  }
+}
+
+// T2: tenants 3 and 4 hold groups, then tenant 4's go to groups in flight and away; the D lines carry them
+void d425_tenants_row() {
+  const std::string dir = tmpdir();
+  const std::string d = dir + "/t2";
+  mkdir(d.c_str(), 0700);
+  StoreCore::Outside out;
+  uint64_t n3 = 0, n4 = 0, nf = 0;
+  const std::string path = record_body(d, 80, [&](World& w, StoreCore& c) {
+    c.outside = [&out] { return out; };
+    c.trace_open();
+    w.line(0, 1, 20000);
+    c.slot_release(0);
+    out.groups = 26, out.n0 = 80, out.cur_groups = 1;  // the lender's groups and the Engram cache's one
+    c.pin({1}, {}, {});
+    out.tenant_groups[3] = 2;  // the image encoder's work area
+    n3 = st::g_w->entries() + 1;
+    c.pin({}, {}, {});
+    out.tenant_groups[4] = 23;  // the prefill's second row set
+    n4 = st::g_w->entries() + 1;
+    c.pin({1}, {}, {});
+    out.tenant_groups[4] = 0, out.tenant_pending[4] = 23;  // its change under way: groups in flight
+    nf = st::g_w->entries() + 1;
+    c.pin({}, {}, {});
+    out.tenant_pending[4] = 0;
+    c.pin({1}, {}, {});
+  });
+  const std::string text = slurp(path);
+  check(has(text, " ten=3:2:0\n") && has(text, " ten=3:2:0,4:23:0\n") && has(text, " ten=3:2:0,4:0:23\n"),
+        "T2 tenants: the D lines carry ten=3:2:0, ten=3:2:0,4:23:0 and ten=3:2:0,4:0:23");
+  std::string why;
+  check(!fails_with(path, Rule::kNone, &why), "T2 tenants: the recording replays equal at every record: " + why);
+  {
+    const Replay r = replay_text(strip_d_field(text, "ten"), path);  // the recorder without ten=
+    check(!r.ok && r.failed == n3, "T2 tenants: control: without ten= the replay fails at the first record with a tenant, record " + std::to_string(n3) + ": " + r.why);
+  }
+  {
+    const std::string t2 = edit_d_line(text, n4, "4:23:0", "4:22:0");  // one D line's tenant changed
+    check(!t2.empty(), "T2 tenants: control: the D line of record " + std::to_string(n4) + " has 4:23:0 to change");
+    if (!t2.empty()) {
+      const Replay r = replay_text(t2, path);
+      check(!r.ok && r.failed == n4, "T2 tenants: control: a tenant changed in one D line fails there (record " + std::to_string(n4) + "): " + r.why);
+    }
+  }
+  {
+    const std::string t3 = edit_d_line(text, nf, "4:0:23", "4:0:22");  // groups in flight are mixed too
+    check(!t3.empty(), "T2 tenants: control: the D line of record " + std::to_string(nf) + " has 4:0:23 to change");
+    if (!t3.empty()) {
+      const Replay r = replay_text(t3, path);
+      check(!r.ok && r.failed == nf, "T2 tenants: control: groups in flight changed in one D line fail there (record " + std::to_string(nf) + "): " + r.why);
+    }
+  }
+}
+
+// T3: the store's settings are on from the first record: a save before the first image writes no image
+void d425_header_row() {
+  const std::string dir = tmpdir();
+  const size_t grain = Pool::round(2916352);
+  const std::string d = dir + "/t3";
+  mkdir(d.c_str(), 0700);
+  uint64_t save_n = 0;
+  size_t images_at_save = 99;
+  const std::string path = record_plain(d, 400, [&](World& w, StoreCore& c) {
+    w.core->g.split = w.core->g.imager = w.core->g.mark = true;  // as a served start: from its first entry
+    c.disk(d + "/rank0", 400 * grain, 512 << 20, false, 7);
+    c.trace_open();
+    w.line(0, 1, 100000);  // the Sparks' order: the saves come before the first image
+    save_n = st::g_w->entries();
+    images_at_save = 0;
+    for (const auto& dd : w.sess(1).dl)
+      for (const size_t o : dd) images_at_save += o != Pool::kNone;
+    c.slot_release(0);
+    c.image(1, 1000, {});
+    c.settle(c.image_seq(), {});
+  });
+  check(images_at_save == 0, "T3 header: premise: under the imager a save writes no image (" + std::to_string(images_at_save) + " after it)");
+  const std::string text = slurp(path);
+  check(has(text, " split=1 imager=1 mark=1\n"), "T3 header: the first geom line ends with split=1 imager=1 mark=1");
+  std::string why;
+  // RED on a replay that has the imager off at the save: it writes images the recording did not, and the digests differ there
+  check(!fails_with(path, Rule::kNone, &why), "T3 header: the recording replays equal at every record: " + why);
+  const std::string off = [&] {  // the header's imager=1 edited to 0
+    const size_t g = text.find(" imager=1");
+    return g == std::string::npos ? std::string() : text.substr(0, g) + " imager=0" + text.substr(g + 9);
+  }();
+  check(!off.empty(), "T3 header: control: the header has imager=1 to edit");
+  if (!off.empty()) {
+    const Replay r = replay_text(off, path);
+    check(!r.ok && r.failed >= 1, "T3 header: control: imager=0 in the header fails (with split and mark still on, the save matches and the first image differs): " + r.why);
+  }
+  // an older header (no settings) is replayed as before: the imager turns on at the first image record, so its saves wrote images
+  const std::string old = [&] {
+    const size_t g = text.find(" split=1 imager=1 mark=1");
+    return g == std::string::npos ? std::string() : text.substr(0, g) + text.substr(g + 24);
+  }();
+  check(!old.empty(), "T3 header: control: the header has the three settings to take out");
+  if (!old.empty()) {
+    const Replay r = replay_text(old, path);
+    check(!r.ok && r.failed >= 1 && r.failed <= save_n, "T3 header: control: a header without the settings is an older file, replayed with them off: fails by the save: " + r.why);
+  }
+}
+
+// T4: a second start over a kept file: start 1 under the imager keeps its index (K5); start 2 is recorded over start 1's device and
+// replayed over a fresh one with the index beside the trace
+void d425_kept_row() {
+  const std::string dir = tmpdir();
+  const std::string d1 = dir + "/t4a", d2 = dir + "/t4b";
+  mkdir(d1.c_str(), 0700), mkdir(d2.c_str(), 0700);
+  World w1(400);
+  imager_on(w1);
+  w1.open_disk(400, d1);
+  idle_conversation(w1, 0, 1);
+  w1.core->image(1, 1000, {});
+  w1.core->settle(w1.core->image_seq(), {});
+  w1.core->spill(1);
+  w1.core->keep(0x77);
+  {
+    const int fd = open((d1 + "/rank0.spill").c_str(), O_CREAT | O_WRONLY, 0600);
+    check(fd >= 0 && ftruncate(fd, (off_t)w1.dev.file_size) == 0, "T4 kept: the first start's kept file");
+    if (fd >= 0) close(fd);
+  }
+  uint64_t unspill_n = 0, kept_gen = 0;
+  size_t quarter_images = 0;
+  bool back_whole = false;
+  std::string path;
+  {
+    st::Writer wr(d2);
+    st::Writer* saved = st::g_w;
+    st::g_w = &wr;
+    {
+      World w2(400);
+      imager_on(w2);
+      w2.dev.image = w1.dev.image, w2.dev.out_sum = w1.dev.out_sum, w2.dev.qimage = w1.dev.qimage;  // the first start's device
+      size_t kb = 0;
+      std::string why;
+      kept_gen = w2.core->kept_check(d1 + "/rank0", 7, 3600, &kb, &why);
+      w2.core->disk(d1 + "/rank0", kb, 512 << 20, true, 7);
+      w2.core->trace_open();
+      quarter_images = w2.core->store_of().qimg.size();
+      w2.core->pin({1}, {}, {});
+      unspill_n = st::g_w->entries() + 1;
+      w2.core->unspill(1);
+      w2.core->pin({}, {}, {});
+      back_whole = !w2.sess(1).out() && w2.sess(1).saved == 100000;
+    }
+    path = wr.path();
+    st::g_w = saved;
+  }
+  check(kept_gen == 0x77 && quarter_images == 34 && back_whole, "T4 kept: premise: the kept index is accepted, 34 quarter images, the conversation comes back whole");
+  // the index sits beside the trace as the replay looks for it (the path without its last extension, then .index)
+  const std::string idx = path.substr(0, path.rfind('.')) + ".index";
+  {
+    const std::string body = slurp(d1 + "/rank0.index");
+    check(!body.empty(), "T4 kept: the first start wrote its index");
+    std::ofstream(idx, std::ios::binary) << body;
+  }
+  const std::string text = slurp(path);
+  check(has(text, " imager=1"), "T4 kept: the header says imager=1");
+  std::string why;
+  // RED twice on today's code: record 1 (kept_check) "the kept generation differs from the recorded one" (the replay's core asks for K3 of a K5 file);
+  // with the header alone, the unspill: the fake cannot read a quarter image this run never wrote
+  check(!fails_with(path, Rule::kNone, &why), "T4 kept: the second start replays equal at every record: " + why);
+  {
+    g_tell_kept = false;  // the fake not told which list and piece each kept offset is
+    const Replay r = replay_text(text, path);
+    g_tell_kept = true;
+    check(!r.ok && r.failed == unspill_n, "T4 kept: control: a fake that cannot read a kept quarter image fails the unspill (record " + std::to_string(unspill_n) + "): " + r.why);
+  }
+  {
+    const std::string t2 = edit_d_line(text, unspill_n, " numbers=", " numbers=1");  // a spoiled record is still caught
+    check(!t2.empty(), "T4 kept: control: the unspill's D line has numbers= to spoil");
+    if (!t2.empty()) {
+      const Replay r = replay_text(t2, path);
+      check(!r.ok && r.failed == unspill_n, "T4 kept: control: a spoiled D line is still caught at its record " + std::to_string(unspill_n) + ": " + r.why);
+    }
+  }
+}
+
+// T4b: the fake's rule for a kept file's images: readable when the replay told its list and piece and the kept index gave its sum
+void d425_fake_kept_row() {
+  FakeDev d;
+  model::quarter::Trailer t;
+  check(!d.quarter_read(4096, 0, &t), "T4b fake: a quarter image nothing told about is refused");
+  d.kept_at[4096] = {2, 5};
+  check(!d.quarter_read(4096, 0, &t), "T4b fake: an offset told but with no sum given is refused");
+  d.sum_set(4096, 0xABCD);
+  const bool ok = d.quarter_read(4096, 3, &t);
+  check(ok && t.rank == 0 && t.list == 2 && t.piece == 5 && t.wsum == FakeDev::kKeptTag && d.stage_in[3] == FakeDev::kKeptTag && d.back_sum[4096] == 0xABCD,
+        "T4b fake: a told offset with a sum given reads: this rank, its list and piece, the sum the index gave");
+  check(!d.bookmark_read(8192, 0, 0, &t), "T4b fake: a bookmark image nothing told about is refused");
+  d.kept_at[8192] = {(int)Store::kBkEnd, 40000};
+  check(!d.bookmark_read(8192, 0, 0, &t), "T4b fake: a bookmark offset told but with no sum given is refused");
+  d.sum_set(8192, 0xDCBA);
+  const bool okb = d.bookmark_read(8192, 0, 0, &t);
+  check(okb && t.rank == 0 && t.list == (uint32_t)Store::kBkEnd && t.piece == 40000 && d.back_sum[8192] == 0xDCBA,
+        "T4b fake: a told bookmark offset with a sum given reads: this rank, the end bookmark's kind and position");
+  const Nums three = {1, 2, 3};
+  check(d.bookmark_put(three, 0, 0, t) && d.tag_of(1) == FakeDev::kKeptTag && d.tag_of(2) == 0, "T4b fake: the bookmark puts together and its sum checks");
+  d.disk_shrink(0);
+  check(!d.quarter_read(4096, 0, &t), "T4b fake: a sum past the file's new end is gone, the offset is refused again");
+}
+
+// T5: the format: zone= and ten= on a D line, each optional, in that order; the settings on the geom line
+void d425_format_row() {
+  const std::string head =
+      "pico-store-trace 1\n"
+      "geom rank=0 nslots=1 nunits=1 list_len=48 max_ctx=1000 image=1 snap=1 end=1 spec=0 poison=0 host_ring=0 split=1 imager=1 mark=1\n"
+      "geom unit_of=0 slot_ctx=1000\n"
+      "pool numbers=10 disk=0\n"
+      "E 1 pin pin= live= last=\n";
+  const std::string d = "D 1 d=0000000000000000 w=0000000000000000 out=0,0,0,0,0,10 free=9 numbers=10";
+  const auto parses = [&](const std::string& extra, std::string* err) {
+    st::Trace t;
+    const std::string text = head + d + extra + "\n";
+    const bool ok = st::parse(text, &t, err);
+    return ok && st::to_text(t) == text;
+  };
+  std::string err;
+  for (const char* extra : {"", " zone=12", " ten=3:2:0", " ten=3:2:0,4:23:0", " zone=12 ten=3:2:0,15:0:7"})
+    check(parses(extra, &err), std::string("T5 format: a D line with '") + extra + "' parses and writes back as it was: " + err);
+  // refused, each with the line's number (the D line is line 6)
+  const struct {
+    const char* extra;
+    const char* what;
+  } bad[] = {{" ten=3:2:0 zone=12", "ten before zone"}, {" zone=x", "a zone that is no number"},
+             {" zone=4294967295", "the no-zone value written"},  {" ten=3:x:0", "a tenant's groups that are no number"},
+             {" ten=4:1:0,3:1:0", "tenants out of order"},         {" ten=1:1:0", "tenant 1"},
+             {" ten=16:1:0", "tenant 16"},                         {" ten=3:0:0", "a tenant that holds nothing"},
+             {" ten=3:2", "a tenant without its groups in flight"}, {" ten=", "an empty list"},
+             {" zone=1 zone=2", "zone twice"},                     {" extra=1", "a field that is neither"}};
+  for (const auto& b : bad) {
+    err.clear();
+    check(!parses(b.extra, &err) && err.rfind("line 6:", 0) == 0, std::string("T5 format: control: ") + b.what + " is refused with the line's number: " + err);
+  }
+  // a difference in the zone alone is named by the comparison
+  st::Trace a, c;
+  std::string e1, e2;
+  const bool pa = st::parse(head + d + " zone=12\n", &a, &e1), pc = st::parse(head + d + " zone=13\n", &c, &e2);
+  check(pa && pc, "T5 format: two D lines that differ in the zone parse");
+  if (pa && pc) {
+    const std::string diff = st::first_difference(a, c);
+    check(diff.find("zone") != std::string::npos, "T5 format: the comparison names the zone: " + diff);
+  }
+}
+
+void d425_rows() {
+  std::printf("  store trace: the zone, the tenants and the store's settings\n");
+  d425_format_row();
+  d425_fake_kept_row();
+  d425_zone_row();
+  d425_zone_steers_row();
+  d425_tenants_row();
+  d425_header_row();
+  d425_kept_row();
+}
+
 }  // namespace
 
 // ---- the replay across a stale cut ------------------------------------------------------------------------------------------
@@ -3854,6 +4418,7 @@ int main(int argc, char** argv) {
 
   arm_scenarios();
   replay_across_a_cut();
+  d425_rows();
 
   // the committed traces
 #ifdef STORE_TRACES_DIR
@@ -3872,6 +4437,7 @@ int main(int argc, char** argv) {
     std::vector<st::Trace> committed;
     std::vector<std::string> committed_files;
     StoreCore::EvictCounts ev_total;  // how often the core's own eviction steps ran over the set
+    size_t no_settings = 0, no_settings_equal = 0, served_settings = 0;  // headers without the store's settings; recordings of the served settings
     for (const std::string& f : files) {
       st::Trace t;
       std::string err;
@@ -3890,6 +4456,20 @@ int main(int argc, char** argv) {
       std::printf("  trace %s: %zu records, %s\n", f.c_str(), r.records,
                   !r.ok ? r.why.c_str() : r.diverged ? ("equal up to record " + std::to_string(r.diverged) + " (stale_cuts rose at " + std::to_string(r.rose_at) + ")").c_str() : "equal at every record");
       committed.push_back(t), committed_files.push_back(f);
+      {  // a header without the store's settings is an older file, replayed as before; one with all three and a zone is a served start's
+        const st::Line* geom = nullptr;
+        for (const st::Line& l : t.lines)
+          if (!geom && l.tag == 'H' && l.word == "geom") geom = &l;
+        const st::Field* im = geom ? t.find(*geom, "imager") : nullptr;
+        if (!im) {
+          ++no_settings, no_settings_equal += committed_ok(r);
+        } else if (im->value == "1" && t.find(*geom, "split") && t.find(*geom, "split")->value == "1" && t.find(*geom, "mark") &&
+                   t.find(*geom, "mark")->value == "1") {
+          bool zone = false;
+          for (const st::Line& l : t.lines) zone = zone || (l.tag == 'D' && t.find(l, "zone"));
+          served_settings += zone;
+        }
+      }
       int tried = 0;
       for (size_t k = 0; k < t.records.size() && tried < 3; k += std::max<size_t>(1, t.records.size() / 3)) {
         for (size_t q = k; q < t.records.size(); ++q) {  // the first record from k that has an argument to change
@@ -3941,6 +4521,11 @@ int main(int argc, char** argv) {
     }
     std::printf("%zu committed traces under %s\n", files.size(), STORE_TRACES_DIR);
     if (!committed.empty()) {
+      std::printf("  %zu committed traces have no store settings in their header: %zu equal at every record\n", no_settings, no_settings_equal);
+      check(no_settings_equal == no_settings, "T6 old files: every committed trace without the store's settings in its header replays equal at every record");
+      // T7 stays red until the recordings of the served settings are placed: the set holds none (image and settle are required kinds now)
+      check(served_settings >= 1, "T7 coverage: the committed set holds a recording of the served store settings (split=1 imager=1 mark=1 in its header, a zone on a D line): " +
+                                      std::to_string(served_settings) + " of " + std::to_string(files.size()));
       const std::vector<std::string> m = missing_kinds(committed);
       check(m.empty(), "the committed set reaches every entry and answer kind (none missing)");
       if (!m.empty()) {

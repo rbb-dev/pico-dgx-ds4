@@ -93,9 +93,15 @@ def main():
         print('(a2) idle flush')
         time.sleep(a.flush_s + 2)
         s1b = stats(e)
-        check(s1b['spills_total'] > s1['spills_total'],
-              'after %d s idle, A\'s tail and bookmarks written: %d more images (%.1f MiB)' % (
-                  a.flush_s + 2, s1b['spills_total'] - s1['spills_total'], (s1b['spill_bytes_total'] - s1['spill_bytes_total']) / 2 ** 20))
+        # Under the imager (every serving start with a disk tier) the server sends no flush (serve.cpp:1076, :1150) and a flush writes
+        # nothing: an idle conversation is imaged as soon as it has pieces without an image, with no wait (serve.cpp:4279-4286,
+        # imager_work; the loop at :4367). So after the turn and the wait A has nothing left to image: no image job queued
+        # (STATS image_pending, serve.cpp:3649 from store_core.cpp:2296 jobs.size()), and the images counter (STATS spills_total,
+        # serve.cpp:3600; moved at each settled image, store_core.cpp:2089) grew since before the turn.
+        check(s1b['image_pending'] == 0 and s1b['spills_total'] > s0['spills_total'],
+              'after %d s idle, A has nothing left to image: %d image jobs pending, %d images written since before the turn (%.1f MiB)' % (
+                  a.flush_s + 2, s1b['image_pending'], s1b['spills_total'] - s0['spills_total'],
+                  (s1b['spill_bytes_total'] - s0['spill_bytes_total']) / 2 ** 20))
     for r in (1, 2):
         print('(%s) squeezed, then A again' % 'bc'[r - 1])
         s = squeeze(r)

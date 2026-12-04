@@ -82,6 +82,25 @@ wait. STATS `park_total`, `park_return_total`.
   its end; a park that cannot take its end bookmark and gave nothing up changes nothing), and on four Sparks
   `split_test.py --arm imager --event ext`.
 
+**A line that lets its conversation go gives back what it never wrote.** A line maps chunks ahead of what a request has written (a
+step's reach). While the line holds the conversation they stay; when the line lets it go, the chunks past the written end go back to
+the pool at once (`state: session H lets go of its line: N numbers nothing was written to back in the pool`), and a line that takes the
+conversation again grows from what was written.
+- Measured: 35 conversations of 32,700 tokens on 32 lines: the three that let go gave back 4 chunks each; the conversations still on
+  lines hold 4 each (128), the ones that let go none.
+- Test: `store_core_test` (a released line gives back the unwritten chunks and grows them again; imaged and marked, a released
+  conversation holds no chunk; a fork at a released conversation's bookmark; a base whose line a fork took), and on four Sparks
+  `b1_release_test.py`.
+
+**Store traces of a served start replay on any machine.** A start with a disk tier sets three things outside every store operation:
+the allocator's lend zone, the groups of the tenants that are not the store's own, and the store's settings (split, imager, mark). A
+trace now carries them (`zone=` and `ten=` on each digest line, `split= imager= mark=` on the header; older traces stay valid as they
+are) and the replay applies them, and the test device reads a kept file's quarter and bookmark images. The committed traces were
+recorded again on this engine: twelve traces and two kept indexes from a served start's settings.
+- Test: `store_core_test` (the zone, the tenants and the settings each recorded and replayed, each with a control that a missing or
+  changed value is caught at its own record; a second start over a kept file; the old traces stay equal; the set must hold a recording
+  of the served settings and every entry kind).
+
 **What the host keeps, checked at every start.** The engine counts every other user of memory at its cap (its own heap, the
 front-end, the media worker, request frames, the server's token ids), sizes the store from what is left after
 `--pool-free-gib`, and prints the account at every start. It refuses to start when the store could not hold one conversation of

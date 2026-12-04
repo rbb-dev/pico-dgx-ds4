@@ -230,7 +230,13 @@ def fork_crossing(e, a, T, log, name):
                 if r == 0 and ci < len(ls):
                     before, after = move_lines(ls[:ci]), move_lines(ls[ci:])
                     check(any(n > 0 for n, _ in before), 'rank 0: numbers moved before the crossing (the Engram grow, fork shared)')
-                    check(any(n > 0 for n, _ in after), 'rank 0: numbers moved after the crossing (the window)')
+                    # The window takes its groups through the same lender as the Engram grow (window.cu window_open, lend.h:76-90): its cut
+                    # (cut_top, lend.h:35) lies under the grow's, and the grow already made room below it, so the window may move
+                    # nothing (a move check line appears only when vacate moves numbers, store_core.cpp:3216). What holds is that
+                    # whatever it moves is exact: every line after the crossing says 0 differ; the count is reported.
+                    check(all(d == 0 for _, d in after),
+                          'rank 0: every move check line after the crossing (the window) says 0 differ (%d lines, %d numbers moved)' % (
+                              len(after), sum(n for n, _ in after)))
         if fork:
             check(o['cached'] >= a.fork_at - 2048, 'B reused A: cached %d of %d' % (o['cached'], len(PB)))
             ridC, oC = submit(e, C, PB, max_new=a.b_reply, stop=(), n_top=1)  # cold, another session, no base

@@ -43,6 +43,12 @@ int written_entries(const Store::Sess& ss, int k, size_t i) {
   return std::min(sgeom::kChunkEntries, total - (int)i * sgeom::kChunkEntries);
 }
 
+// the numbers of list k that hold saved positions: the pieces that have a written entry (none for no saved position)
+int written_nums(int k, int saved) {
+  const int ratio = k < 3 ? 2 : 1, total = (std::max(0, saved) + ratio - 1) / ratio;
+  return (total + sgeom::kChunkEntries - 1) / sgeom::kChunkEntries;
+}
+
 // whether the session has a piece only on the disk tier (it is read back before use)
 bool is_out(const Store::Sess& x) {
   for (const Refs& l : x.lists)
@@ -892,7 +898,23 @@ void StoreCore::slot_release(int s) {
       }
       st_.sess.erase(h);
     } else if (auto it = st_.sess.find(h); it != st_.sess.end()) {
-      it->second.line = -1;
+      Store::Sess& x = it->second;
+      x.line = -1;
+      // The line mapped numbers ahead of what it wrote (the step's reach); nothing is in them, so they go back now. A line that takes
+      // the conversation again grows from the lists as they are.
+      size_t back = 0;
+      for (int k = 0; k < kKvSlots && !rule(TestRule::kReleaseKeepsUnwritten); ++k) {
+        x.dl[k].resize(x.lists[k].size(), Pool::kNone);
+        while ((int)x.lists[k].size() > written_nums(k, x.saved)) {
+          const Ref c = x.lists[k].back();
+          back += c.is_number() && refs[c.num()] == 1;
+          release(c);
+          if (x.dl[k].back() != Pool::kNone) img_drop(x.dl[k].back(), chunk_image());
+          x.lists[k].pop_back(), x.dl[k].pop_back();
+        }
+      }
+      if (back && rank == 0)
+        std::printf("state: session %d lets go of its line: %zu numbers nothing was written to back in the pool\n", h, back);
       if (g.imager) st_.to_mark.insert(h);  // its clean pieces become ghosts at the next settle
     }
     line_h[u] = kNoLine;
@@ -3576,6 +3598,8 @@ void trace_snapshot(const void* ctx, store_trace::Snapshot* o) {
   o->out[5] = c.calloc ? (uint64_t)c.calloc->numbers() : 0;
   o->free_numbers = c.calloc ? c.calloc->free() : 0;
   o->numbers = o->out[5];
+  if (c.calloc && c.calloc->zone() != chunks::Alloc::kNoZone) o->has_zone = true, o->zone = c.calloc->zone();
+  for (int i = 2; i < 16; ++i) o->tenant_groups[i] = out.tenant_groups[i], o->tenant_pending[i] = out.tenant_pending[i];
 }
 
 [[maybe_unused]] const bool g_trace_registered = (store_trace::set_snapshot(&trace_snapshot), true);
@@ -3593,9 +3617,9 @@ void StoreCore::trace_open() {
   if (!w || w->is_open()) return;
   char g1[400];
   std::snprintf(g1, sizeof g1,
-                "rank=%d nslots=%d nunits=%d list_len=%d max_ctx=%lld image=%zu snap=%zu end=%zu spec=%d poison=%d host_ring=%d", rank,
+                "rank=%d nslots=%d nunits=%d list_len=%d max_ctx=%lld image=%zu snap=%zu end=%zu spec=%d poison=%d host_ring=%d split=%d imager=%d mark=%d", rank,
                 nslots, nunits, list_len, (long long)max_ctx, chunk_image(), snap_bytes(), end_bytes(), g.spec ? 1 : 0, g.poison ? 1 : 0,
-                g.has_ring ? 1 : 0);
+                g.has_ring ? 1 : 0, g.split ? 1 : 0, g.imager ? 1 : 0, g.mark ? 1 : 0);
   const std::string g2 = "unit_of=" + ints(unit_of, nslots) + " slot_ctx=" + ints(slot_ctx_, nslots);
   w->open(rank, g1, g2, calloc ? calloc->numbers() : 0, store_s && store_s->has_disk ? dev.disk_size() : 0);
 }

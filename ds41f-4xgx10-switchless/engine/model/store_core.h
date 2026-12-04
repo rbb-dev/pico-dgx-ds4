@@ -374,6 +374,7 @@ class StoreCore {
     kHeldSharedByFirst,   // held_kinds counts a shared number by its first name's kind
     kHeldZoneIgnored,     // held_kinds counts the zone's numbers as the whole pool's
     kPartlyAsDisk,        // pool_stats counts a conversation with pieces on the SSD and numbers held as on the SSD
+    kReleaseKeepsUnwritten, // a line that lets its conversation go keeps the numbers it mapped ahead of what it wrote
     kParkNoRoom,          // a park gives no piece of its own up to make room for the end bookmark
   };
 #ifdef STORE_CORE_TEST_RULES

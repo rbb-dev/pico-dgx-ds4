@@ -144,11 +144,18 @@ class FakeDev : public StoreDev {
     file_size = std::min(file_size, bytes);
     out_sum.erase(out_sum.lower_bound(file_size), out_sum.end());  // the slots past the new end go, those below stay
     back_sum.erase(back_sum.lower_bound(file_size), back_sum.end());
+    sum_given.erase(sum_given.lower_bound(file_size), sum_given.end());
     return true;
   }
   std::string disk_path() override { return file_path; }
   uint64_t sum(size_t off, bool back) override { return back ? back_sum[off] : out_sum[off]; }
-  void sum_set(size_t off, uint64_t value) override { out_sum[off] = value; }
+  void sum_set(size_t off, uint64_t value) override { out_sum[off] = value, sum_given.insert(off); }
+  // --- a kept file's images: written by the run before, named by the kept index (its sums are given to sum_set). The fake cannot know
+  // which list and piece an offset is; the replay tells it (kept_at: offset -> the trailer's list and piece) once the core has the
+  // kept sessions. An offset with no sum given, or not told, is not readable.
+  std::set<size_t> sum_given;
+  std::map<size_t, std::pair<int, int>> kept_at;
+  static constexpr uint64_t kKeptTag = 0x4B455054ull;
   // the four ranks' values: a test that builds four cores gives each fake a `gather` that meets the others; one core is all four
   std::function<void(int, uint32_t, int*)> gather;
   int agree_min(int pos, uint32_t site) override {
@@ -243,7 +250,17 @@ class FakeDev : public StoreDev {
   bool quarter_read(size_t off, int idx, model::quarter::Trailer* t) override {
     log("quarter_read " + std::to_string(off) + " " + std::to_string(idx));
     const auto it = qimage.find(off);
-    if (it == qimage.end()) return false;
+    if (it == qimage.end()) {  // a quarter image this run never wrote (a kept file's): the sum is the one given to sum_set
+      const auto k = kept_at.find(off);
+      if (k == kept_at.end() || !sum_given.count(off)) return false;
+      back_sum[off] = out_sum[off];
+      stage_in[(size_t)idx] = kKeptTag;
+      *t = model::quarter::Trailer();
+      t->wsum = kKeptTag;
+      for (auto& q : t->qsum) q = kKeptTag;
+      t->rank = (uint32_t)rank, t->list = (uint32_t)k->second.first, t->piece = (uint32_t)k->second.second;
+      return true;
+    }
     back_sum[off] = hash(image[off]) ^ (spoil_qimg.count(off) ? 0xBADull : 0);
     stage_in[(size_t)idx] = it->second.tag;
     *t = it->second.t;
@@ -323,7 +340,18 @@ class FakeDev : public StoreDev {
   bool bookmark_read(size_t off, size_t, int, model::quarter::Trailer* t) override {
     log("bookmark_read " + std::to_string(off));
     const auto it = bkimage.find(off);
-    if (it == bkimage.end()) return false;
+    if (it == bkimage.end()) {  // a bookmark image this run never wrote (a kept file's)
+      const auto k = kept_at.find(off);
+      if (k == kept_at.end() || !sum_given.count(off)) return false;
+      back_sum[off] = out_sum[off];
+      bk_stage = {kKeptTag};
+      bk_trailer = model::quarter::Trailer();
+      bk_trailer.wsum = hash(bk_stage);
+      bk_trailer.rank = (uint32_t)rank, bk_trailer.list = (uint32_t)k->second.first, bk_trailer.piece = (uint32_t)k->second.second;
+      bk_spoiled = spoil_bk.count(off) != 0;
+      *t = bk_trailer;
+      return true;
+    }
     back_sum[off] = hash(image[off]) ^ (spoil_qimg.count(off) ? 0xBADull : 0);
     bk_stage = it->second.tags;
     bk_trailer = it->second.t;

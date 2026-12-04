@@ -20,7 +20,9 @@ read only the allocator and the store's records, never timing or free memory, so
 `DSGB10_STORE_CHECK=1` prints the store's digest after each window, state and reservation command, and the four ranks' lines
 must agree. The store's bookkeeping lives in a host-only core (`engine/model/store_core.{h,cpp}`) reached through a thin
 device interface; an optional trace records every store operation, and traces recorded on the Sparks are replayed against the
-core on any machine (`engine/model/tests/store_core_test.cpp`).
+core on any machine (`engine/model/tests/store_core_test.cpp`). A trace also carries what a start sets outside the store's
+operations: the store's settings (split, imager, mark) on its header, and the lend zone and the tenants' groups on each digest line,
+so a recording of a served start replays record for record.
 
 ## What lives in it
 
@@ -39,7 +41,8 @@ Every conversation is a session of the store, a line is a slot (the dashboard sa
 
 A running request is in flight and not paused between turns. Everything else in the store is cache, and it gives way in one
 order: free chunks; stored conversations, least recently used first (the last piece first); conversations on idle or paused
-lines (the line is detached, the conversation stored); and for a request's growth, a copy or a window, a window no request
+lines (the line is detached, the conversation stored; the chunks its line mapped ahead of what was written go back to the pool at
+once); and for a request's growth, a copy or a window, a window no request
 needs. A consumer that is short only of what running requests hold waits ([README](../README.md#requests-that-wait-for-memory)).
 By default nothing is freed on a timer; memory goes back when a consumer asks (`--window-idle-s` adds a timer for larger windows).
 
