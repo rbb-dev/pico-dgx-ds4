@@ -15,4 +15,10 @@ struct Memory {  // this rank's device memory at the start of serving: the dashb
 // shows (the fleet's NEXT_DEV0 and NEXT_DEV1). A port it cannot bind is reported and left alone: serving goes on.
 void start(int rank, const std::string& addr, int port, const Memory& mem, const std::string rails[2]);
 
+// One rail's JSON object for the sample, from its device directory (/sys/class/infiniband/<device>): the data counters
+// (4-byte words, given in bytes), the errors and discards, and the PCIe link of the function it sits on: its address, its
+// width and speed now and at most (a link that trained narrower than it can is the dashboard's red banner). A value the
+// directory does not give is null.
+std::string rail_json(const std::string& ib_dir);
+
 }  // namespace node_stats

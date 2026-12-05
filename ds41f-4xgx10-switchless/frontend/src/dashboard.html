@@ -321,6 +321,11 @@ button.signout { font-family: var(--mono); font-size: 11px; letter-spacing: .08e
 .light .bhead { flex-wrap: wrap; }
 .light .bright { white-space: normal; text-align: right; }
 .light .bar.blind { background: #f6e3e0; }
+/* a PCIe link that trained narrower or slower than it can: loud on purpose (every decode step waits on it) */
+.bar.linkbad { color: #fff; background: #b3261e; border-left: 3px solid #ff5a4f; margin: 12px 24px 0; max-width: none; font-weight: 700; font-size: 14px; animation: linkflash 1s steps(2, jump-none) infinite; }
+@keyframes linkflash { 0% { background: #b3261e; } 100% { background: #4a0d09; } }
+.ntab td.linkbad, .ntab td.linkbad .rail { color: #ff5a4f; font-weight: 700; animation: linkblink 1s steps(2, jump-none) infinite; }
+@keyframes linkblink { 0% { opacity: 1; } 100% { opacity: 0.35; } }
 /* the header: the name, the two rates, then the switches, the engine and the names served, over a 2 px rule */
 .light .top { background: var(--bg); border-bottom: 0; padding: 0 clamp(16px, 2vw, 40px); }
 .light .top > div { max-width: calc(1920px - 2 * clamp(16px, 2vw, 40px)); padding: 10px 0 8px; gap: 6px 28px; align-items: end; border-bottom: 2px solid var(--ink); }
@@ -876,6 +881,22 @@ const NODE_W = { mem: 12, split: 18, tz: 5, tg: 5, 'fan-1': 5, 'fan-2': 6, gb: 3
 function gpuClockCell(gpu) { return none(gpu.clock_mhz) ? '-' : whole.format(Number(gpu.clock_mhz)); }
 // NVML's reasons for a held-down clock other than the clock limit itself (that one is set from COOLING AND CLOCK)
 function heldDown(gpu) { return !!(gpu.reasons && gpu.reasons.some((x) => x !== 'applications_clocks_setting')); }
+// a rail whose PCIe function trained narrower (lanes) or slower (GT/s) than it can: every decode step's exchanges between the
+// Sparks wait on it; a rail with no reading is not judged
+function narrowLink(rl) {
+  if (!rl || none(rl.pcie_width) || none(rl.pcie_max_width)) return false;
+  return Number(rl.pcie_width) < Number(rl.pcie_max_width) || (!none(rl.pcie_gts) && !none(rl.pcie_max_gts) && Number(rl.pcie_gts) < Number(rl.pcie_max_gts));
+}
+// what is low, in short: the lanes (x1 of x4) or the speed (16 of 32 GT/s)
+function linkFault(rl) {
+  if (Number(rl.pcie_width) < Number(rl.pcie_max_width)) return `x${rl.pcie_width} of x${rl.pcie_max_width}`;
+  return `${Number(rl.pcie_gts)} of ${Number(rl.pcie_max_gts)} GT/s`;
+}
+// every narrow rail of every Spark, for the banner
+function narrowLinks(st) {
+  const list = st && st.node_health && st.node_health.ranks ? st.node_health.ranks : [];
+  return list.flatMap((r) => (r.rails || []).map((rl, i) => (narrowLink(rl) ? `⚠ Spark ${Number(r.rank) + 1} rail ${'AB'[i]}: PCIe link degraded (${linkFault(rl)}). Reboot Spark ${Number(r.rank) + 1}.` : null)).filter(Boolean));
+}
 function nodeRow(rank) {
   const f1 = (x) => (none(x) ? '-' : one.format(Number(x)));
   const f0 = (x) => (none(x) ? '-' : whole.format(Number(x)));
@@ -960,7 +981,9 @@ function nodeRow(rank) {
           if (tx != null) held[i][1] = tx;
         }
         setText(rail[k], fmtPair(held[i][0], held[i][1]));
-        setTip(td[k], `${RAIL_TIP[i]}\n${none(rl.errors) && none(rl.discards) ? '-' : f0(Number(rl.errors || 0) + Number(rl.discards || 0))} receive errors and transmit discards since the driver loaded.`);
+        td[k].classList.toggle('linkbad', narrowLink(rl));
+        setTip(td[k], `${RAIL_TIP[i]}\n${none(rl.errors) && none(rl.discards) ? '-' : f0(Number(rl.errors || 0) + Number(rl.discards || 0))} receive errors and transmit discards since the driver loaded.` +
+          (none(rl.pcie_width) ? '' : narrowLink(rl) ? `\nPCIe link degraded (${linkFault(rl)}). Reboot this Spark.` : `\nPCIe link x${rl.pcie_width} at ${none(rl.pcie_gts) ? '-' : Number(rl.pcie_gts)} GT/s.`));
       });
       if (fresh) prev = { at, rails: r.rails || [] };
     },
@@ -1684,6 +1707,9 @@ function onStatus() {
   const stale = !st || Date.now() - S.statusAt > STALE_MS || S.fails > 0;
   refs.blind.hidden = !(S.fails > 0);
   if (S.fails > 0) setText(refs.blind, `The front-end has not answered for ${Math.round((Date.now() - S.statusAt) / 1000)} s: what is shown is the last good reading, dimmed.`);
+  const bad = narrowLinks(st);
+  refs.links.hidden = !bad.length;
+  if (bad.length && refs.links.dataset.t !== bad.join('\n')) { refs.links.dataset.t = bad.join('\n'); refs.links.replaceChildren(...bad.map((t) => h('div', { text: t }))); }
   refs.head(st, stale);
   if (refs.update) refs.update(stale);
 }
@@ -1709,6 +1735,7 @@ async function poll() {
 addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 const app = document.getElementById('app');
 refs.blind = h('div', { class: 'bar blind', role: 'alert', hidden: true });
+refs.links = h('div', { class: 'bar linkbad', role: 'alert', 'data-alarm': 'pcie', hidden: true });
 refs.main = h('main', { id: 'view', tabindex: '-1' });
 const head = headerTiles();
 refs.head = head.update;
@@ -1717,7 +1744,7 @@ const isLight = document.documentElement.classList.contains('light');
 const looks = h('span', { class: 'looks', role: 'group', 'aria-label': 'Look' },
   h('button', { type: 'button', 'data-look': 'light', 'aria-pressed': String(isLight), text: 'LIGHT', title: 'Paper and ink', onclick: () => setLook('light') }),
   h('button', { type: 'button', 'data-look': 'dark', 'aria-pressed': String(!isLight), text: 'DARK', title: 'The dark board', onclick: () => setLook('dark') }));
-app.append(h('header', { class: 'top' }, h('div', {}, h('div', { class: 'brand' }, h('span', { class: 'word', text: 'DSFRONT' }), signout, looks), head.rates, head.el)), refs.blind, refs.main);
+app.append(h('header', { class: 'top' }, h('div', {}, h('div', { class: 'brand' }, h('span', { class: 'word', text: 'DSFRONT' }), signout, looks), head.rates, head.el)), refs.blind, refs.links, refs.main);
 overview();
 poll();
 

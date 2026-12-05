@@ -1437,8 +1437,14 @@ pub async fn mock_node_stats(port: u16, rank: u32) -> std::io::Result<()> {
     }
 }
 
-/// A plausible sample of rank `rank` at `t` seconds.
+/// A plausible sample of rank `rank` at `t` seconds. DSFRONT_MOCK_NARROW_LINK=1 trains rank 0's rail A at x1 of x4 (the page's
+/// PCIe banner, for a render check).
 pub fn mock_node_json(rank: u32, t: f64) -> Value {
+    mock_node_json_link(rank, t, std::env::var("DSFRONT_MOCK_NARROW_LINK").map(|v| v == "1").unwrap_or(false) && rank == 0)
+}
+
+/// The same sample, with rail A's function at x1 of x4 when `narrow`.
+pub fn mock_node_json_link(rank: u32, t: f64, narrow: bool) -> Value {
     let w = (t / 7.0 + rank as f64).sin();
     let gib = 1u64 << 30;
     json!({"rank": rank, "mem_available_bytes": (12.0 + w) * gib as f64, "mem_total_bytes": 121.6 * gib as f64,
@@ -1449,10 +1455,28 @@ pub fn mock_node_json(rank: u32, t: f64) -> Value {
            "nvme": {"temp_c": 53.0 + rank as f64, "wear_pct": 0, "root_free_bytes": 3.0e12, "root_total_bytes": 3.9e12,
                     "available_spare_pct": 100, "spare_threshold_pct": 5, "media_errors": 0, "critical_warning": 0,
                     "data_units_written": 1_000_000, "data_unit_bytes": 512000, "power_on_hours": 300, "unsafe_shutdowns": 2},
-           "rails": [{"rx_bytes": (t * 2.0e8) as u64, "tx_bytes": (t * 2.1e8) as u64, "errors": 0, "discards": 0},
-                     {"rx_bytes": (t * 1.9e8) as u64, "tx_bytes": (t * 2.0e8) as u64, "errors": 0, "discards": 0}],
+           "rails": [{"rx_bytes": (t * 2.0e8) as u64, "tx_bytes": (t * 2.1e8) as u64, "errors": 0, "discards": 0,
+                      "pci": "0000:01:00.0", "pcie_width": if narrow { 1 } else { 4 }, "pcie_max_width": 4, "pcie_gts": 32.0, "pcie_max_gts": 32.0},
+                     {"rx_bytes": (t * 1.9e8) as u64, "tx_bytes": (t * 2.0e8) as u64, "errors": 0, "discards": 0,
+                      "pci": "0002:01:00.0", "pcie_width": 4, "pcie_max_width": 4, "pcie_gts": 32.0, "pcie_max_gts": 32.0}],
            "memory": {"device_bytes": (121.6 * gib as f64) as u64, "weights_bytes": (74.2 * gib as f64) as u64,
                       "work_bytes": (18.1 * gib as f64) as u64, "kv_bytes": (15.3 * gib as f64) as u64}})
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    #[test]
+    fn mock_rails_carry_the_pcie_link() {
+        let ok = mock_node_json_link(0, 1.0, false);
+        assert_eq!(ok["rails"][0]["pcie_width"].as_u64(), Some(4));
+        assert_eq!(ok["rails"][0]["pcie_max_width"].as_u64(), Some(4));
+        assert_eq!(ok["rails"][1]["pci"].as_str(), Some("0002:01:00.0"));
+        assert_eq!(ok["rails"][0]["pcie_gts"].as_f64(), Some(32.0));
+        let bad = mock_node_json_link(0, 1.0, true);
+        assert_eq!(bad["rails"][0]["pcie_width"].as_u64(), Some(1), "narrow: rail A at x1");
+        assert_eq!(bad["rails"][1]["pcie_width"].as_u64(), Some(4), "rail B untouched");
+    }
 }
 
 #[cfg(test)]
@@ -2035,6 +2059,10 @@ mod tests {
         gone("refs.sub");  // the model name is SERVED AS, the line count is LINES'
         has("'connected ' + dur(en.connected_s)"); gone("front-end up");
         has("'MAX CONTEXT'"); gone("'longest per request'"); gone("extend on"); gone("'CAPACITY'");
+        // a rail's PCIe link below its speed: the flashing banner and the red rail cell (node_stats' pcie_* fields)
+        has("function narrowLink(rl)"); has("Number(rl.pcie_width) < Number(rl.pcie_max_width)"); has("Number(rl.pcie_gts) < Number(rl.pcie_max_gts)");
+        has("PCIe link degraded (${linkFault(rl)}). Reboot Spark ${Number(r.rank) + 1}."); has("function linkFault(rl)"); has("PCIe link degraded (${linkFault(rl)}). Reboot this Spark."); has("refs.links.replaceChildren(...bad.map((t) => h('div', { text: t })))");
+        has("refs.blind, refs.links, refs.main"); has("@keyframes linkflash"); has(".ntab td.linkbad"); has("td[k].classList.toggle('linkbad', narrowLink(rl))");
         has("'LOSSY MoE RE-ROUTE'"); has("'Not recommended. "); has("il.lossy_pending ? ['Applying', true]"); gone("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
         has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the header's switch, labelled by the start window
         has("long ${il.reading === 1 ? 'prompt' : 'prompts'} · "); gone("being processed ·");

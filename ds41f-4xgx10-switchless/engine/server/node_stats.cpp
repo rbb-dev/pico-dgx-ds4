@@ -233,23 +233,9 @@ struct Sampler {
       std::snprintf(b, sizeof b, ", \"root_free_bytes\": null, \"root_total_bytes\": null");
     j += b;
     j += "}";
-    // the rails: InfiniBand data counters count 4-byte words
+    // the rails: their counters and their PCIe links
     j += ", \"rails\": [";
-    for (int i = 0; i < 2; ++i) {
-      const std::string c = "/sys/class/infiniband/" + rails[i] + "/ports/1/counters/";
-      uint64_t rx, tx, er = 0, di = 0;
-      const bool ok = read_u64(c + "port_rcv_data", rx) && read_u64(c + "port_xmit_data", tx);
-      read_u64(c + "port_rcv_errors", er);
-      read_u64(c + "port_xmit_discards", di);
-      if (ok)
-        std::snprintf(b, sizeof b, "%s{\"rx_bytes\": %llu, \"tx_bytes\": %llu, \"errors\": %llu, \"discards\": %llu}",
-                      i ? ", " : "", (unsigned long long)rx * 4, (unsigned long long)tx * 4, (unsigned long long)er,
-                      (unsigned long long)di);
-      else
-        std::snprintf(b, sizeof b, "%s{\"rx_bytes\": null, \"tx_bytes\": null, \"errors\": null, \"discards\": null}",
-                      i ? ", " : "");
-      j += b;
-    }
+    for (int i = 0; i < 2; ++i) j += (i ? ", " : "") + rail_json("/sys/class/infiniband/" + rails[i]);
     j += "]";
     std::snprintf(b, sizeof b,
                   ", \"memory\": {\"device_bytes\": %llu, \"weights_bytes\": %llu, \"work_bytes\": %llu, \"kv_bytes\": %llu}}",
@@ -294,6 +280,58 @@ void serve(int fd, Sampler* s) {
 }
 
 }  // namespace
+
+std::string rail_json(const std::string& ib_dir) {
+  // InfiniBand data counters count 4-byte words
+  const std::string c = ib_dir + "/ports/1/counters/";
+  uint64_t rx, tx, er = 0, di = 0;
+  const bool ok = read_u64(c + "port_rcv_data", rx) && read_u64(c + "port_xmit_data", tx);
+  read_u64(c + "port_rcv_errors", er);
+  read_u64(c + "port_xmit_discards", di);
+  char b[512];
+  if (ok)
+    std::snprintf(b, sizeof b, "{\"rx_bytes\": %llu, \"tx_bytes\": %llu, \"errors\": %llu, \"discards\": %llu",
+                  (unsigned long long)rx * 4, (unsigned long long)tx * 4, (unsigned long long)er, (unsigned long long)di);
+  else
+    std::snprintf(b, sizeof b, "{\"rx_bytes\": null, \"tx_bytes\": null, \"errors\": null, \"discards\": null");
+  std::string j = b;
+#ifndef PICO_OLD_RULES
+  // the PCIe link of the function: lanes from current_link_width / max_link_width, GT/s from current_link_speed /
+  // max_link_speed ("32.0 GT/s PCIe"); the address is the device link's last part
+  const std::string d = ib_dir + "/device/";
+  auto gts = [](const std::string& path, double& v) {
+    std::string t;
+    if (!slurp(path, t)) return false;
+    char* end = nullptr;
+    v = std::strtod(t.c_str(), &end);
+    return end != t.c_str() && v > 0;
+  };
+  uint64_t w = 0, mw = 0;
+  double g = 0, mg = 0;
+  const bool hw = read_u64(d + "current_link_width", w), hmw = read_u64(d + "max_link_width", mw);
+  const bool hg = gts(d + "current_link_speed", g), hmg = gts(d + "max_link_speed", mg);
+  std::string pci;
+  {
+    char path[4096];
+    const ssize_t n = readlink((ib_dir + "/device").c_str(), path, sizeof path - 1);
+    if (n > 0) {
+      path[n] = 0;
+      const char* base = std::strrchr(path, '/');
+      pci = base ? base + 1 : path;
+      for (char& ch : pci)
+        if (ch == '"' || ch == '\\' || (unsigned char)ch < 32) ch = '_';
+    }
+  }
+  j += pci.empty() ? ", \"pci\": null" : ", \"pci\": \"" + pci + "\"";
+  j += hw ? ", \"pcie_width\": " + std::to_string(w) : std::string(", \"pcie_width\": null");
+  j += hmw ? ", \"pcie_max_width\": " + std::to_string(mw) : std::string(", \"pcie_max_width\": null");
+  std::snprintf(b, sizeof b, hg ? ", \"pcie_gts\": %.1f" : ", \"pcie_gts\": null", g);
+  j += b;
+  std::snprintf(b, sizeof b, hmg ? ", \"pcie_max_gts\": %.1f" : ", \"pcie_max_gts\": null", mg);
+  j += b;
+#endif
+  return j + "}";
+}
 
 void start(int rank, const std::string& addr, int port, const Memory& mem, const std::string rails[2]) {
   if (port <= 0) return;

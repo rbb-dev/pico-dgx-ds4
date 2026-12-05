@@ -41,6 +41,12 @@ add_executable(pool_rules_test tests/pool_rules_test.cpp)
 # bounds.h: the output queue's cap and the prompts' byte budget (host only)
 add_executable(bounds_test tests/bounds_test.cpp)
 
+# node_stats.h rail_json: a rail's counters and its function's PCIe link (width and speed against their maximum) from a fake
+# sysfs directory (host only)
+add_executable(node_stats_test tests/node_stats_test.cpp node_stats.cpp)
+target_include_directories(node_stats_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(node_stats_test PRIVATE ${CMAKE_DL_LIBS} pthread)
+
 # served.h: the flags and DSGB10_* settings a `--mode serve` start takes by default, against the served list (host only)
 add_executable(served_test tests/served_test.cpp)
 target_compile_definitions(served_test PRIVATE SERVED_ENGINE_DIR="${CMAKE_SOURCE_DIR}" SERVED_MAIN_CPP="${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
