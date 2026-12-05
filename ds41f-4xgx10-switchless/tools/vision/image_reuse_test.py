@@ -5,7 +5,8 @@ Every image position has the same token id, so a prefix compared by ids alone ru
 request forked from a conversation that held another image would be answered about that image. Three 1248x1972 images
 (red "APPLE 111", blue "BANANA 222", green "CHERRY 333") go one after another with the same text before and after them, so
 the second and third fork from the first: each answer must name its own image, and none may reuse state past the text before
-its image. Then the first image goes again: its state must be reused (the conversation cache still works for the same image).
+its image. Then the first conversation goes on with a second turn: its state, image included, must be reused (the
+conversation cache still works for an image the conversation holds).
 Run against a running engine with nothing else sending the same text (a fresh tag keeps other conversations apart).
   KEYFILE=<file with the API key> [MODEL=...] python3 image_reuse_test.py http://HOST:8000/v1/chat/completions
 Prints one line a request and PASS or FAIL; exit 0 on PASS. Needs Pillow."""
@@ -30,12 +31,12 @@ def jpeg(label, rgb):
     return base64.b64encode(b.getvalue()).decode()
 
 
-def ask(image_b64):
+def ask(image_b64, then=()):
     body = {"model": MODEL, "max_tokens": 60, "temperature": 0, "chat_template_kwargs": {"thinking": False},
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": f"[{TAG}] Look at the image below."},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
-                {"type": "text", "text": "What text is written in this image? Answer with the text only."}]}]}
+                {"type": "text", "text": "What text is written in this image? Answer with the text only."}]}, *then]}
     req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
     d = json.load(urllib.request.urlopen(req, timeout=300))
     u = d["usage"]
@@ -54,9 +55,10 @@ def main():
         print(f"{colour:5s} {label:11s}: prompt {prompt}, cached {cached:4d} -> {text.strip()!r}"
               f"{'' if right else '  WRONG IMAGE'}{'  REUSED THROUGH THE IMAGE' if through else ''}")
         ok = ok and right and not through
-    text, prompt, cached = ask(pics[0])  # the same image again: its state is reused
-    same = cached > prompt // 2 and IMAGES[0][0].split()[0] in text.upper()
-    print(f"red   {IMAGES[0][0]:11s} again: prompt {prompt}, cached {cached:4d} -> {text.strip()!r}{'' if same else '  NOT REUSED'}")
+    first, first_prompt, _ = ask(pics[0])  # the first conversation's own state (the last request was another image's)
+    text, prompt, cached = ask(pics[0], ({"role": "assistant", "content": first}, {"role": "user", "content": "Say it again in lowercase."}))
+    same = cached >= first_prompt // 2 and IMAGES[0][0].split()[0] in text.upper()
+    print(f"red   {IMAGES[0][0]:11s} turn 2: prompt {prompt}, cached {cached:4d} -> {text.strip()!r}{'' if same else '  NOT REUSED'}")
     ok = ok and same
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
