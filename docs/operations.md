@@ -120,8 +120,9 @@ A crashed rank's log is the one to read first: rank 0 reports `socket read: peer
 ## Fans and the GPU clock
 
 **The clock.** Every start sets `GPU_CLOCK` (2,200 MHz in the example) on all four Sparks through `tools/gpu-clock` (in the `ds41f-4xgx10-switchless` folder; `GPU_CLOCK_TOOL`):
-`gpu-clock LIMIT [ssh-target ...]` locks this Spark and each target to 2,400, 2,200, 2,000 or 1,800 MHz (never unlocked) and records
-`{"limit","at","ok","error"}` in `GPU_CLOCK_STATE` on the Spark it runs on (the targets are set, not recorded; at a start that is rank 0). The dashboard's COOLING AND CLOCK box runs the same tool through `dgx-fan-fleet`
+`gpu-clock LIMIT [ssh-target ...]` locks this Spark and each target to 2,400, 2,200, 2,000 or 1,800 MHz (`unlocked` releases the lock; the dashboard does not offer it), asks a
+target still booting again every 5 s for up to 60 s (`GPU_CLOCK_WAIT`, `GPU_CLOCK_RETRY_S`), and every Spark records its own
+`{"limit","at","ok","error"}` in `GPU_CLOCK_STATE` (the same path on each; the dashboard reads all four). The dashboard's COOLING AND CLOCK box runs the same tool through `dgx-fan-fleet`
 and changes the limit live until the next start, which applies `pico.env`'s value again; `dgx-fan-fleet clock set 2000` does the same from a
 shell. A reboot clears a lock. Check on every Spark with `nvidia-smi --query-gpu=clocks.sm --format=csv` while it works. The sudo lines the
 tool and the helper need are in [setup.md, section 7](setup.md#7-sudo-the-services-and-the-ring-check).

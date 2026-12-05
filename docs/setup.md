@@ -262,8 +262,8 @@ argument image requests are refused.
 
 **The clock.** The measurements ran with the GPU limited to 2,200 MHz on all four Sparks. `pico-ctl.sh prepare` sets `GPU_CLOCK` on all four
 at every start through `tools/gpu-clock` (in this folder; `GPU_CLOCK_TOOL` in `pico.env`): `gpu-clock LIMIT [ssh-target ...]` locks this Spark and each
-target to 2,400, 2,200, 2,000 or 1,800 MHz (never unlocked), prints one line a Spark and records `{"limit","at","ok","error"}` in the file
-named by `GPU_CLOCK_STATE` on the Spark it runs on (the targets are set, not recorded; at a start that is rank 0). Without `GPU_CLOCK_TOOL` the helper calls `sudo -n nvidia-smi -lgc 0,LIMIT` itself and nothing is
+target to 2,400, 2,200, 2,000 or 1,800 MHz (`unlocked` releases the lock), asks a target still booting again for up to 60 s, prints one line
+a Spark, and every Spark records its own `{"limit","at","ok","error"}` in the file named by `GPU_CLOCK_STATE` (the same path on each). Without `GPU_CLOCK_TOOL` the helper calls `sudo -n nvidia-smi -lgc 0,LIMIT` itself and nothing is
 recorded. A lock lasts until the Spark reboots. Check on every Spark under load with `nvidia-smi --query-gpu=clocks.sm --format=csv`.
 
 **The fans and the dashboard's COOLING AND CLOCK box.** Install the dgx-spark-fan-control project's driver and service on every Spark by its

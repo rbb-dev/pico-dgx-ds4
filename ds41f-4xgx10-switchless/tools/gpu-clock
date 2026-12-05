@@ -1,62 +1,76 @@
 #!/usr/bin/env bash
-# gpu-clock LIMIT [SSH_TARGET ...]: set the GPU clock limit of this machine and of each SSH_TARGET to 0..LIMIT MHz with
-# `sudo -n nvidia-smi -lgc 0,LIMIT`, judged by its exit code and its words ("clocks set to ..." and no error word).
+# gpu-clock LIMIT [SSH_TARGET ...]: lock the GPU clock of this Spark and of each SSH_TARGET at 0..LIMIT MHz, or release it
+# ("unlocked"). On each Spark it runs `sudo -n nvidia-smi -lgc 0,LIMIT` (unlocked: `sudo -n nvidia-smi -rgc`) and judges it
+# by its exit code AND its words ("GPU clocks set to ..." / "GPU clocks reset to default ...", no error word). The driver
+# reports no lock anywhere, so each Spark then writes its own record at $GPU_CLOCK_STATE (the same path on every Spark;
+# default /run/user/$UID/gpu-clock.json):
+#   {"limit": "2200"|"unlocked", "at": epoch seconds, "ok": true|false, "error": null|text}
+# (a failure is recorded too). The dashboard's COOLING AND CLOCK box reads every Spark's record. A lock lasts until the
+# Spark reboots; pico-ctl.sh sets GPU_CLOCK at every engine start. If a record cannot be written, the clock is applied but
+# the Spark is reported FAILED, since the dashboard would be blind.
 #
-# LIMIT is one of 2400 2200 2000 1800; anything else is refused (exit 2) and nothing runs. The clock is never reset or
-# unlocked here. Each machine is set at once and prints one line, in the order given (this machine first):
-#   <name>: clocks set to LIMIT MHz        or        <name>: FAILED: <reason>
-# Exit 0 when every machine took the limit, else 1 (each failure is named; the other machines are still set).
-#
-# The outcome is also written to a JSON state file, replaced whole:
-#   {"limit": N, "at": <unix time>, "ok": true|false, "error": null|"<the failures>"}
-# at $GPU_CLOCK_STATE (default /run/user/$UID/gpu-clock.json). A lock lasts until the machine reboots.
+# LIMIT: one of unlocked 2400 2200 2000 1800; anything else is refused (exit 2), nothing run.
+# One line a Spark; exit 0 when every Spark applied LIMIT, else 1 (each failure named, the other Sparks still set).
+# The Sparks are set at once. A Spark ssh cannot reach (a worker still booting) is tried again every
+# GPU_CLOCK_RETRY_S (5) seconds within one deadline of GPU_CLOCK_WAIT (60) seconds in all (0: one try);
+# a Spark that answered with a refusal is not asked again.
+# GPU_CLOCK_STATE_DIR (tests): a base directory; each Spark's record goes to <base>/<its label>/state.
 set -u
-PRESETS="2400 2200 2000 1800"
+PRESETS="unlocked 2400 2200 2000 1800"
 limit=${1:-}
 [[ -n $limit && " $PRESETS " == *" $limit "* ]] ||
   { echo "usage: gpu-clock LIMIT [SSH_TARGET ...]: LIMIT must be one of $PRESETS" >&2; exit 2; }
 shift
-state=${GPU_CLOCK_STATE:-/run/user/$(id -u)/gpu-clock.json}
-
-# on each machine (argument: the limit): apply and judge; the last line is "OK" or "ERR <reason>"
+# on each Spark (args: limit, record file): apply, judge, record; the last line is "OK" or "ERR <reason>"
 read -r -d '' apply <<'APPLY'
-limit=$1
-out=$(timeout 30 sudo -n nvidia-smi -lgc "0,$limit" 2>&1); rc=$?
-flat=$(tr '\n' ' ' <<<"$out" | cut -c1-200)
-if (( rc != 0 )); then echo "ERR nvidia-smi -lgc 0,$limit exit $rc: $flat"
-elif ! grep -qi 'clocks set' <<<"$out" || grep -qiE 'not supported|error|fail|unable|invalid|permission|not permitted' <<<"$out"; then
-  echo "ERR nvidia-smi -lgc 0,$limit said: $flat"
-else echo OK; fi
+set -u
+limit=$1 file=$2
+if [[ $limit == unlocked ]]; then args=(-rgc); done_re='clocks (set|reset)|^All done'; else args=(-lgc "0,$limit"); done_re='clocks (set|reset)'; fi
+out=$(timeout 30 sudo -n nvidia-smi "${args[@]}" 2>&1); rc=$?
+err=
+if (( rc != 0 )); then err="nvidia-smi ${args[*]} exit $rc: $(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+elif ! grep -qiE "$done_re" <<<"$out" || grep -qiE 'not supported|error|fail|unable|invalid|permission|not permitted' <<<"$out"; then
+  err="nvidia-smi ${args[*]} said: $(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+fi
+rec=$(python3 -c 'import json, sys, time
+e = sys.argv[3]
+print(json.dumps({"limit": sys.argv[1], "at": time.time(), "ok": not e, "error": e or None}))' "$limit" "$file" "$err") &&
+  { mkdir -p "$(dirname "$file")" 2>/dev/null && printf '%s\n' "$rec" > "$file.new" 2>/dev/null && mv -f "$file.new" "$file"; } ||
+  { [[ -n $err ]] && echo "ERR $err" || echo "ERR clock applied but the record $file could not be written"; exit 0; }
+[[ -n $err ]] && echo "ERR $err" || echo OK
 APPLY
-
-one() {   # one machine: its name, then the command that applies the clock; exit 1 on failure
-  local name=$1 line; shift
-  line=$(timeout -k 5 50 "$@" 2>&1 | tail -n 1)
-  if [[ $line == OK ]]; then echo "$name: clocks set to $limit MHz"
-  elif [[ $line == ERR* ]]; then echo "$name: FAILED: ${line#ERR }"; return 1
-  else echo "$name: FAILED: no answer (${line:-nothing said})"; return 1; fi
+wait_s=${GPU_CLOCK_WAIT:-60} pause=${GPU_CLOCK_RETRY_S:-5}
+[[ $wait_s =~ ^[0-9]+$ ]] || wait_s=60
+[[ $pause =~ ^[0-9]+$ ]] || pause=5
+state=${GPU_CLOCK_STATE:-/run/user/$(id -u)/gpu-clock.json}
+statefile() { if [[ -n ${GPU_CLOCK_STATE_DIR:-} ]]; then echo "$GPU_CLOCK_STATE_DIR/$1/state"; else echo "$state"; fi; }
+one() {   # one Spark: its label, then the command that applies the clock (given each try's time limit first); exit 1 on failure
+  local label=$1 line t0 left mt said=0; shift
+  t0=$(date +%s)
+  while :; do
+    left=$(( wait_s - ($(date +%s) - t0) ))
+    if (( wait_s == 0 )); then mt=45; elif (( left > 45 )); then mt=45; elif (( left < 5 )); then mt=5; else mt=$left; fi
+    # (the whole try bounded, a stalled ssh session too: a worker gone after it connected)
+    line=$(timeout -k 5 $(( mt + 5 )) "$@" 2>&1 | tail -n 1)
+    [[ $line == OK || $line == ERR* ]] && break          # the Spark answered
+    line="ERR no answer (${line:-the try stalled})"
+    left=$(( wait_s - ($(date +%s) - t0) ))
+    (( left > pause )) || break
+    (( said )) || { echo "$label: not answering yet; asking again every ${pause} s for up to ${wait_s} s"; said=1; }
+    sleep "$pause"
+  done
+  if [[ $line == OK ]]; then echo "$label: GPU clock $limit (nvidia-smi applied it, recorded in $(statefile "$label"))"
+  else echo "$label: FAILED: ${line#ERR }"; return 1; fi
 }
-
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
-names=("$(hostname -s)")
-one "${names[0]}" bash -c "$apply" _ "$limit" > "$out/0" 2>&1 & pids=($!)
+me=$(hostname -s)
+one "$me" bash -c "$apply" _ "$limit" "$(statefile "$me")" > "$out/0" 2>&1 & pids=($!)
 n=0
 for t in "$@"; do
-  n=$((n + 1)); names+=("$t")
-  one "$t" ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$t" "bash -c $(printf '%q' "$apply") _ $limit" > "$out/$n" 2>&1 & pids+=($!)
+  n=$((n + 1))
+  one "$t" ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o "ControlPath=$HOME/.ssh/cm-%C" \
+    -o ControlPersist=60 "$t" "bash -c $(printf '%q' "$apply") _ $limit $(printf '%q' "$(statefile "$t")")" > "$out/$n" 2>&1 & pids+=($!)
 done
-bad=0 failed=()
-for i in "${!pids[@]}"; do
-  wait "${pids[i]}" || { bad=1; failed+=("$(sed -n 1p "$out/$i")"); }
-  cat "$out/$i"
-done
-
-err=$(IFS=';'; echo "${failed[*]:-}")
-dir=$(dirname "$state")
-wrote=0
-if python3 -c 'import json, sys, time
-e = sys.argv[2]
-print(json.dumps({"limit": int(sys.argv[1]), "at": time.time(), "ok": not e, "error": e or None}))' "$limit" "$err" > "$out/state" &&
-  mkdir -p "$dir" 2>/dev/null && cp "$out/state" "$state.new" 2>/dev/null && mv -f "$state.new" "$state"; then wrote=1; fi
-if (( ! wrote )); then echo "${names[0]}: FAILED: the state file $state could not be written"; bad=1; fi
+bad=0
+for i in "${!pids[@]}"; do wait "${pids[i]}" || bad=1; cat "$out/$i"; done
 exit $bad

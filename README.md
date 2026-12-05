@@ -1094,8 +1094,8 @@ front-end only runs the tool, with fixed arguments and no shell.
   it was. Each Spark's row shows both fans' RPM and the profile.
 - **GPU clock.** The same box sets every Spark's GPU clock limit to 2,400, 2,200, 2,000 or 1,800 MHz, never unlocked (the
   page, the route and the helper each refuse it). It runs the clock tool named by `DGX_FAN_CLOCK_TOOL`, which `dgx-fan-fleet`
-  calls as `TOOL LIMIT [ssh-target ...]`; this repository ships one, [`ds41f-4xgx10-switchless/tools/gpu-clock`](ds41f-4xgx10-switchless/tools/gpu-clock) (the four limits, never
-  unlocked, its state file `$GPU_CLOCK_STATE`). A lock lasts until the Spark reboots. The engine does not set a limit at its
+  calls as `TOOL LIMIT [ssh-target ...]`; this repository ships one, [`ds41f-4xgx10-switchless/tools/gpu-clock`](ds41f-4xgx10-switchless/tools/gpu-clock) (the four limits,
+  or `unlocked` from a shell; every Spark keeps its own record in `$GPU_CLOCK_STATE`). A lock lasts until the Spark reboots. The engine does not set a limit at its
   start: `deploy/pico-ctl.sh` sets the configured `GPU_CLOCK` at every start it makes, and `service.sh` sets none.
 
 Neither the fan profile nor the clock limit changes the engine's settings, and without `--fan-tool` the box is absent.
