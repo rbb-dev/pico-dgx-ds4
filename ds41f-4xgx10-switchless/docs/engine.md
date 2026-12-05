@@ -274,7 +274,8 @@ anchor + 1..5) are reported as `DecodeEnd::written`, for the restart rule below.
   C1 + (R - 1)·ΔC + C_draft.
 - `--spec-cost C1,dC,Cdraft` sets the three costs. The default is 19.4, 3.6 and 3.3 ms, measured
   before the decode fusion and the draft-pass cut. The costs measured now (18.6, 3.7 and 2.5)
-  decode up to 1.6 % slower ([Step cost by rows](#drafts-dspark-measured)).
+  decode up to 1.6 % slower ([Step cost by rows](#drafts-dspark-measured)). Served here: 16.06, 2.77 and 2.73 ms, priced from
+  the measured step (code at one user -0.47 % decode time).
 - `--spec-thresh` fixes the threshold instead, and `--spec-drafts` caps k.
 - `--spec-gate ratio` or `marginal` prices each row count instead (`--spec-row-ms`: the ms of a step
   verifying 0..5 drafts). Neither beat the default ([the A/B](#drafts-dspark-measured), "Gates by a
@@ -648,9 +649,10 @@ the design, steps B1 and B2).
   (their KV counts, their tokens do not); the last one decoding pauses to go on alone with its five
   drafts. Larger runs take the plain batch loop. The batch log line adds `drafts: T tokens and R rows
   per step, A of V drafts accepted; GPU ms by rows: …`.
-- **Turns.** While more requests decode than there are slots, a run is a turn of `--slice` tokens
-  (64). A request whose turn is over goes to the back of the queue; paused ones go back to the front,
-  in order. A request whose slot went to another resumes from the store when its turn comes: its prompt
+- **Turns.** While more requests decode than a run holds, the turn rule runs (`server/turns.h`; `--wait-bound-ms`, 2,000): the request
+  longest without a token decodes first, and a turn ends on the clock so that no request goes longer than the bound without a token
+  (this repository's [batching.md](../../docs/batching.md#turns)). `--slice N` is a test control that runs the older rule: a run is a turn of
+  N tokens (64), a request whose turn is over goes to the back of the queue, paused ones go back to the front, in order. A request whose slot went to another resumes from the store when its turn comes: its prompt
   and the tokens sent so far, restarted at its end snapshot (one row, ~25 ms, the state's load
   included). With `--slice 0` there are no turns: a request that would need the slot of another
   request in flight waits until one ends.

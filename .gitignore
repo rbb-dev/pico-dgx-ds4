@@ -6,6 +6,8 @@ target/
 __pycache__/
 *.o
 *.so
-# never commit secrets
+# never commit secrets, nor a machine's own setup facts
+deploy/setup.conf
+deploy/fabric-xfer/fabric-xfer
 *.key
 .env

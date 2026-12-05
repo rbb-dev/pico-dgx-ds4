@@ -17,9 +17,13 @@ cp "$BIN" "$LBD/$NAME"
 cp "$FLEET" "$LBD/fleet.conf"
 for w in "${FLEET_WORKERS[@]}"; do scp -q "$BIN" "$w:$(fleet_rel "$BD")/$NAME"; done
 ARGS="$*"
+# the caller's DSGB10_ settings go to the workers' ranks too: every rank of a ring job must read the same ones (ranks
+# whose DSGB10_RING_DIRECT differs stop at the ring's start)
+mapfile -t SETTINGS < <(env | grep '^DSGB10_' || true)
+ENVS=""; (( ${#SETTINGS[@]} )) && ENVS="env $(printf '%q ' "${SETTINGS[@]}")"
 r=1
 for w in "${FLEET_WORKERS[@]}"; do
-  ssh "$w" "cat > $BD/fleet.conf; pkill -x $NAME; mkdir -p $LD; setsid nohup timeout 900 $BD/$NAME --rank $r $ARGS > $LD/$NAME.$r.log 2>&1 < /dev/null &" < "$FLEET"
+  ssh "$w" "cat > $BD/fleet.conf; pkill -x $NAME; mkdir -p $LD; setsid nohup $ENVS timeout 900 $BD/$NAME --rank $r $ARGS > $LD/$NAME.$r.log 2>&1 < /dev/null &" < "$FLEET"
   r=$((r + 1))
 done
 timeout 900 "$LBD/$NAME" --rank 0 "$@" 2>&1 | tee "$LLD/$NAME.0.log"

@@ -1,0 +1,25 @@
+# deploy/setup.conf: the facts of your four Sparks. Copy this file to deploy/setup.conf, fill in every value, then run
+# deploy/setup.sh on rank 0. The script reads nothing else about your machines.
+
+# The checkpoint, downloaded on rank 0 with the Hugging Face command line (the folder that holds config.json and the shards):
+#   hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170
+# prints that folder when it ends.
+CHECKPOINT=/home/<user>/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170
+
+# One line per Spark, rank 0 first (rank 0 serves the API and runs this script):
+#   hostname, LAN address (ssh), rail A address, rail B address (the fabric: NETWORK.md)
+SPARK0="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
+SPARK1="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
+SPARK2="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
+SPARK3="<hostname> <lan-address> <rail-a-address> <rail-b-address>"
+
+# The rails' fabric setup on each Spark (addresses, MTU 9000, priority flow control: network/):
+#   ask: install it where it is missing, after asking; yes: install without asking; no: never touch it, only check it
+NETWORK=ask
+
+# The GPU clock limit set at every start: 2400, 2200 (the measured setting), 2000 or 1800
+GPU_CLOCK=2200
+
+# Optional: one more address the API and the dashboard listen on besides rank 0's LAN address (for example a VPN address),
+# as ADDRESS:PORT. Empty: none.
+EXTRA_LISTEN=

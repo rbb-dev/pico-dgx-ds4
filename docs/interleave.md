@@ -38,7 +38,9 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
 - **The piece size follows the gap.** A piece of R rows takes k x (76 ms + 0.092 ms x R) on the device (measured,
   with k a running correction from the pieces the engine times). The piece is the largest multiple of 1,024 rows
   whose time plus one decode step fits `--interleave-gap-ms` (600): 5,120 rows with one session decoding, 4,096 with
-  three. `--interleave-rows N` fixes it instead.
+  16. The decode step is measured: the last run's step time, carried to the number of decoding sessions along the medians
+  measured at 2 to 32 users (`turns::decoders_step_ms`; 143 ms at 16 decoders and 153.2 at 32 until a run is measured; 25.77 ms
+  for one). `--interleave-rows N` fixes it instead.
 - **The window follows the share.** After a piece of T ms the decoders get T x share / (100 - share) ms of decode
   (`--interleave-share`, 40 %: 0.67 x T), at most `--interleave-burst-max-ms` (1,000). The window's end is set at its
   first step, and a decode run ends at the step that crosses it.
@@ -80,6 +82,7 @@ with `--no-interleave` or processed alone in the same run. Each line is one test
 |---|---|---|---|---|---|
 | 200K cold while one session decodes (`overlap_test.py`) | 79.3 t/s (36 % of the 222.8 it makes alone) | first token 36.6 s (+82 %) | 0.60 s | the session's tokens and the prompt's first token equal to alone | the session stops 20.19 s; the prompt 20.2 s |
 | 200K cold, three sessions decoding, a 4K prompt every second (`stream_test.py`) | 42.8, 36.6, 29.0 t/s; each 4K prompt's first token 0.97 to 1.12 s | 62.0 s (+207 % on 20.2 alone) | 0.80 s | | every session stops 20.2 s; a 4K prompt waits up to 20 s (computed) |
+| About 170K tokens cold, 16 sessions decoding (seeded, warmed once, three runs): the pieces sized by the measured step, against the step by a line through two points (264 ms at 16 decoders) | +4.9 % | first token 94.2 to 85.9 s (-8.8 %) | 0.54 to 0.57 s | the prompt's reply bit-identical | |
 | a 60K prompt arrives while a 300K one is processed (`push_test.py`) | | 60K: first token 11.9 s, 44 s before the 300K one | 0.62 s | first tokens equal | 60K waits behind the 300K: 57.5 s (alone 6.5 s) |
 | cancels (`cancel_test.py`) | | queued: DONE 450 ms after the cancel, all its time queue time; being processed: DONE in 449 ms, its rows kept for its next turn | 0.60 s | first token equal | |
 | two image prompts processed in turns while a session decodes (`image_overlap.py`, through the front-end's HTTP API) | | two prompts of about 47K and 40K tokens | | outputs and top-2 log-probabilities equal | one image set for the whole model: the image prompt sees the other's image |

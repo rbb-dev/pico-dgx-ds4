@@ -9,7 +9,7 @@ user's view.
 
 **How the numbers were measured.** Four GB10 Sparks, tensor parallel over four, one ConnectX-7 port each on one 200G switch,
 serving DeepSeek-V4.1-Flash-1017 with the settings of [`deploy/pico.env.example`](deploy/pico.env.example) (a 4,194,304-token
-context) and the GPU clock limited to 2,200 MHz. Speeds of the served build come from a clean boot of all four Sparks. Any
+context) and the GPU clock limited to 2,200 MHz. Speeds of the served build come from a clean boot of all four Sparks, with seeded texts (`BENCH_SEED`), each test warmed once by itself and then measured as the median of 3 runs; TG on replies of 1-2K tokens, counting only the tokens generated while every user is generating. Any
 other number is the change's own before and after, and the
 entry says what it was compared with. Two boots of the same build differ by up to about 5 %, so a smaller difference is
 reported as equal. Prompt Processing (PP) and Token Generation (TG) are in tokens a second (t/s).
@@ -273,6 +273,13 @@ evenly over the network card's two PCIe functions (its two rails); `DSGB10_PF_TU
 exchange stream (after the attention's all-to-all and after the MoE's last column group) on layers 0 to 19, and rank 0 prints one
 line after each request. Off by default; when off no timing event is made. [`docs/ring.md`](docs/ring.md)
 
+**A long prompt's pieces sized by the decoders' measured step.** The step that sizes a piece beside decoding sessions is the last run's
+measured step, carried to the number of decoders along the medians measured at 2 to 32 users (`turns::decoders_step_ms`), in place of a
+line through two points that said 264 ms at 16 decoders where 143 is measured. [`docs/interleave.md`](docs/interleave.md)
+- Measured: a prompt of about 170K tokens beside 16 decoders (seeded, warmed once, three runs): first token 94.2 to 85.9 s (-8.8 %), the decoders meanwhile
+  +4.9 %, their longest silence while answering 0.54 to 0.57 s; the long prompt's reply bit-identical.
+- Test: `interleave_test` (5 rows that fail on the older rule).
+
 ## Weights and kernels
 
 **Weights loaded into place.** Each Spark loads its own quarter of the gathered weights straight into its slot of the whole
@@ -316,7 +323,7 @@ probabilities. With the served default of top_p 0.95, requests use it only when 
 - Measured: a decode step at one user 0.7 % shorter; checked against the full head on 43,041 rows, 0 differences.
 
 **Wide steps: the shared expert beside the router, a lighter all-reduce, the head on rows normalised once.** Three switches for
-steps of 17 to 64 rows, each on by default, each giving the same bits as without it. `DSGB10_WIDE_SH=1` runs the shared expert on
+steps of 17 to 96 rows, each on by default, each giving the same bits as without it. `DSGB10_WIDE_SH=1` runs the shared expert on
 the side stream while the gate, the router and the routed experts' first half run. `DSGB10_WIDE_AR=1` makes the attention's and
 the FFN's all-reduce a reduce-scatter and an all-gather (each Spark sums one quarter) in place of every Spark receiving the other
 three partials whole; `2` also rounds the FFN's reduced quarter to bf16 before the all-gather, so it carries 2 bytes an element in
@@ -327,10 +334,10 @@ pico-dgx-ds4's a40eeb8 / f2bafa4 by Pico. [`docs/batching.md`](docs/batching.md#
 - Measured: 16 users 6.0 % faster, 16 users on three shared prompts 7.1 %, 32 users 4.9 %; 2 to 5 users unchanged (within 0.3 %);
   each switch and all three bit-equal to none (the samples hashes at 18, 32 and 64 rows).
 
-**Exact shared steps: each row of a step of 9 to 64 rows computes what it computes alone.** A step shared by several requests
+**Exact shared steps: each row of a step of 9 to 96 rows computes what it computes alone.** A step shared by several requests
 sums a row's values in another order than a step of 1 to 8 rows does, so a greedy or seeded request beside others got other bits
 than it gets alone. `DSGB10_NORM_EXACT=1` makes the RMSNorm launches add a row's squares in the fused kernels' order.
-`DSGB10_WIDE_EXACT=95` runs the projections, the gate, the MoE and the Engram's GEMV of a step of 17 to 64 rows through row-group
+`DSGB10_WIDE_EXACT=95` runs the projections, the gate, the MoE and the Engram's GEMV of a step of 17 to 96 rows through row-group
 kernels: each weight is read once, and each row's outputs are those of a call of at most 16 rows. `DSGB10_WIDE_EXACT_MT=2` sets
 wo_b's tile. With `DSGB10_OEA` set, a step of one session's rows is then never re-routed. The engine's defaults are the behaviour
 without them; the served settings turn them on (Exact shared steps served, below). Based on pico-dgx-ds4's `0580fe6` by Pico (its kernels and tests; the copy drafting of that commit is not taken).
@@ -342,7 +349,7 @@ without them; the served settings turn them on (Exact shared steps served, below
   alone; the entries below bring it to the plain body's speed).
 
 **Exact shared steps: the shared expert beside the router.** With `DSGB10_WIDE_EXACT` bits 8 and 64, the shared expert's work of a
-step of 17 to 64 rows ran inside the routed up kernel, after the gate and the router. `DSGB10_WIDE_EXACT_SH=1` launches it by
+step of 17 to 96 rows ran inside the routed up kernel, after the gate and the router. `DSGB10_WIDE_EXACT_SH=1` launches it by
 itself on the side stream from `ffn_norm` on, as `DSGB10_WIDE_SH` does for the plain body, and joins it before the down kernel;
 the up kernel then runs the routed experts only. The same kernel code on the same slots, so every output has the same bits. It
 changes nothing when `DSGB10_WIDE_EXACT` is off. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
@@ -466,6 +473,23 @@ expert, gained nothing beyond the controls' spread and are not in the code.
 - Test: `test_kernels wqb2` (wq_b on two tiles equals one tile bit for bit at 2 to 8 rows, with a control), `l2pf_plan_test`
   (the prefetch plan's windows and the draft pass's sites; the setting's values).
 
+**The exact down kernel in three forms.** `k_moe_down_ra`, the exact MoE's down projection, takes a unit's weights in three bulk
+copies (`DSGB10_DOWN_NCH=3`), in one (`1`: the unit's 9 steps, 4,608 contiguous bytes, are one stage), or in three with the up kernel's
+operand forms (`4`). The same units, rows, MMAs and sums: the same bits. [`docs/batching.md`](docs/batching.md#exact-shared-steps)
+- Setting: `DSGB10_DOWN_NCH=3|1|4` (unset: 3; served: 4; any other value stops the start).
+- Measured: the kernel test -13.8 % warm and -11.5 % cold; in serving the down kernel of a 64-row step takes 34.4 ms in place of 35.4
+  (nsys captures of rank 0, 126 steps each), at the up kernel's byte rate; 246 of 246 replies identical.
+- Test: `test_moedown`, the `rg` bit rows of `test_kernels` with a control that must differ.
+
+**Steps of up to 96 rows.** The exact kernels have bodies of 80 and 96 rows beside those of 64 and fewer; the engine's row tiers are
+8, 16, 64 and 96 (the sampler and the mix all-reduce have a 96-row instance, the 64-row one is kept). `DSK_WIDE_ROWS` (96 by default;
+`64` builds the older limit) sets the build's limit and `DSGB10_WIDE` the step's, up to it. [`docs/batching.md`](docs/batching.md#steps-of-up-to-96-rows)
+- Setting: `DSK_WIDE_ROWS=96|64` (build), `DSGB10_WIDE=96` (served; a value above the build's limit is clamped and the start says so).
+- Measured: the kernel gate 0.38 ms a row, 1,868 bit rows ok; a step's body 139.5 / 165.1 / 185.8 ms at 64 / 80 / 96 rows; 16 / 32 users
+  377.3 / 443.7 against 371.4 / 378.1 tok/s with steps of 64 rows (+1.6 / +17.4 %); the limit costs 64 pool chunks (0.17 GiB) a rank.
+  Replies identical (216 of 216), every text equal at 17, 21, 24 and 32 sessions.
+- Test: `test_kernels rg` and `headrg` at 65, 80, 81 and 96 rows, `spec_batch_test`, `wide_test.sh`.
+
 ## Drafting
 
 Every drafted token is checked by the model before it counts, so the output is the model's own. [`docs/batching.md`](docs/batching.md)
@@ -495,6 +519,15 @@ untouched. The settings are checked to be one set on the four Sparks at the star
 - Measured: sampled at temperature 1.0 and top_p 0.95 with the same seeded requests in both runs (`DSGB10_GSAMPLE=2`), the coupling
   against none: one user 80.0 against 80.9 tok/s, 16 users within 0.5 %, drafts accepted per verify step 2.19 against 2.20 (no
   speed difference). The Gumbel-max draws equal their replay on 8,360 of 8,360 rows.
+
+**Deeper drafts for one user and the measured prices.** `DSGB10_DRAFT_MAX=7` lets a request that decodes alone check up to 7 drafts of the
+draft heads, `DSGB10_DRAFT_DYN=4` runs the long block only after a step that accepted at least 4; `DSGB10_DRAFT1=4` drafts a step of 4 or
+more sessions in one pass; the one-user gate's prices (`--spec-cost`) are the measured step's, 16.06, 2.77 and 2.73 ms.
+[`docs/batching.md`](docs/batching.md#the-measured-settings)
+- Setting: `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=4`, `DSGB10_DRAFT1=4`, `--spec-cost 16.06,2.77,2.73` (all served).
+- Measured (seeded, warm): code at one user +3.7 %, chat equal; `DSGB10_DRAFT1=4` +1.8 % at 4 and 5 users; the one-user prices code -0.47 %
+  decode time, chat +0.06 % (the instrument's null 0.15 %); replies identical (54 of 54).
+- Test: `served_test`.
 
 ## Images and video
 
@@ -553,12 +586,18 @@ never unlocked. Needs the external tool `dgx-fan-fleet` (`--fan-tool`).
 **Two looks.** LIGHT, paper and ink (the default: serif headings and large figures, monospace for the rest, thin rules, colour only where it means
 something), and DARK, the earlier board; the switch sits beside SIGN OUT and the browser keeps the choice. LIGHT's fonts (Newsreader, by The Newsreader Project Authors,
 and IBM Plex Mono, by IBM Corp.; SIL Open Font License 1.1) are served by dsfront itself, so the page asks no other site for anything. The switch past
-1M sits in the header beside LOSSY RE-ROUTE.
+1M sits in the header beside LOSSY MoE RE-ROUTE.
 
 **Counts keep their width.** A count of things (tokens generated, Engram rows looked up, conversations saved to the SSD) shows
 0 to 99 as it is, then two decimals with K, M, B or T in thousands, never three digits before the point (100 is 0.10 K), so a
 tile does not grow as its count does; token positions keep their binary K and M (4M is 4,194,304 tokens). The Engram rows were
 shown in binary M before, 4.9 % below the count.
+
+**A degraded PCIe link on a network rail flashes red.** Each Spark's sampler reads the PCIe link of both network rails (lanes and speed, now
+and at most). When a link comes up with fewer lanes or a lower speed than it supports, a red banner flashes under the header
+naming the Spark and the rail, and that rail's cell in NODE HEALTH flashes. Such a link slows generation without any error: one
+rail at x1 instead of x4 sent over a million pause frames and cost 16 users about 8 % of TG (387 against 420 t/s on the same
+texts), while prompt reading did not change. Rebooting that Spark fixed it.
 
 ## Serving and operating
 
@@ -643,15 +682,15 @@ alone; its shared steps run the plain body, where a reply's wording depends on w
   a 64-row step 147.94 ms against the plain body's 148.50 / 148.86; 357 to 358 tok/s, the plain body 351 to 362.
 - Test: `served_test` (the six among the served variables).
 
-**The lossy expert re-route, switched while serving.** pico-dgx-ds4's batch-aware re-route (`DSGB10_OEA`, lossy: in a shared step
+**The lossy MoE re-route, switched while serving.** pico-dgx-ds4's batch-aware re-route (`DSGB10_OEA`, lossy: in a shared step
 each row keeps its top 4 experts and takes its other 2 from those the step already reads, so a reply depends on who shares its
 steps) was read once at start and recorded into the step graphs. Its setting now lives in device memory and the kernels read it
 when a step runs (`moe_routed` for 9 to 16 rows, `router_topk_oea` for the wide steps, which both wide bodies now launch: off, it
 computes `router_topk`'s selection row by row with the same `router_row`), so one set of graphs serves both. The dashboard's
-LOSSY RE-ROUTE switch in the header asks for it; the engine applies it after the step that is running (the run pauses for it as for any
+LOSSY MoE RE-ROUTE switch in the header asks for it; the engine applies it after the step that is running (the run pauses for it as for any
 setting, one command goes to every rank, and the run's requests go on in the new mode) and shows "Applying" until then. The context past 1M became the MAX CONTEXT tile's "Allow 4M context" box (since moved to the header as ALLOW 4M CONTEXT). Off as
 served.
-[`docs/batching.md`](docs/batching.md#the-lossy-expert-re-route)
+[`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route)
 - Setting: `CONFIG` `lossy` (the 16th field; the front-end now sends 16, fields 10 to 14 as -1); `STATS` `lossy` and `lossy_want`
   (fields 100 and 101); `DSGB10_OEA` / `DSGB10_WIDE_OEA` at start as before.
 - Measured on four GB10 (the same binary as served, clean boots): with it on, 16 users 420.0 t/s against 370.9 exact (+13.2 %),
@@ -693,6 +732,38 @@ front-end.
 **The network, reproducible.** The switch's configuration (RoCE with flow control on one priority) and each Spark's flow control at
 boot. [`NETWORK.md`](NETWORK.md)
 - Measured: three Sparks sending to one at line rate, engine stopped: 0 drops, 0 retransmissions.
+
+**Turns by one wait bound.** When more requests decode than a step holds, the request longest without a token decodes first (of equals, the
+one that waited more recently), a turn ends on the clock when the request longest without a token would pass the bound, a seat freed
+inside a run is refilled when that pays, and a pause keeps the tokens of the step already queued. An entry that ends by its length in a
+run's last step is finished at once. [`docs/batching.md`](docs/batching.md#turns)
+- Setting: `--wait-bound-ms N` (2,000; 0: no turns; otherwise 100 or more); `--slice N` is a test control that runs the older rule.
+- Measured: 24 users 357 against 322 tok/s, the longest gap 2.16 against 5.73 s; with the margin rule and up to 16 sessions a step the longest gap 1.996 s at 32 users,
+  1.936 s at 24 and 1.923 s at 24 copies of one prompt, none past the bound; 17 `serve: BUG` finishes of the older rule, none now; replies
+  equal (387 of 387).
+- Test: `turns_test` (rows that fail on the older rule), `turns_gap_test.py`.
+
+**Every session in the step.** A step takes up to 32 entries (`ops::kMaxSess`, 32): the control word is 64 bits (the cancel bit of entry k
+at 32 + k), the draft pass has a body for 1 to 32 entries, the gather block is sized from the row limit, and each Engram row is laid out
+for the body that runs the step, so a step of 17 to 31 entries that is not a bucket's count reads its cells where they lie. [`docs/batching.md`](docs/batching.md#every-session-in-the-step)
+- Measured (seeded): 16 / 24 / 32 users 371.1 / 386.9 / 382.0 tok/s against 371.4 / 378.8 / 378.1 with 16 entries; texts equal alone and
+  together at 17, 21, 24 and 32 sessions; replies identical (216 of 216).
+- Test: `ctl_word_test`, `spec_batch_test`, `sessions_gpu.sh`, `batch_matrix.py` at 17, 21, 24 and 32 sessions.
+
+**The measured settings served.** `DSGB10_WIDE_S=3` (a step of 3 or more sessions may take the wide rows), `DSGB10_WIDE_COST=15.5,3.33,57,1.1`,
+`DSGB10_WIDE=96`, `DSGB10_DOWN_NCH=4`, `DSGB10_DRAFT1=4`, `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=4` and `--spec-cost
+16.06,2.77,2.73` are the served defaults. [`docs/batching.md`](docs/batching.md#the-measured-settings)
+- Measured (seeded, warm): `DSGB10_WIDE_S=3` 5 users +8.6 %, exact; with `DSGB10_WIDE_COST` 4 / 5 / 6 users +7.0 / +16.8 / +4.4 %; the
+  entries above give the others.
+- Test: `served_test` (29 served variables).
+
+**Seeded bench texts.** `tools/bench/bench.py` draws every request's prefix from a generator seeded by `BENCH_SEED`, so two runs or two
+builds send the same prompts; `BENCH_DUMP=FILE` appends a line a request (seed, index, the hash of the reply text, first token, longest gap,
+end), which shows two builds decoding the same texts. It holds 32 chat and 32 code prompts, so up to 32 users each have a prompt of
+their own (`chat N`, `distinct N`; more is refused), and with several users it prints the TG: the tokens that arrive while every user
+is generating (from the last user's first token to the first user's last), over that time. `BENCH_LONG=1` asks each chat prompt for about
+1,500 words, so chat replies run 1-2K tokens as the code prompts' do as they are.
+- Setting: `BENCH_SEED=N`, `BENCH_DUMP=FILE`, `BENCH_LONG=1`, `BENCH_MAX_TOKENS=N` (the bench's environment).
 
 ## Fixes
 

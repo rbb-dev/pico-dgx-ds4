@@ -60,7 +60,7 @@ engine's batch logits depend on that grouping (as for the row budget and the wid
 differed from the run without the switches in 9 of 10 cases and were equal in 10 of 10 at 5 sessions, while the same build
 run twice gave the same responses (all but one 8-token greeting). These measurements are of the engine without the exact shared
 steps. With them, as served, a row has the same bits in a step of any size, so the grouping no longer changes a response
-([Exact shared steps](#exact-shared-steps): 16 sessions' texts equal alone and together, 48 of 48).
+([Exact shared steps](#exact-shared-steps): 16 sessions' texts equal alone and together, 48 of 48, and 17, 24 and 32 sessions' with the served defaults).
 
 ## Sampled requests: the Gumbel path and coupled drafts
 
@@ -186,7 +186,7 @@ position for the mirror and 16 for a table at its full size (a unit of 1M positi
 
 ## Wide steps: three switches
 
-Three switches for steps of 17 to 64 rows (`R > kDecodeRows`), each off unless set, every one giving the same bits as the step
+Three switches for steps of 17 to 96 rows (`R > kDecodeRows`), each off unless set (served: on), every one giving the same bits as the step
 without it; they are read when the engine starts, so every Spark needs the same settings. Based on pico-dgx-ds4's a40eeb8 and
 f2bafa4 by Pico. Each prints one line at its first use (`wide steps: ...`) so a log shows it was in force.
 
@@ -209,8 +209,78 @@ Tests (GPU rows): `kernels/tests/test_kernels.cu headrg` (the prenormalised head
 normalises in every CTA and against calls of 16 rows, bit for bit, 17 to 64 rows, coded and plain);
 `model/tests/coll_tests.cu wide` on the four Sparks (`ops::allreduce_hc_bulk`, modes 1 and 2, against `ops::allreduce_hc` at 17,
 32 and 64 rows); `engine/server/tests/wide_test.sh` (the teacher-forced batch mode at 18, 32 and 64 rows with each switch and all
-three: the samples hashes against the run with none, and each run's median step time); all run on the four Sparks and pass. Speed: 16
-users 6.0 % faster, 32 users 4.9 %, 2 to 5 users unchanged.
+three: the samples hashes against the run with none, and each run's median step time); all run on the four Sparks and pass. Speed,
+measured on the build with steps of 64 rows: 16 users 6.0 % faster, 32 users 4.9 %, 2 to 5 users unchanged.
+
+## Steps of up to 96 rows
+
+`DSK_WIDE_ROWS=96` (the build's default; 64 builds the older limit) makes `model::kMaxRows` and the kernels' widest row-group call 96
+rows: the exact kernels have bodies of 80 and 96 rows beside those of 64 and fewer, the engine's row tiers are 8, 16, 64 and 96
+(`ops::row_budget`: the sampler and the mix all-reduce have a 96-row instance, and the 64-row one is kept), and
+`DSGB10_WIDE` may be set up to 96 (served: 96; a value above the build's limit is clamped and the start says so). The start line
+"row limit 96 (DSGB10_WIDE)" says which is in force. The limit costs 64 pool chunks (0.17 GiB) on every rank.
+
+Measured: the kernel gate 0.38 ms a row, 1,868 bit rows ok (`test_kernels rg` and `headrg` at 65, 80, 81 and 96 rows); a step's body
+takes 139.5 / 165.1 / 185.8 ms at 64 / 80 / 96 rows; 16 / 32 users 377.3 / 443.7 t/s against 371.4 / 378.1 t/s with steps of 64
+rows (+1.6 / +17.4 %); every text equal at 17, 21, 24 and 32 sessions. The draft tap's piece in a prompt's path stays 64 rows
+(`kFeatPiece`).
+
+Tests: `test_kernels` `rg` and `headrg`, `spec_batch_test`, `wide_test.sh`.
+
+## Every session in the step
+
+A step takes up to 32 decoding sessions (`ops::kMaxSess`). The step's control word is 64 bits, the
+cancel bit of entry k at bit 32 + k; the draft pass has a body for every entry count from 1 to 32; the gather block is sized from
+the row limit. A step of 17 to 96 rows that is not a bucket's size runs the next bucket's body (20, 24, 28, 32, 40, 48, 56, 64, 80 or 96 rows), and
+each row's Engram lookup is laid out for the body that runs the step: `launch_spec_batch` passes `ops::spec_body_rows(R)` to
+`engram_rows`, its pad rows repeat the last row's token, a given step whose body holds fewer rows than the step stops the engine, and
+every caller of `engram_rows` and `engram_prepare` names the rows of the body it serves.
+
+Measured (seeded, warm, three runs, medians): 16 / 24 / 32 users 371.1 / 386.9 / 382.0 t/s against 371.4 / 378.8 / 378.1 t/s with
+16 entries; texts equal alone and together at 17, 21, 24 and 32 sessions, replies identical to those of 16 entries (216 of 216).
+
+Tests: `ctl_word_test`, `spec_batch_test`, `sessions_gpu.sh`, `batch_matrix.py` at 17, 21, 24 and 32 sessions.
+
+## Turns
+
+When more requests decode than a step holds, or requests of different window factors decode (a factor's rows cannot share a step),
+the decoders take turns by one rule (`server/turns.h`):
+
+- **Order.** The request longest without a token decodes first; of equals, the one that waited more recently goes first, then the
+  lower request id. A request just prefilled goes by the same order, so in a burst the earliest arrivals decode first.
+- **Length.** A turn ends on the clock. After every step rank 0 holds L, the time between the run's last two steps, and F, the
+  measured time of a run's first step; the run pauses when `age + 3 L + F + m` reaches the bound `--wait-bound-ms` (2,000), with
+  `age` the time the request longest without a token has waited: one step until the next check, two for the pause to land, F for
+  the waiter's first token, and m the margin: the largest amount by which the last 8 turns' measured gaps passed their forecast
+  (one step until 8 turns are measured). The step count in the command is a plan from the last measured step of the run that ended.
+- **Seats.** A seat that frees inside a run (a request that ended) is refilled when that pays, and a pause keeps the tokens of the
+  step already queued. An entry that ends by its length in a run's last step is finished at once, its history ending before its
+  last token, which is what its DONE reports.
+- **Bound.** `--wait-bound-ms` is the longest a request goes without a token while others decode (0: no turns; otherwise 100 or
+  more). `--slice N` is a test control that runs the older rule exactly: turns of N tokens, a request out of its prompt first, 0 for
+  no turns.
+
+Measured: 24 users 357 against 322 t/s and a longest gap of 2.16 against 5.73 s (steps of 16 entries); the longest gap with the margin
+rule, with up to 16 sessions a step, 1.996 s at 32 users, 1.936 s at 24 users and 1.923 s at 24 copies of one prompt, none past the bound; with every session in the step, the steady-state gap is 0.14 s at 24 users and 0.26 s at 32; no `serve: BUG` line
+(17 on the older rule); every text equal alone and together at 24 and 32 sessions.
+
+Tests: `turns_test` (rows that fail on the older rule), `turns_gap_test.py`.
+
+## The measured settings
+
+The served defaults of the settings above, each with its measurement (seeded, warm, three runs, the medians):
+
+| setting | served | measured |
+|---|---|---|
+| `DSGB10_WIDE_S` | 3 | a step of 3 or more sessions may take the wide rows; 5 users +8.6 %, exact (0 of 200 positions differ) |
+| `DSGB10_WIDE_COST` | 15.5,3.33,57,1.1 | the gate's price of a step in ms, fitted on measured step times; with `DSGB10_WIDE_S` 3: 4 / 5 / 6 users +7.0 / +16.8 / +4.4 % |
+| `DSGB10_DRAFT1` | 4 | a step of 4 or more sessions drafts in one pass; 4 / 5 users +1.8 % |
+| `DSGB10_DRAFT_MAX`, `DSGB10_DRAFT_DYN` | 7, 4 | one user checks up to 7 drafts, the long block only after a step that accepted at least 4; code +3.7 % |
+| `DSGB10_DOWN_NCH` | 4 | the down kernel's form: -1.0 ms of a 64-row step |
+| `DSGB10_WIDE` | 96 | steps of up to 96 rows: 32 users +17.4 % |
+| `--spec-cost` | 16.06,2.77,2.73 | the one-user gate's prices from the measured step: code -0.47 % decode time, chat equal |
+
+Together on the served build 16 / 24 / 32 users generate 418.7 / 484.6 / 480.7 t/s of code (TG: the tokens generated while every user generates, replies of 1-2K tokens). Tests: `served_test` (29 served variables).
 
 ## Long copy steps
 
@@ -249,8 +319,8 @@ Sparks and pass. Speed: rewrites of 1K, 4K and 8K tokens 47 %, 41 % and 37 % sho
 
 ## Exact shared steps
 
-A request alone steps 1 to 8 rows at a time. Beside others it rides steps of 9 to 64 rows, where a row's values are added in
-other orders (the RMSNorm launches' thread count, the 16-row kernels, and for 17 to 64 rows the prefill GEMMs and `moe_prefill`),
+A request alone steps 1 to 8 rows at a time. Beside others it rides steps of 9 to 96 rows, where a row's values are added in
+other orders (the RMSNorm launches' thread count, the 16-row kernels, and for 17 to 96 rows the prefill GEMMs and `moe_prefill`),
 so a greedy or seeded request got other bits than it gets alone. Six settings (and `DSK_MOE_UPF`, the operand form of the exact
 MoE's up kernel) make a row of a shared step compute with the arithmetic of the 1 to 8-row kernels. The engine's own default for
 each is the behaviour without it (the step graphs are then the same ones, node for node: every branch is guarded by the setting
@@ -261,10 +331,10 @@ Spark needs the same settings. Based on pico-dgx-ds4's `0580fe6` by Pico, which 
 request alone (`DSGB10_EXACT_SOLO`).
 
 - `DSGB10_NORM_EXACT=1`: the three separate RMSNorm launches of a layer (attention input, query, FFN input) of a step of 9 to 16
-  rows, and of 17 to 64 rows when `DSGB10_WIDE_EXACT` is set, use the thread count of the fused kernels of a step of at most 8
+  rows, and of 17 to 96 rows when `DSGB10_WIDE_EXACT` is set, use the thread count of the fused kernels of a step of at most 8
   rows (`32 * wn * wk` of their `GemvCfg`) in place of D / 8. A row's squares then add in the same order. With a `DSGB10_OEA`
   set, a step of one session's rows is not re-routed whenever any exact setting is on.
-- `DSGB10_WIDE_EXACT=bits` (0 to 95, bit 32 unused): the families of a 17 to 64-row step that run through the decode kernels'
+- `DSGB10_WIDE_EXACT=bits` (0 to 95, bit 32 unused): the families of a 17 to 96-row step that run through the decode kernels'
   sums: 1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the router gate, 8 the MoE, 16 the Engram's GEMV. Without bit 64 each family runs
   the decode kernel in groups of 16 rows (the weights are read once per group). With bit 64 the row-group kernels
   (`gemv_fp8_rows`, `gemv_woa_rows`, `gemv_bf16_rows`, `moe_rows`) read each weight once for all the rows and give each row the
@@ -286,11 +356,22 @@ request alone (`DSGB10_EXACT_SOLO`).
   bits. A block is 4 warps for wq_a + wkv and 16 for the others. The GEMV follows its tile kernel by PDL, so it reads the tile with
   `ld.global.ca` (`__ldca`), never `ld.global.nc` (`__ldg`): ptxas may schedule an `.nc` load above `griddepcontrol.wait`, and with
   `__ldg` it did, for the first step's scales, which were then now and then the previous call's. `tools/sass_pdl_check.py` checks
-  every kernel of a build for that (below).
+  every kernel of a build for that (below). `2` takes each site in the step's row range where the slice-serial kernel is faster
+  (`rs_runs` in `model/exact_rule.h`, from the kernel test's timings on the 96-row build, ms a layer, row-group / slice-serial:
+  wq_a + wkv 0.013 / 0.023 at 17 rows, 0.023 / 0.028 at 48, 0.045 / 0.049 at 80, 0.050 / 0.049 at 96; the indexer's wq_b 0.065 /
+  0.068 at 17, 0.074 / 0.069 at 48; wo_b 0.095 / 0.052 at 64): wq_a + wkv runs the slice-serial kernel above 80 rows, the indexer's
+  wq_b above 32, wq_b alone, wo_b and the Engram's GEMV at every size; the other sizes run the row-group kernel. `1` takes the
+  slice-serial kernel at every site and size. Both forms give the same bits; in serving they measure equal (4, 5, 6 and 8 users
+  227.3 to 228.5, 256.1 to 256.7, 277.0 to 276.7 and 306.4 to 307.6 t/s, replies identical, 69 of 69).
 - `DSK_MOE_DOWN=0|1` (unset: 0; served: 1): with bits 8 and 64, `moe_rows`' down kernel is `k_moe_down_ra` in place of `k_moe_down_rg`:
   the same units, rows, MMAs and sums (the same bits), with a tile's work in one warp (no fold, no block barrier: each warp adds its
   units' bf16-rounded outputs into its own fp32 sums in shared memory in the fold's order) and a unit's weights brought into shared
   memory by bulk asynchronous copies (`cp.async.bulk`, a ring of three stages a warp, an mbarrier a stage), two blocks an SM.
+- `DSGB10_DOWN_NCH=3|1|4` (unset: 3; served: 4): how `k_moe_down_ra` brings a unit's weights to shared memory. `3` takes them in three
+  bulk copies, `1` in one (a unit's 9 steps, 4,608 contiguous bytes, are one stage), `4` in three with the operand forms of
+  `k_moe_up_rg`'s form 3. The same units, rows, MMAs and sums: the same bits. Any other value stops the start. Measured: the kernel
+  test -13.8 % warm and -11.5 % cold; in serving a 64-row step's down kernel takes 34.4 ms instead of 35.4 (nsys captures of
+  rank 0, 126 steps each), at the up kernel's byte rate; 246 of 246 replies identical.
 - `DSK_MOE_UPF=0..3` (unset: 3): how `k_moe_up_rg` brings a routed task's operands to its MMAs. Form 0 expands each 32-bit word
   of e2m1 weights as two 16-bit halves (`e2m1x4_expand` of `word & 0xFFFF` and `word >> 16`) and shifts and masks each scale
   byte out; 1 expands the word at once (`e2m1x8_split`: two masked shifts and two byte permutes, six instructions for twelve);
@@ -322,16 +403,17 @@ again equal alone and together (48 of 48).
 The served settings (`server/served.h`) turn all six on, so a serve start is exact; each turns off with `0`, and the other
 modes take them only with `--served`.
 
-## The lossy expert re-route
+## The lossy MoE re-route
 
 pico-dgx-ds4's batch-aware re-route (`DSGB10_OEA=K0,KP,MINROWS`, the value pico-dgx-ds4 serves is `4,12,9`; `DSGB10_WIDE_OEA=K0,KP` for the
-wide steps' pair, by default `DSGB10_OEA`'s) is lossy, and these served settings leave it off. In a step of at least MINROWS rows
+wide steps' pair, by default `DSGB10_OEA`'s) is lossy, and these served settings leave it off: it is not recommended, because a reply's text then depends on
+which other requests share its steps. In a step of at least MINROWS rows
 that holds two or more sessions, each row keeps its own top K0 experts and takes its other 6 - K0 from the experts the step
 already reads (the union of every row's top K0) among its own top KP: the step reads fewer experts' weights, so it is shorter,
 and a row's reply then depends on which other requests share its steps. A step of one session's rows is never re-routed while
 any exact setting is on (one user is unchanged), and a step of fewer than MINROWS rows never is.
 
-It is set at start by those variables, or switched while the engine serves by the dashboard's LOSSY RE-ROUTE (`CONFIG` `lossy`,
+It is set at start by those variables, or switched while the engine serves by the dashboard's LOSSY MoE RE-ROUTE (`CONFIG` `lossy`,
 [protocol.md](protocol.md)): a decoding run pauses after the step it is on, as it does for any waiting setting, one command switches
 every rank together (`kStLossy`) and the run's requests go on in the next run, so no step mixes the two and no restart is needed;
 a reply in flight then has its tokens before the switch in the old mode and those after it in the new one. The kernels read the setting
@@ -341,9 +423,12 @@ row with the same `router_row`, so the bits are those of an engine without it. "
 else `4,12,9`. `STATS` shows what is in force and what was asked for; the dashboard shows "Applying"
 while they differ.
 
-Measured on four GB10, the same binary as served, each from a clean boot (16 users of different prompts and 32 users, the
-median of 3 runs; 16 users with copies of 3 prompts): 16 users 370.9 t/s exact, 420.0 re-routed (+13.2 %); copies 420.2,
-493.9 (+17.5 %); 32 users 347.0, 401.0 (+15.6 %). pico-dgx-ds4 measured its quality eval at 71/72 with it against 71/73 of 75.
+Measured on four GB10, the same binary as served, each from a clean boot, on the build with steps of 64 rows (16 users of
+different prompts and 32 users, the median of 3 runs; 16 users with copies of 3 prompts): 16 users 370.9 t/s exact, 420.0
+re-routed (+13.2 %); copies 420.2, 493.9 (+17.5 %); 32 users 347.0, 401.0 (+15.6 %). On the build documented here (TG: the tokens generated while every user
+generates, replies of 1-2K tokens, a different code prompt each): 16 users 418.7 exact, 494.2 re-routed; copies 457.9, 548.6;
+32 users 480.7, 563.7; chat at 16 / 32 users 276.4 / 363.3 exact, 319.4 / 417.4 re-routed. pico-dgx-ds4 measured its quality
+eval at 71/72 with it against 71/73 of 75.
 
 Tests: `test_kernels "" oea` (one captured graph of `router_topk_oea` at 17, 32 and 64 rows: off gives `router_topk`'s picks and
 weights bit for bit, on re-routes a step of two sessions (a control: it must differ) and leaves a step of one session as it was,

@@ -6,9 +6,9 @@ CACHE, LENT OUT, SSD CACHE and CACHE HITS ([below](#the-tiles-and-the-cache-char
 in flight) sits beside the DECODE and PREFILL charts of the last 15 minutes and the CACHE chart; NODE HEALTH is a table, one row a Spark;
 ENGINE SETTINGS (interleaved prefill's settings, [interleave.md](interleave.md), and the SSD tier's size and
 expiry, which it can change) sits beside COOLING AND CLOCK, there with `--fan-tool`: the fan profile and GPU clock limit of the Sparks, which it
-can change ([below](#the-fans)). The header shows the decode and prefill rates, the LOSSY RE-ROUTE switch (the expert re-route,
-which is lossy: faster with several users, a reply then depends on who shares its steps; it applies after the step that is running, a reply in
-flight going on in the new mode, and "Applying" shows under it until then, [batching.md](batching.md#the-lossy-expert-re-route)), beside it the
+can change ([below](#the-fans)). The header shows the decode and prefill rates, the LOSSY MoE RE-ROUTE switch (the lossy MoE re-route,
+not recommended: faster with several users, a reply then depends on who shares its steps; it applies after the step that is running, a reply in
+flight going on in the new mode, and "Applying" shows under it until then, [batching.md](batching.md#the-lossy-moe-re-route)), beside it the
 ALLOW 4M CONTEXT switch (its label names the window the engine started with, so it may read ALLOW 2M CONTEXT; `status.engine.max_context`: whether a conversation may
 grow past 1,048,576 tokens; MAX CONTEXT shows the window that follows), and the served models. The served names: `{name}`
 runs on the plain weights path and `{name}-ablit` on the abliterated one, by name only
@@ -43,7 +43,7 @@ and polls no sampler.
 | `GET series?name=cache&seconds=1800&step=10` | the CACHE chart's buckets: `{points, step_s, last_ms, before}`, a point per bucket holding the prompt tokens that arrived in it split into memory, SSD and computed, the SSD pieces read and the time requests waited, and `before` the buckets ahead of the first point, so the first running rate has its whole window |
 | `GET ledger` | `{ranks: [{rank, device_bytes}], entries: [{rank, feature_id: weights\|store\|work, device_bytes}]}` |
 | `GET settings` | `{on, whole_rows, push_rows, gap_ms, share, burst_max_ms, reading, queued, ssd_gib, keep_days, extend, engram_mib, lossy, lossy_pending}`: the settings the engine runs and its long prompts being processed and waiting (from `STATS`); null before the first `STATS` or from an engine without interleaved prefill |
-| `POST settings` | a JSON object of the settings to change, e.g. `{"share": 60}`: `on` (true or false), `share` (10 to 90), `gap_ms` (100 to 60,000), `burst_max_ms` (50 to 60,000), `whole_rows` (8,192 to the context; the engine also ignores one below its `--prefill-rows`), `push_rows` (0 to the context), `ssd_gib` (1 to 131,071; the engine takes at most its disk tier's size at its start), `keep_days` (1 to 3,650), `extend` (true or false: whether a conversation may grow past 1,048,576 tokens, read again at 1M and 2M), `engram_mib` (0 to 131,072: the Engram row cache's size in MiB, the display reservation's included; the engine clamps it to its `--engram-cache-max-mib`, applies it at a run boundary and cuts a size the pool cannot lend; the page offers 2,032, 4,096 and 6,912), `lossy` (true or false: the expert re-route, applied after the step that is running; `GET settings`' `lossy_pending` is true until then, [batching.md](batching.md#the-lossy-expert-re-route)). Anything else, an empty object, or a value out of range is refused with 400 and nothing is sent; else one `CONFIG` frame goes to the engine and the answer is `{sent: ...}`; `GET settings` shows the change within a second. The body goes as `Content-Type: application/json`; any other type is 415, so a page on another site cannot send a change |
+| `POST settings` | a JSON object of the settings to change, e.g. `{"share": 60}`: `on` (true or false), `share` (10 to 90), `gap_ms` (100 to 60,000), `burst_max_ms` (50 to 60,000), `whole_rows` (8,192 to the context; the engine also ignores one below its `--prefill-rows`), `push_rows` (0 to the context), `ssd_gib` (1 to 131,071; the engine takes at most its disk tier's size at its start), `keep_days` (1 to 3,650), `extend` (true or false: whether a conversation may grow past 1,048,576 tokens, read again at 1M and 2M), `engram_mib` (0 to 131,072: the Engram row cache's size in MiB, the display reservation's included; the engine clamps it to its `--engram-cache-max-mib`, applies it at a run boundary and cuts a size the pool cannot lend; the page offers 2,032, 4,096 and 6,912), `lossy` (true or false: the lossy MoE re-route, not recommended, applied after the step that is running; `GET settings`' `lossy_pending` is true until then, [batching.md](batching.md#the-lossy-moe-re-route)). Anything else, an empty object, or a value out of range is refused with 400 and nothing is sent; else one `CONFIG` frame goes to the engine and the answer is `{sent: ...}`; `GET settings` shows the change within a second. The body goes as `Content-Type: application/json`; any other type is 415, so a page on another site cannot send a change |
 | `GET fans` | `{at_ms, tool, profiles: [{id, label, group}], wanted, mixed, clocks, clock, clock_mixed, pinned, nodes: [{rank, host, ok, stale, fallback, profile, requested, profile_error, state, floor_rpm, hottest_c, rpm: [fan1, fan2], guard, gpu_clock: {limit, at, ok, error} \| null, age_s, error}]}`: what each Spark's fan daemon reports, through the fan tool. `wanted` is the profile all four Sparks are asked for (null when they differ), `mixed` is true when the daemons run different profiles, `clocks` are the GPU clock limits on offer, `clock` is the limit all reachable Sparks recorded (null when they differ; `clock_mixed` says so), `pinned` is the reason a timing window holds the fans (null when free). A node is `stale` when its reading is older than 10 s or came from the kernel because the daemon is not answering. Without `--fan-tool`: `{tool: false, profiles: [], nodes: []}`. 502 when the tool fails |
 | `POST fans` | exactly one key: `{"profile": "<id>"}` with an id of `profiles` (`stock`, `medium`, `performance` (the page's default), `max`, `hold-4500`, `hold-6300`, `hold-9000`), or `{"gpu_clock": "<MHz>"}` with a string of `clocks` (`2400`, `2200`, `2000`, `1800`; never `unlocked`, a number, or any other value); two keys, any other key or a name outside the lists is 400 with the lists. 200 `{sent: {profile} or {gpu_clock}, nodes: [{rank, ok, error}]}` when at least one Spark took it (a Spark that did not is named), 409 when the fans are pinned (the reason in the message), 502 when no Spark took it or the tool failed, 503 without `--fan-tool`. The key and the Host check are the same as every route's, the JSON content type as for `POST settings` |
 
@@ -83,7 +83,7 @@ and polls no sampler.
   that did not end in an error, newest first; `ttft_s = (queue_us + prefill_us) / 1e6` from `DONE`.
 - Series: 90 buckets of 10 s with the mean and peak of the once-a-second readings; `step` is rounded to a
   multiple of 10 s; a point with no reading is null; `last_ms` is the end of the newest bucket.
-- `status.interleave`: the same object as `GET settings`, with `ssd_gib` (the disk tier's current size), `keep_days`, `extend` (true or false), `engram_mib` (the Engram cache's size now), `lossy` (the re-route asked for) and `lossy_pending` (true while it waits to be applied) (the ENGINE SETTINGS box, and the header's two switches read it with the status).
+- `status.interleave`: the same object as `GET settings`, with `ssd_gib` (the disk tier's current size), `keep_days`, `extend` (true or false), `engram_mib` (the Engram cache's size now), `lossy` (the lossy MoE re-route asked for) and `lossy_pending` (true while it waits to be applied) (the ENGINE SETTINGS box, and the header's two switches read it with the status).
 - `status.engram` (null from an engine that sends no Engram fields): `{cache_bytes, size_mib, groups, pending_mib (the size a change under way goes to, 0 none), lookups, hits, hit_rate_1m (hits over lookups in the last 60 s of STATS, null without lookups), evictions, lend_ok, lend_failed, owed_groups, huge_pct}`; `status.sessions.pool.image_numbers` is the chunks the running requests' images hold. The ENGRAM CACHE tile of the ENGINE strip reads them.
 - `status.node_health`: `{ranks: [sample + {rank, age_ms, at_ms}], zone_names}`, one entry per `--node-stats`
   address in order; a rank whose sampler has not answered is `{rank, age_ms: null, at_ms: null}`. `age_ms` is the
@@ -135,13 +135,24 @@ in all); the sampler closes the connection. The default port for the engine's sa
  "nvme": {"temp_c": C, "wear_pct": P, "root_free_bytes": N, "root_total_bytes": N, "available_spare_pct": P,
           "spare_threshold_pct": P, "media_errors": N, "critical_warning": N, "data_units_written": N,
           "data_unit_bytes": N, "power_on_hours": N, "unsafe_shutdowns": N},
- "rails": [{"rx_bytes": N, "tx_bytes": N, "errors": N, "discards": N}, {...}],
+ "rails": [{"rx_bytes": N, "tx_bytes": N, "errors": N, "discards": N, "pci": "0000:01:00.0",
+            "pcie_width": N, "pcie_max_width": N, "pcie_gts": X, "pcie_max_gts": X}, {...}],
  "memory": {"device_bytes": N, "weights_bytes": N, "work_bytes": N, "kv_bytes": N}}
 ```
 
 `rails` are the two RoCE port functions in order (the page shows bits per second from the change in the
-byte counters between samples). A value the host does not give may be null or 0. `dsfront mock-node-stats
---port P --rank R` serves a moving sample for tests.
+byte counters between samples). Each carries the PCIe link of its function from `/sys/class/infiniband/<device>/device`:
+its address, its lanes now and at most (`current_link_width`, `max_link_width`) and its speed now and at most in GT/s
+(`current_link_speed`, `max_link_speed`). A value the host does not give may be null or 0. `dsfront mock-node-stats
+--port P --rank R` serves a moving sample for tests (`DSFRONT_MOCK_NARROW_LINK=1`: rank 0's rail A at x1 of x4).
+
+**A degraded PCIe link on a network rail.** At a boot, a ConnectX-7 card's PCIe link sometimes comes up with fewer lanes or a lower speed
+than it supports (seen here: x1 and x2 instead of x4). The card then cannot keep up with the traffic it receives: it sends
+pause frames to hold the senders back, every decode step waits on it, and generation gets slower while prompt reading barely
+changes. No error counter moves. When a rail of any Spark reports fewer lanes or a lower speed than its maximum, the page shows
+a flashing red banner under the header, one line per degraded link (`⚠ Spark 1 rail A: PCIe link degraded (x1 of x4). Reboot
+Spark 1.`), and that rail's cell in NODE HEALTH flashes red. A reboot of that Spark retrains the link; it cannot be retrained
+from software on these systems.
 
 ## The fans
 

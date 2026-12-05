@@ -5,6 +5,10 @@ dashboard and sign-in, images and clips, the abliterated model name, kept sessio
 run as the same login on all four Sparks, from this repository's `ds41f-4xgx10-switchless` folder on rank 0 unless a step says
 otherwise (`../deploy` and `../tools/bench` are the repository root's). [operations.md](operations.md) says how to run it afterwards.
 
+**`deploy/setup.sh` does every section below, in order**, from the facts in `deploy/setup.conf` ([README, Install](../README.md#install));
+the only thing done before it is the checkpoint's download. This page explains what each step does and why, for reading or for
+doing one step by hand; `deploy/setup.sh STEP` runs one step again.
+
 Contents: [1 What you need](#1-what-you-need), [2 The network](#2-the-network), [3 The checkpoint](#3-the-checkpoint),
 [4 Build and install](#4-build-and-install), [5 The files each Spark needs](#5-the-files-each-spark-needs), [6 The settings](#6-the-settings),
 [7 Sudo, the services and the ring check](#7-sudo-the-services-and-the-ring-check), [8 The media worker](#8-the-media-worker),
@@ -103,8 +107,10 @@ The first start copies the engine binary, `fleet.conf`, `cfmlp_cml.bin` and `abl
 
 ## 5. The files each Spark needs
 
-Everything is cut on rank 0 and copied out. Copy over the fabric (the rail A address of each Spark) with `rsync -a` or `scp`; a copy over
-the LAN is slow (check the fabric's rate first: [NETWORK.md, section 6](../NETWORK.md#6-checking-it)). Use these variables:
+Everything is cut on rank 0 and copied out over the fabric: `deploy/fabric-xfer` sends the workers their files over RDMA on
+both rails, each file read once and every chunk checked on arrival (`setup.sh` uses it; about 1.5 minutes for the three
+workers' 128 GB each). `rsync -a` or `scp` to a rail address works too, slower (one encrypted stream); a copy over the LAN
+is slower still (check the fabric's rate first: [NETWORK.md, section 6](../NETWORK.md#6-checking-it)). Use these variables:
 `B=engine/build CKPT=~/dsgb10/model OUT=~/dsgb10/cut` and make `$OUT` on a disk with room.
 
 | File | Made by | Where | Placed by |
@@ -301,8 +307,12 @@ curl -s -H "Authorization: Bearer $K" -H 'Content-Type: application/json' http:/
   SIGN OUT. The tiles move under load; NODE HEALTH has a row for each Spark. `frontend/tools/dashboard_smoke.py` checks the routes without an
   engine ([dashboard.md](dashboard.md)).
 - **Speed:** `DSGB10_KEY_FILE=~/dsgb10/api-key python3 ../tools/bench/bench.py http://127.0.0.1:8000/v1/chat/completions c1 9` (one user)
-  and `... distinct 16` (16 users, different prompts), with the dashboard open, as the README's numbers were measured. The README's
-  one-user figures are medians of 27 requests of each kind after a clean boot of all four Sparks; 9 is a quicker check.
+  and `... distinct 16` / `... chat 16` / `... copies 16` (16 users: different code prompts, different chat prompts, 3 code prompts
+  repeated), with the dashboard open, as the README's numbers were measured (with `BENCH_LONG=1 BENCH_MAX_TOKENS=2048`: replies of
+  1-2K tokens; with several users the TG line counts only the tokens generated while every user generates). The README's
+  one-user figures are medians of 27 requests of each kind after a clean boot of all four Sparks; 9 is a quicker check. With
+  `BENCH_SEED=N` set every run sends the same prompts (`BENCH_DUMP=FILE` records each reply's hash, to show two builds decoding the
+  same texts); the README's figures run each test once to warm, then measure it.
 - **Correctness:** `python3 engine/server/tests/serve_test.py --ced --socket ~/dsgb10/run/engine.sock --tokens <tokens.npy>` against the running
   engine, with `<tokens.npy>` made as [`golden/README.md`](../ds41f-4xgx10-switchless/golden/README.md) describes. The reference hashes (`golden/refhash.sh`, engine
   stopped) need the golden data of that page, which the repository does not ship. The reference hashes in pico-dgx-ds4's engine README

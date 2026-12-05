@@ -1,0 +1,2 @@
+distinct 16 users: 433.0 tok/s total  (26069 tokens in 60.2 s)
+distinct 16 users: TG 493.6 tok/s while all 16 decode (38.4 s of the 60.2 s run)

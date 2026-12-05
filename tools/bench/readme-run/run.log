@@ -1,0 +1,90 @@
+16:59:46 bench-arms: arms exact lossy-moe-reroute; results in this folder
+16:59:47 kept for the end (bench-arms/restore): engine 98f5fd3c front 4c37071d pico.env 92817405 table d609535c
+16:59:48 ARM exact: front-end 4c37071d = the installed one
+16:59:48 ARM lossy-moe-reroute: front-end 4c37071d = the installed one
+16:59:49 automatic restart during the arms: no (test-only drop-in; removed before the final reboot)
+16:59:50 ARM exact: # ~/dsgb10/pico.env on node1 (copy this file): what pico-engine.service and pico-front.service start with. ; set: 98f5fd3c
+session table: empty for this arm
+17:01:28 ARM exact up and verified: session store's disk tier: 512.0 GiB in ~/dsgb10/spill/rank0.service.spill (at most 512.0; free space less 32 GiB, ranks 0-3: 512 512 512 512 GiB)
+17:01:28 ARM exact engine: pid 3451 started 32789046 active (every bench checks it)
+17:16:45 exact warm-c1 exit 0 (854 s): chat 1 user: median 84.4 tok/s  [93.4, 84.3, 79.5, 96.2, 84.4, 78.6, 93.6, 83.8, 79.7, 96.7, 85.5, 79.8, 93.3, 85.7, 78.7, 93.0, 85.9, 78.6, 97.0, 82.6, 78.4, 95.5, 82.9, 77.8, 94.3, 84.7, 78.6] code 1 user: median 149.2 tok/s  [159.2, 149.2, 149.5, 152.9, 149.4, 144.8, 161.5, 146.7, 147.3, 160.5, 1
+17:30:48 exact c1 exit 0 (842 s): chat 1 user: median 84.2 tok/s  [92.4, 84.8, 80.3, 92.8, 83.2, 78.7, 94.0, 85.8, 79.0, 95.7, 84.2, 78.6, 95.3, 83.8, 80.3, 94.1, 83.1, 77.2, 89.8, 83.6, 77.2, 93.9, 85.5, 78.2, 95.0, 85.5, 78.9] code 1 user: median 147.6 tok/s  [157.7, 145.6, 147.4, 160.2, 139.5, 146.9, 159.9, 146.4, 148.5, 154.4, 1
+17:32:43 exact warm-chat16-1 exit 0 (114 s): chat 16 users: 250.7 tok/s total  (28369 tokens in 113.2 s) chat 16 users: TG 277.6 tok/s while all 16 decode (54.8 s of the 113.2 s run) 
+17:34:38 exact chat16-1 exit 0 (115 s): chat 16 users: 253.0 tok/s total  (28939 tokens in 114.4 s) chat 16 users: TG 276.3 tok/s while all 16 decode (69.6 s of the 114.4 s run) 
+17:36:32 exact chat16-2 exit 0 (113 s): chat 16 users: 247.6 tok/s total  (27785 tokens in 112.2 s) chat 16 users: TG 276.5 tok/s while all 16 decode (62.7 s of the 112.2 s run) 
+17:38:21 exact chat16-3 exit 0 (108 s): chat 16 users: 252.5 tok/s total  (27194 tokens in 107.7 s) chat 16 users: TG 276.4 tok/s while all 16 decode (54.8 s of the 107.7 s run) 
+17:39:25 exact warm-distinct16-1 exit 0 (63 s): distinct 16 users: 372.8 tok/s total  (23557 tokens in 63.2 s) distinct 16 users: TG 419.7 tok/s while all 16 decode (39.6 s of the 63.2 s run) 
+17:40:30 exact distinct16-1 exit 0 (64 s): distinct 16 users: 374.8 tok/s total  (23836 tokens in 63.6 s) distinct 16 users: TG 418.0 tok/s while all 16 decode (41.8 s of the 63.6 s run) 
+17:41:36 exact distinct16-2 exit 0 (65 s): distinct 16 users: 371.1 tok/s total  (24181 tokens in 65.2 s) distinct 16 users: TG 428.5 tok/s while all 16 decode (29.9 s of the 65.2 s run) 
+17:42:44 exact distinct16-3 exit 0 (66 s): distinct 16 users: 368.7 tok/s total  (24267 tokens in 65.8 s) distinct 16 users: TG 418.7 tok/s while all 16 decode (42.3 s of the 65.8 s run) 
+17:43:44 exact warm-distinct12-1 exit 0 (58 s): distinct 12 users: 349.4 tok/s total  (19243 tokens in 55.1 s) distinct 12 users: TG 385.0 tok/s while all 12 decode (38.0 s of the 55.1 s run) 
+17:44:38 exact distinct12-1 exit 0 (53 s): distinct 12 users: 340.8 tok/s total  (18108 tokens in 53.1 s) distinct 12 users: TG 378.4 tok/s while all 12 decode (35.1 s of the 53.1 s run) 
+17:45:35 exact distinct12-2 exit 0 (56 s): distinct 12 users: 338.8 tok/s total  (18844 tokens in 55.6 s) distinct 12 users: TG 382.3 tok/s while all 12 decode (29.1 s of the 55.6 s run) 
+17:46:30 exact distinct12-3 exit 0 (54 s): distinct 12 users: 342.5 tok/s total  (18442 tokens in 53.8 s) distinct 12 users: TG 384.0 tok/s while all 12 decode (38.2 s of the 53.8 s run) 
+17:47:59 exact warm-distinct24-1 exit 0 (88 s): distinct 24 users: 433.2 tok/s total  (37784 tokens in 87.2 s) distinct 24 users: TG 485.4 tok/s while all 24 decode (54.7 s of the 87.2 s run) 
+17:49:32 exact distinct24-1 exit 0 (92 s): distinct 24 users: 436.1 tok/s total  (40396 tokens in 92.6 s) distinct 24 users: TG 484.6 tok/s while all 24 decode (63.0 s of the 92.6 s run) 
+17:51:02 exact distinct24-2 exit 0 (88 s): distinct 24 users: 435.9 tok/s total  (38535 tokens in 88.4 s) distinct 24 users: TG 483.0 tok/s while all 24 decode (61.3 s of the 88.4 s run) 
+17:52:35 exact distinct24-3 exit 0 (92 s): distinct 24 users: 431.9 tok/s total  (39682 tokens in 91.9 s) distinct 24 users: TG 486.2 tok/s while all 24 decode (56.3 s of the 91.9 s run) 
+17:53:41 exact warm-copies16-1 exit 0 (65 s): copies 16 users: 429.4 tok/s total  (27832 tokens in 64.8 s) copies 16 users: TG 463.2 tok/s while all 16 decode (47.7 s of the 64.8 s run) 
+17:54:48 exact copies16-1 exit 0 (66 s): copies 16 users: 426.2 tok/s total  (27948 tokens in 65.6 s) copies 16 users: TG 460.4 tok/s while all 16 decode (49.7 s of the 65.6 s run) 
+17:55:53 exact copies16-2 exit 0 (64 s): copies 16 users: 436.6 tok/s total  (27925 tokens in 64.0 s) copies 16 users: TG 457.8 tok/s while all 16 decode (56.2 s of the 64.0 s run) 
+17:57:02 exact copies16-3 exit 0 (68 s): copies 16 users: 414.5 tok/s total  (27795 tokens in 67.1 s) copies 16 users: TG 457.9 tok/s while all 16 decode (46.5 s of the 67.1 s run) 
+17:59:54 exact warm-chat32-1 exit 0 (171 s): chat 32 users: 333.6 tok/s total  (57047 tokens in 171.0 s) chat 32 users: TG 363.1 tok/s while all 32 decode (76.9 s of the 171.0 s run) 
+18:02:39 exact chat32-1 exit 0 (164 s): chat 32 users: 329.9 tok/s total  (54068 tokens in 163.9 s) chat 32 users: TG 363.3 tok/s while all 32 decode (89.4 s of the 163.9 s run) 
+18:05:32 exact chat32-2 exit 0 (172 s): chat 32 users: 335.6 tok/s total  (57485 tokens in 171.3 s) chat 32 users: TG 363.2 tok/s while all 32 decode (107.6 s of the 171.3 s run) 
+18:08:22 exact chat32-3 exit 0 (169 s): chat 32 users: 334.5 tok/s total  (56710 tokens in 169.5 s) chat 32 users: TG 363.3 tok/s while all 32 decode (89.8 s of the 169.5 s run) 
+18:10:23 exact warm-distinct32-1 exit 0 (120 s): distinct 32 users: 443.0 tok/s total  (52724 tokens in 119.0 s) distinct 32 users: TG 481.1 tok/s while all 32 decode (77.2 s of the 119.0 s run) 
+18:12:21 exact distinct32-1 exit 0 (117 s): distinct 32 users: 443.5 tok/s total  (51923 tokens in 117.1 s) distinct 32 users: TG 480.7 tok/s while all 32 decode (72.5 s of the 117.1 s run) 
+18:14:18 exact distinct32-2 exit 0 (116 s): distinct 32 users: 444.0 tok/s total  (51451 tokens in 115.9 s) distinct 32 users: TG 480.7 tok/s while all 32 decode (77.2 s of the 115.9 s run) 
+18:16:16 exact distinct32-3 exit 0 (117 s): distinct 32 users: 441.5 tok/s total  (51582 tokens in 116.8 s) distinct 32 users: TG 481.4 tok/s while all 32 decode (70.3 s of the 116.8 s run) 
+18:18:06 exact warm-copies32-1 exit 0 (109 s): copies 32 users: 501.1 tok/s total  (54383 tokens in 108.5 s) copies 32 users: TG 531.3 tok/s while all 32 decode (87.1 s of the 108.5 s run) 
+18:20:00 exact copies32-1 exit 0 (113 s): copies 32 users: 491.1 tok/s total  (55203 tokens in 112.4 s) copies 32 users: TG 526.6 tok/s while all 32 decode (85.8 s of the 112.4 s run) 
+18:21:54 exact copies32-2 exit 0 (113 s): copies 32 users: 497.9 tok/s total  (56398 tokens in 113.3 s) copies 32 users: TG 530.9 tok/s while all 32 decode (84.5 s of the 113.3 s run) 
+18:23:46 exact copies32-3 exit 0 (111 s): copies 32 users: 498.6 tok/s total  (55261 tokens in 110.8 s) copies 32 users: TG 531.0 tok/s while all 32 decode (81.0 s of the 110.8 s run) 
+18:25:36 exact warm-interleave16-1 exit 0 (109 s): long 200K: first token 86.3 s; decoders [17.7, 13.8, 17.1, 12.3, 22.3, 14.6, 17.3, 11.6, 22.1, 15.7, 17.5, 13.9, 22.4, 15.3, 13.6, 9.4] chunks/s, longest silence 35.37 s, while answering 0.66 s, answers ended [75.63, 68.96, 85.52, 64.69, None, 77.29, 84.79, 55.99, None, 79.06, None, 74.78, None, 75.
+18:27:25 exact interleave16-1 exit 0 (108 s): long 200K: first token 87.1 s; decoders [22.5, 12.7, 16.3, 15.3, 21.0, 14.1, 17.3, 12.9, 21.6, 16.8, 16.0, 11.4, 16.8, 14.9, 15.0, 10.4] chunks/s, longest silence 37.14 s, while answering 0.57 s, answers ended [None, 64.23, 85.02, 78.55, None, 72.62, None, 68.57, None, 85.94, 82.82, 64.99, 74.42, 75
+18:29:18 exact interleave16-2 exit 0 (111 s): long 200K: first token 89.6 s; decoders [22.5, 13.1, 17.2, 9.1, 23.6, 14.6, 17.4, 9.5, 20.3, 15.2, 17.2, 9.7, 17.5, 14.8, 19.0, 12.8] chunks/s, longest silence 37.33 s, while answering 0.63 s, answers ended [None, 69.97, 87.69, 52.24, None, 75.62, None, 57.93, 86.47, 76.73, 85.65, 57.01, 78.33, 78.5
+18:31:06 exact interleave16-3 exit 0 (107 s): long 200K: first token 85.1 s; decoders [19.8, 14.5, 18.3, 12.1, 21.8, 13.8, 17.1, 11.9, 22.7, 15.3, 17.8, 11.9, 22.0, 14.8, 17.6, 9.8] chunks/s, longest silence 33.05 s, while answering 0.63 s, answers ended [82.91, 71.17, None, 61.98, None, 72.62, 83.8, 62.31, None, 75.4, None, 62.45, None, 73.48,
+18:35:02 exact warm-interleave exit 0 (235 s): long 200K: first token 50.7 s; decoders [41.7, 18.8, 25.0, 11.4] chunks/s, longest silence 29.82 s, while answering 0.60 s, answers ended [None, 32.77, 44.47, 20.87] s; short prompts (26 of 26) first token median 0.61 s, slowest 1.07 s; long reply 23435ed6272cc826 long 900K: first token 141.3 s; dec
+18:38:53 exact interleave exit 0 (230 s): long 200K: first token 44.9 s; decoders [26.2, 22.3, 28.4, 17.4] chunks/s, longest silence 14.23 s, while answering 0.60 s, answers ended [34.92, 36.02, 41.68, 30.7] s; short prompts (23 of 23) first token median 0.55 s, slowest 1.48 s; long reply d268c274ddfff499 long 900K: first token 142.8 s; dec
+18:41:27 exact warm-prefill exit 0 (153 s): prefill ~512k: prompt_tokens=463939 cached=0 total=43.00s -> 10790 tok/s prefill ~900k: prompt_tokens=777827 cached=0 total=74.44s -> 10449 tok/s 
+18:44:01 exact prefill exit 0 (153 s): prefill ~512k: prompt_tokens=463938 cached=0 total=43.01s -> 10788 tok/s prefill ~900k: prompt_tokens=777827 cached=0 total=74.45s -> 10447 tok/s 
+18:50:17 exact warm-edit exit 0 (375 s): edit high rewrite_medium rep 2 turn 5: prose, 195 tokens, 1.8 s edit high rewrite_medium rep 2: 6 turns (read read read read write prose), checks 3/3, 19.6 s 
+18:56:33 exact edit exit 0 (375 s): edit high rewrite_medium rep 2 turn 4: prose, 227 tokens, 2.1 s edit high rewrite_medium rep 2: 5 turns (read read read write prose), checks 3/3, 15.9 s 
+18:56:45 ARM exact engine lines: 460 batch runs, 0 exact-steps lines
+18:56:45 ARM exact done
+18:56:46 ARM lossy-moe-reroute: # ~/dsgb10/pico.env on node1 (copy this file): what pico-engine.service and pico-front.service start with. ; set: 98f5fd3c
+session table: empty for this arm
+18:58:35 ARM lossy-moe-reroute up and verified: session store's disk tier: 512.0 GiB in ~/dsgb10/spill/rank0.service.spill (at most 512.0; free space less 32 GiB, ranks 0-3: 512 512 512 512 GiB)
+18:58:35 ARM lossy-moe-reroute engine: pid 3424 started 33052034 active (every bench checks it)
+19:01:16 lossy-moe-reroute warm-chat16-1 exit 0 (98 s): chat 16 users: 281.9 tok/s total  (27753 tokens in 98.4 s) chat 16 users: TG 320.9 tok/s while all 16 decode (40.5 s of the 98.4 s run) 
+19:02:54 lossy-moe-reroute chat16-1 exit 0 (97 s): chat 16 users: 287.9 tok/s total  (27766 tokens in 96.4 s) chat 16 users: TG 319.4 tok/s while all 16 decode (63.4 s of the 96.4 s run) 
+19:04:31 lossy-moe-reroute chat16-2 exit 0 (96 s): chat 16 users: 286.5 tok/s total  (27470 tokens in 95.9 s) chat 16 users: TG 319.8 tok/s while all 16 decode (47.4 s of the 95.9 s run) 
+19:06:08 lossy-moe-reroute chat16-3 exit 0 (96 s): chat 16 users: 282.8 tok/s total  (27121 tokens in 95.9 s) chat 16 users: TG 318.9 tok/s while all 16 decode (57.9 s of the 95.9 s run) 
+19:07:04 lossy-moe-reroute warm-distinct16-1 exit 0 (55 s): distinct 16 users: 433.9 tok/s total  (23849 tokens in 55.0 s) distinct 16 users: TG 493.6 tok/s while all 16 decode (34.7 s of the 55.0 s run) 
+19:08:01 lossy-moe-reroute distinct16-1 exit 0 (56 s): distinct 16 users: 435.5 tok/s total  (24214 tokens in 55.6 s) distinct 16 users: TG 494.2 tok/s while all 16 decode (39.3 s of the 55.6 s run) 
+19:09:03 lossy-moe-reroute distinct16-2 exit 0 (61 s): distinct 16 users: 433.0 tok/s total  (26069 tokens in 60.2 s) distinct 16 users: TG 493.6 tok/s while all 16 decode (38.4 s of the 60.2 s run) 
+19:10:02 lossy-moe-reroute distinct16-3 exit 0 (58 s): distinct 16 users: 441.3 tok/s total  (25549 tokens in 57.9 s) distinct 16 users: TG 499.5 tok/s while all 16 decode (35.9 s of the 57.9 s run) 
+19:11:00 lossy-moe-reroute warm-copies16-1 exit 0 (57 s): copies 16 users: 496.4 tok/s total  (28228 tokens in 56.9 s) copies 16 users: TG 547.3 tok/s while all 16 decode (42.7 s of the 56.9 s run) 
+19:11:56 lossy-moe-reroute copies16-1 exit 0 (55 s): copies 16 users: 501.9 tok/s total  (27434 tokens in 54.7 s) copies 16 users: TG 545.2 tok/s while all 16 decode (40.9 s of the 54.7 s run) 
+19:12:52 lossy-moe-reroute copies16-2 exit 0 (55 s): copies 16 users: 506.6 tok/s total  (27599 tokens in 54.5 s) copies 16 users: TG 548.6 tok/s while all 16 decode (40.3 s of the 54.5 s run) 
+19:13:46 lossy-moe-reroute copies16-3 exit 0 (53 s): copies 16 users: 503.3 tok/s total  (26775 tokens in 53.2 s) copies 16 users: TG 551.1 tok/s while all 16 decode (38.1 s of the 53.2 s run) 
+19:16:13 lossy-moe-reroute warm-chat32-1 exit 0 (146 s): chat 32 users: 382.2 tok/s total  (55642 tokens in 145.6 s) chat 32 users: TG 420.7 tok/s while all 32 decode (65.3 s of the 145.6 s run) 
+19:18:43 lossy-moe-reroute chat32-1 exit 0 (149 s): chat 32 users: 378.6 tok/s total  (56281 tokens in 148.7 s) chat 32 users: TG 417.4 tok/s while all 32 decode (81.8 s of the 148.7 s run) 
+19:21:09 lossy-moe-reroute chat32-2 exit 0 (145 s): chat 32 users: 379.3 tok/s total  (54885 tokens in 144.7 s) chat 32 users: TG 417.7 tok/s while all 32 decode (92.7 s of the 144.7 s run) 
+19:23:38 lossy-moe-reroute chat32-3 exit 0 (148 s): chat 32 users: 382.3 tok/s total  (56565 tokens in 148.0 s) chat 32 users: TG 417.4 tok/s while all 32 decode (85.2 s of the 148.0 s run) 
+19:25:22 lossy-moe-reroute warm-distinct32-1 exit 0 (103 s): distinct 32 users: 501.3 tok/s total  (51468 tokens in 102.7 s) distinct 32 users: TG 561.9 tok/s while all 32 decode (62.7 s of the 102.7 s run) 
+19:27:04 lossy-moe-reroute distinct32-1 exit 0 (101 s): distinct 32 users: 515.1 tok/s total  (51914 tokens in 100.8 s) distinct 32 users: TG 564.7 tok/s while all 32 decode (57.9 s of the 100.8 s run) 
+19:28:47 lossy-moe-reroute distinct32-2 exit 0 (102 s): distinct 32 users: 510.9 tok/s total  (52035 tokens in 101.8 s) distinct 32 users: TG 563.7 tok/s while all 32 decode (65.3 s of the 101.8 s run) 
+19:30:30 lossy-moe-reroute distinct32-3 exit 0 (102 s): distinct 32 users: 517.3 tok/s total  (52495 tokens in 101.5 s) distinct 32 users: TG 560.3 tok/s while all 32 decode (68.9 s of the 101.5 s run) 
+19:32:05 lossy-moe-reroute warm-copies32-1 exit 0 (94 s): copies 32 users: 572.7 tok/s total  (53553 tokens in 93.5 s) copies 32 users: TG 612.1 tok/s while all 32 decode (73.7 s of the 93.5 s run) 
+19:33:42 lossy-moe-reroute copies32-1 exit 0 (97 s): copies 32 users: 577.7 tok/s total  (55573 tokens in 96.2 s) copies 32 users: TG 619.8 tok/s while all 32 decode (73.2 s of the 96.2 s run) 
+19:35:18 lossy-moe-reroute copies32-2 exit 0 (95 s): copies 32 users: 576.8 tok/s total  (54691 tokens in 94.8 s) copies 32 users: TG 618.1 tok/s while all 32 decode (73.5 s of the 94.8 s run) 
+19:36:56 lossy-moe-reroute copies32-3 exit 0 (97 s): copies 32 users: 569.8 tok/s total  (55068 tokens in 96.6 s) copies 32 users: TG 616.6 tok/s while all 32 decode (70.8 s of the 96.6 s run) 
+19:37:03 ARM lossy-moe-reroute engine lines: 25 batch runs, 0 exact-steps lines
+19:37:04 ARM lossy-moe-reroute done
+19:37:04 putting back what was installed at the start (engine 98f5fd3c front 4c37071d pico.env 92817405 table d609535c), all four rebooted
+19:37:05 session table put back: d609535c
+19:37:06 automatic restart for serving: always
+19:38:41 serving back: 98f5fd3c 4c37071d 
+19:38:41 BENCH-DONE

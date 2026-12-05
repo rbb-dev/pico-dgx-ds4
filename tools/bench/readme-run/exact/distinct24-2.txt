@@ -1,0 +1,2 @@
+distinct 24 users: 435.9 tok/s total  (38535 tokens in 88.4 s)
+distinct 24 users: TG 483.0 tok/s while all 24 decode (61.3 s of the 88.4 s run)

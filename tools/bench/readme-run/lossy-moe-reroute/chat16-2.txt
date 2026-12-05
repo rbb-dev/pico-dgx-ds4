@@ -1,0 +1,2 @@
+chat 16 users: 286.5 tok/s total  (27470 tokens in 95.9 s)
+chat 16 users: TG 319.8 tok/s while all 16 decode (47.4 s of the 95.9 s run)

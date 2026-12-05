@@ -1,0 +1,346 @@
+edit off rename_helper rep 0 turn 0: read, 62 tokens, 0.7 s
+edit off rename_helper rep 0 turn 1: edit, 130 tokens, 1.1 s
+edit off rename_helper rep 0 turn 2: prose, 38 tokens, 0.3 s
+edit off rename_helper rep 0: 3 turns (read edit prose), checks 2/2, 2.1 s
+edit off add_param rep 0 turn 0: read, 52 tokens, 0.4 s
+edit off add_param rep 0 turn 1: edit, 136 tokens, 0.8 s
+edit off add_param rep 0 turn 2: prose, 42 tokens, 0.5 s
+edit off add_param rep 0: 3 turns (read edit prose), checks 2/2, 1.7 s
+edit off fix_comment rep 0 turn 0: read, 41 tokens, 0.5 s
+edit off fix_comment rep 0 turn 1: edit, 126 tokens, 1.1 s
+edit off fix_comment rep 0 turn 2: prose, 54 tokens, 0.6 s
+edit off fix_comment rep 0: 3 turns (read edit prose), checks 2/2, 2.2 s
+edit off env_override rep 0 turn 0: read, 61 tokens, 0.6 s
+edit off env_override rep 0 turn 1: edit, 215 tokens, 1.7 s
+edit off env_override rep 0 turn 2: prose, 187 tokens, 1.7 s
+edit off env_override rep 0: 3 turns (read edit prose), checks 0/3, 4.0 s
+edit off usage_error rep 0 turn 0: read, 42 tokens, 0.5 s
+edit off usage_error rep 0 turn 1: edit, 158 tokens, 1.2 s
+edit off usage_error rep 0 turn 2: prose, 76 tokens, 0.8 s
+edit off usage_error rep 0: 3 turns (read edit prose), checks 2/2, 2.5 s
+edit off convert_loop rep 0 turn 0: read, 47 tokens, 0.6 s
+edit off convert_loop rep 0 turn 1: edit, 243 tokens, 1.6 s
+edit off convert_loop rep 0 turn 2: read, 79 tokens, 0.7 s
+edit off convert_loop rep 0 turn 3: prose, 52 tokens, 0.6 s
+edit off convert_loop rep 0: 4 turns (read edit read prose), checks 2/2, 3.5 s
+edit off rust_consts rep 0 turn 0: read, 49 tokens, 0.6 s
+edit off rust_consts rep 0 turn 1: edit, 333 tokens, 2.1 s
+edit off rust_consts rep 0 turn 2: read, 74 tokens, 0.7 s
+edit off rust_consts rep 0 turn 3: prose, 118 tokens, 1.0 s
+edit off rust_consts rep 0: 4 turns (read edit read prose), checks 2/2, 4.5 s
+edit off extract_function rep 0 turn 0: read, 50 tokens, 0.6 s
+edit off extract_function rep 0 turn 1: edit, 254 tokens, 1.7 s
+edit off extract_function rep 0 turn 2: read, 75 tokens, 0.7 s
+edit off extract_function rep 0 turn 3: prose, 58 tokens, 0.5 s
+edit off extract_function rep 0: 4 turns (read edit read prose), checks 2/2, 3.4 s
+edit off docstrings rep 0 turn 0: read, 73 tokens, 0.7 s
+edit off docstrings rep 0 turn 1: edit, 314 tokens, 2.2 s
+edit off docstrings rep 0 turn 2: prose, 108 tokens, 0.9 s
+edit off docstrings rep 0: 3 turns (read edit prose), checks 3/3, 3.9 s
+edit off two_file_rename rep 0 turn 0: read, 118 tokens, 1.1 s
+edit off two_file_rename rep 0 turn 1: edit, 342 tokens, 2.3 s
+edit off two_file_rename rep 0 turn 2: prose, 133 tokens, 1.5 s
+edit off two_file_rename rep 0: 3 turns (read edit prose), checks 4/4, 5.0 s
+edit off rewrite_small rep 0 turn 0: read, 54 tokens, 0.6 s
+edit off rewrite_small rep 0 turn 1: write, 395 tokens, 2.5 s
+edit off rewrite_small rep 0 turn 2: prose, 84 tokens, 0.8 s
+edit off rewrite_small rep 0: 3 turns (read write prose), checks 2/2, 4.0 s
+edit off rewrite_medium rep 0 turn 0: read, 70 tokens, 0.7 s
+edit off rewrite_medium rep 0 turn 1: read, 69 tokens, 0.8 s, 1 tool errors
+edit off rewrite_medium rep 0 turn 2: read, 94 tokens, 0.7 s
+edit off rewrite_medium rep 0 turn 3: write, 1017 tokens, 5.9 s
+edit off rewrite_medium rep 0 turn 4: read, 62 tokens, 0.4 s
+edit off rewrite_medium rep 0 turn 5: prose, 215 tokens, 2.1 s
+edit off rewrite_medium rep 0: 6 turns (read read read write read prose), checks 3/3, 10.6 s
+edit high rename_helper rep 0 turn 0: read, 70 tokens, 0.7 s
+edit high rename_helper rep 0 turn 1: edit, 145 tokens (14 reasoning), 1.2 s
+edit high rename_helper rep 0 turn 2: prose, 69 tokens, 1.0 s
+edit high rename_helper rep 0: 3 turns (read edit prose), checks 2/2, 3.1 s
+edit high add_param rep 0 turn 0: read, 53 tokens, 0.6 s
+edit high add_param rep 0 turn 1: edit, 137 tokens, 0.8 s
+edit high add_param rep 0 turn 2: prose, 46 tokens, 0.5 s
+edit high add_param rep 0: 3 turns (read edit prose), checks 2/2, 2.1 s
+edit high fix_comment rep 0 turn 0: read, 61 tokens, 0.6 s
+edit high fix_comment rep 0 turn 1: edit, 171 tokens (30 reasoning), 1.4 s
+edit high fix_comment rep 0 turn 2: prose, 52 tokens, 0.6 s
+edit high fix_comment rep 0: 3 turns (read edit prose), checks 2/2, 2.6 s
+edit high env_override rep 0 turn 0: read, 62 tokens, 0.6 s
+edit high env_override rep 0 turn 1: edit, 410 tokens (209 reasoning), 3.5 s
+edit high env_override rep 0 turn 2: read, 121 tokens (27 reasoning), 1.1 s
+edit high env_override rep 0 turn 3: prose, 128 tokens, 0.9 s
+edit high env_override rep 0: 4 turns (read edit read prose), checks 0/3, 6.1 s
+edit high usage_error rep 0 turn 0: read, 69 tokens, 0.7 s
+edit high usage_error rep 0 turn 1: read, 92 tokens (34 reasoning), 1.0 s, 1 tool errors
+edit high usage_error rep 0 turn 2: read, 117 tokens (55 reasoning), 1.1 s, 1 tool errors
+edit high usage_error rep 0 turn 3: edit, 437 tokens (216 reasoning), 3.3 s
+edit high usage_error rep 0 turn 4: read, 62 tokens, 0.5 s
+edit high usage_error rep 0 turn 5: prose, 70 tokens, 0.9 s
+edit high usage_error rep 0: 6 turns (read read read edit read prose), checks 2/2, 7.8 s
+edit high convert_loop rep 0 turn 0: read, 55 tokens, 0.6 s
+edit high convert_loop rep 0 turn 1: edit, 265 tokens (41 reasoning), 2.0 s
+edit high convert_loop rep 0 turn 2: read, 80 tokens, 0.6 s
+edit high convert_loop rep 0 turn 3: edit, 245 tokens (74 reasoning), 2.1 s
+edit high convert_loop rep 0 turn 4: read, 132 tokens (52 reasoning), 1.1 s
+edit high convert_loop rep 0 turn 5: prose, 123 tokens, 1.1 s
+edit high convert_loop rep 0: 6 turns (read edit read edit read prose), checks 2/2, 7.6 s
+edit high rust_consts rep 0 turn 0: read, 50 tokens, 0.6 s
+edit high rust_consts rep 0 turn 1: edit, 371 tokens (53 reasoning), 2.6 s
+edit high rust_consts rep 0 turn 2: prose, 225 tokens (58 reasoning), 1.9 s
+edit high rust_consts rep 0: 3 turns (read edit prose), checks 2/2, 5.1 s
+edit high extract_function rep 0 turn 0: read, 70 tokens, 0.6 s
+edit high extract_function rep 0 turn 1: edit, 383 tokens (47 reasoning), 2.7 s
+edit high extract_function rep 0 turn 2: read, 79 tokens, 0.8 s
+edit high extract_function rep 0 turn 3: prose, 54 tokens, 0.6 s
+edit high extract_function rep 0: 4 turns (read edit read prose), checks 2/2, 5.4 s
+edit high docstrings rep 0 turn 0: read, 55 tokens, 0.6 s
+edit high docstrings rep 0 turn 1: edit, 315 tokens (29 reasoning), 2.4 s
+edit high docstrings rep 0 turn 2: prose, 44 tokens, 0.4 s
+edit high docstrings rep 0: 3 turns (read edit prose), checks 3/3, 3.4 s
+edit high two_file_rename rep 0 turn 0: read, 82 tokens, 0.9 s
+edit high two_file_rename rep 0 turn 1: edit, 340 tokens (40 reasoning), 2.4 s
+edit high two_file_rename rep 0 turn 2: read, 75 tokens, 0.8 s
+edit high two_file_rename rep 0 turn 3: prose, 70 tokens, 0.8 s
+edit high two_file_rename rep 0: 4 turns (read edit read prose), checks 4/4, 5.0 s
+edit high rewrite_small rep 0 turn 0: read, 117 tokens (8 reasoning), 1.0 s, 1 tool errors
+edit high rewrite_small rep 0 turn 1: write, 445 tokens (32 reasoning), 2.9 s
+edit high rewrite_small rep 0 turn 2: prose, 65 tokens, 0.7 s
+edit high rewrite_small rep 0: 3 turns (read write prose), checks 2/2, 4.7 s
+edit high rewrite_medium rep 0 turn 0: read, 71 tokens, 0.7 s
+edit high rewrite_medium rep 0 turn 1: read, 170 tokens (112 reasoning), 1.8 s, 1 tool errors
+edit high rewrite_medium rep 0 turn 2: write, 1054 tokens (46 reasoning), 6.6 s
+edit high rewrite_medium rep 0 turn 3: prose, 196 tokens, 1.9 s
+edit high rewrite_medium rep 0: 4 turns (read read write prose), checks 3/3, 11.1 s
+edit off rename_helper rep 1 turn 0: read, 50 tokens, 0.5 s
+edit off rename_helper rep 1 turn 1: edit, 122 tokens, 1.0 s
+edit off rename_helper rep 1 turn 2: prose, 85 tokens, 0.9 s
+edit off rename_helper rep 1: 3 turns (read edit prose), checks 2/2, 2.5 s
+edit off add_param rep 1 turn 0: read, 52 tokens, 0.4 s
+edit off add_param rep 1 turn 1: edit, 136 tokens, 0.8 s
+edit off add_param rep 1 turn 2: prose, 48 tokens, 0.5 s
+edit off add_param rep 1: 3 turns (read edit prose), checks 2/2, 1.7 s
+edit off fix_comment rep 1 turn 0: read, 70 tokens, 0.7 s
+edit off fix_comment rep 1 turn 1: edit, 183 tokens, 1.5 s
+edit off fix_comment rep 1 turn 2: prose, 96 tokens, 1.1 s
+edit off fix_comment rep 1: 3 turns (read edit prose), checks 2/2, 3.3 s
+edit off env_override rep 1 turn 0: read, 42 tokens, 0.5 s
+edit off env_override rep 1 turn 1: edit, 199 tokens, 1.3 s
+edit off env_override rep 1 turn 2: prose, 154 tokens, 1.3 s
+edit off env_override rep 1: 3 turns (read edit prose), checks 0/3, 3.1 s
+edit off usage_error rep 1 turn 0: read, 68 tokens, 0.7 s
+edit off usage_error rep 1 turn 1: edit, 220 tokens, 1.7 s
+edit off usage_error rep 1 turn 2: read, 66 tokens, 0.4 s
+edit off usage_error rep 1 turn 3: read, 61 tokens, 0.7 s, 1 tool errors
+edit off usage_error rep 1 turn 4: read, 111 tokens, 1.2 s, 1 tool errors
+edit off usage_error rep 1 turn 5: read, 102 tokens, 0.8 s
+edit off usage_error rep 1 turn 6: edit, 220 tokens, 1.9 s, 1 tool errors
+edit off usage_error rep 1 turn 7: edit, 245 tokens, 1.6 s
+edit off usage_error rep 1 turn 8: read, 61 tokens, 0.5 s
+edit off usage_error rep 1 turn 9: prose, 323 tokens, 3.5 s
+edit off usage_error rep 1: 10 turns (read edit read read read read edit edit read prose), checks 2/2, 13.2 s
+edit off convert_loop rep 1 turn 0: read, 66 tokens, 0.7 s
+edit off convert_loop rep 1 turn 1: edit, 294 tokens, 2.0 s
+edit off convert_loop rep 1 turn 2: read, 98 tokens, 0.6 s
+edit off convert_loop rep 1 turn 3: prose, 43 tokens, 0.6 s
+edit off convert_loop rep 1: 4 turns (read edit read prose), checks 2/2, 3.9 s
+edit off rust_consts rep 1 turn 0: read, 42 tokens, 0.5 s
+edit off rust_consts rep 1 turn 1: edit, 420 tokens, 2.9 s
+edit off rust_consts rep 1 turn 2: prose, 80 tokens, 0.7 s
+edit off rust_consts rep 1: 3 turns (read edit prose), checks 2/2, 4.1 s
+edit off extract_function rep 1 turn 0: read, 50 tokens, 0.5 s
+edit off extract_function rep 1 turn 1: edit, 272 tokens, 1.8 s
+edit off extract_function rep 1 turn 2: prose, 43 tokens, 0.5 s
+edit off extract_function rep 1: 3 turns (read edit prose), checks 2/2, 2.9 s
+edit off docstrings rep 1 turn 0: read, 54 tokens, 0.6 s
+edit off docstrings rep 1 turn 1: edit, 293 tokens, 2.2 s
+edit off docstrings rep 1 turn 2: prose, 110 tokens, 1.2 s
+edit off docstrings rep 1: 3 turns (read edit prose), checks 3/3, 4.0 s
+edit off two_file_rename rep 1 turn 0: read, 120 tokens, 1.2 s
+edit off two_file_rename rep 1 turn 1: edit, 337 tokens, 2.1 s
+edit off two_file_rename rep 1 turn 2: read, 104 tokens, 0.9 s
+edit off two_file_rename rep 1 turn 3: prose, 84 tokens, 0.9 s
+edit off two_file_rename rep 1: 4 turns (read edit read prose), checks 4/4, 5.2 s
+edit off rewrite_small rep 1 turn 0: read, 117 tokens, 1.1 s, 1 tool errors
+edit off rewrite_small rep 1 turn 1: read, 58 tokens, 0.7 s, 1 tool errors
+edit off rewrite_small rep 1 turn 2: read, 114 tokens, 1.1 s
+edit off rewrite_small rep 1 turn 3: write, 438 tokens, 3.0 s
+edit off rewrite_small rep 1 turn 4: prose, 177 tokens, 1.8 s
+edit off rewrite_small rep 1: 5 turns (read read read write prose), checks 2/2, 7.7 s
+edit off rewrite_medium rep 1 turn 0: read, 75 tokens, 0.8 s
+edit off rewrite_medium rep 1 turn 1: write, 968 tokens, 6.0 s
+edit off rewrite_medium rep 1 turn 2: prose, 111 tokens, 1.2 s
+edit off rewrite_medium rep 1: 3 turns (read write prose), checks 3/3, 8.0 s
+edit high rename_helper rep 1 turn 0: read, 51 tokens, 0.5 s
+edit high rename_helper rep 1 turn 1: edit, 130 tokens (18 reasoning), 1.0 s
+edit high rename_helper rep 1 turn 2: prose, 35 tokens, 0.3 s
+edit high rename_helper rep 1: 3 turns (read edit prose), checks 2/2, 1.9 s
+edit high add_param rep 1 turn 0: read, 72 tokens, 0.7 s
+edit high add_param rep 1 turn 1: edit, 156 tokens, 1.2 s
+edit high add_param rep 1 turn 2: prose, 46 tokens, 0.4 s
+edit high add_param rep 1: 3 turns (read edit prose), checks 2/2, 2.4 s
+edit high fix_comment rep 1 turn 0: read, 61 tokens, 0.6 s
+edit high fix_comment rep 1 turn 1: edit, 197 tokens (56 reasoning), 1.8 s
+edit high fix_comment rep 1 turn 2: prose, 61 tokens, 0.8 s
+edit high fix_comment rep 1: 3 turns (read edit prose), checks 2/2, 3.3 s
+edit high env_override rep 1 turn 0: read, 69 tokens, 0.6 s
+edit high env_override rep 1 turn 1: edit, 492 tokens (146 reasoning), 3.4 s
+edit high env_override rep 1 turn 2: read, 101 tokens (7 reasoning), 0.8 s
+edit high env_override rep 1 turn 3: read, 94 tokens, 0.8 s
+edit high env_override rep 1 turn 4: read, 94 tokens, 0.8 s
+edit high env_override rep 1 turn 5: edit, 268 tokens, 1.7 s
+edit high env_override rep 1 turn 6: read, 212 tokens (118 reasoning), 2.0 s
+edit high env_override rep 1 turn 7: edit, 306 tokens (12 reasoning), 1.9 s
+edit high env_override rep 1 turn 8: read, 94 tokens, 0.6 s
+edit high env_override rep 1 turn 9: read, 102 tokens, 0.8 s
+edit high env_override rep 1 turn 10: read, 353 tokens (259 reasoning), 3.7 s
+edit high env_override rep 1 turn 11: prose, 292 tokens, 2.6 s
+edit high env_override rep 1: 12 turns (read edit read read read edit read edit read read read prose), checks 0/3, 19.9 s
+edit high usage_error rep 1 turn 0: read, 69 tokens, 0.7 s
+edit high usage_error rep 1 turn 1: edit, 314 tokens (128 reasoning), 2.9 s
+edit high usage_error rep 1 turn 2: edit, 205 tokens (36 reasoning), 1.4 s
+edit high usage_error rep 1 turn 3: read, 71 tokens, 0.6 s
+edit high usage_error rep 1 turn 4: prose, 68 tokens, 0.8 s
+edit high usage_error rep 1: 5 turns (read edit edit read prose), checks 2/2, 6.4 s
+edit high convert_loop rep 1 turn 0: read, 55 tokens, 0.6 s
+edit high convert_loop rep 1 turn 1: edit, 332 tokens (106 reasoning), 2.4 s
+edit high convert_loop rep 1 turn 2: read, 80 tokens, 0.7 s
+edit high convert_loop rep 1 turn 3: prose, 66 tokens, 0.8 s
+edit high convert_loop rep 1: 4 turns (read edit read prose), checks 2/2, 4.6 s
+edit high rust_consts rep 1 turn 0: read, 69 tokens, 0.7 s
+edit high rust_consts rep 1 turn 1: edit, 471 tokens (118 reasoning), 3.3 s
+edit high rust_consts rep 1 turn 2: prose, 114 tokens, 1.0 s
+edit high rust_consts rep 1: 3 turns (read edit prose), checks 2/2, 5.0 s
+edit high extract_function rep 1 turn 0: read, 70 tokens, 0.5 s
+edit high extract_function rep 1 turn 1: edit, 390 tokens (56 reasoning), 2.8 s
+edit high extract_function rep 1 turn 2: prose, 73 tokens, 0.9 s
+edit high extract_function rep 1: 3 turns (read edit prose), checks 2/2, 4.2 s
+edit high docstrings rep 1 turn 0: read, 74 tokens, 0.7 s
+edit high docstrings rep 1 turn 1: edit, 352 tokens (49 reasoning), 2.8 s
+edit high docstrings rep 1 turn 2: read, 99 tokens, 0.9 s
+edit high docstrings rep 1 turn 3: prose, 73 tokens, 0.9 s
+edit high docstrings rep 1: 4 turns (read edit read prose), checks 3/3, 5.4 s
+edit high two_file_rename rep 1 turn 0: read, 83 tokens, 0.9 s
+edit high two_file_rename rep 1 turn 1: edit, 373 tokens (73 reasoning), 2.6 s
+edit high two_file_rename rep 1 turn 2: read, 147 tokens (9 reasoning), 1.2 s
+edit high two_file_rename rep 1 turn 3: read, 85 tokens, 0.7 s
+edit high two_file_rename rep 1 turn 4: prose, 316 tokens (131 reasoning), 2.8 s
+edit high two_file_rename rep 1: 5 turns (read edit read read prose), checks 4/4, 8.3 s
+edit high rewrite_small rep 1 turn 0: read, 69 tokens, 0.7 s
+edit high rewrite_small rep 1 turn 1: write, 457 tokens (15 reasoning), 3.2 s
+edit high rewrite_small rep 1 turn 2: prose, 95 tokens, 1.0 s
+edit high rewrite_small rep 1: 3 turns (read write prose), checks 2/2, 5.0 s
+edit high rewrite_medium rep 1 turn 0: read, 77 tokens, 0.8 s
+edit high rewrite_medium rep 1 turn 1: write, 1306 tokens (289 reasoning), 9.3 s
+edit high rewrite_medium rep 1 turn 2: read, 79 tokens (16 reasoning), 0.6 s
+edit high rewrite_medium rep 1 turn 3: read, 77 tokens (19 reasoning), 0.9 s, 1 tool errors
+edit high rewrite_medium rep 1 turn 4: read, 61 tokens, 0.5 s, 1 tool errors
+edit high rewrite_medium rep 1 turn 5: edit, 334 tokens (146 reasoning), 3.0 s
+edit high rewrite_medium rep 1 turn 6: prose, 246 tokens, 2.3 s
+edit high rewrite_medium rep 1: 7 turns (read write read read read edit prose), checks 3/3, 17.3 s
+edit off rename_helper rep 2 turn 0: read, 50 tokens, 0.5 s
+edit off rename_helper rep 2 turn 1: edit, 125 tokens, 1.1 s
+edit off rename_helper rep 2 turn 2: prose, 39 tokens, 0.6 s
+edit off rename_helper rep 2: 3 turns (read edit prose), checks 2/2, 2.3 s
+edit off add_param rep 2 turn 0: read, 52 tokens, 0.4 s
+edit off add_param rep 2 turn 1: edit, 136 tokens, 0.8 s
+edit off add_param rep 2 turn 2: prose, 41 tokens, 0.4 s
+edit off add_param rep 2: 3 turns (read edit prose), checks 2/2, 1.6 s
+edit off fix_comment rep 2 turn 0: read, 67 tokens, 0.7 s
+edit off fix_comment rep 2 turn 1: edit, 179 tokens, 1.4 s
+edit off fix_comment rep 2 turn 2: prose, 56 tokens, 0.5 s
+edit off fix_comment rep 2: 3 turns (read edit prose), checks 2/2, 2.7 s
+edit off env_override rep 2 turn 0: read, 61 tokens, 0.6 s
+edit off env_override rep 2 turn 1: edit, 211 tokens, 1.6 s
+edit off env_override rep 2 turn 2: prose, 200 tokens, 1.9 s
+edit off env_override rep 2: 3 turns (read edit prose), checks 0/3, 4.1 s
+edit off usage_error rep 2 turn 0: read, 49 tokens, 0.6 s
+edit off usage_error rep 2 turn 1: edit, 170 tokens, 1.2 s
+edit off usage_error rep 2 turn 2: read, 42 tokens, 0.6 s
+edit off usage_error rep 2 turn 3: prose, 81 tokens, 1.0 s
+edit off usage_error rep 2: 4 turns (read edit read prose), checks 2/2, 3.4 s
+edit off convert_loop rep 2 turn 0: read, 47 tokens, 0.6 s
+edit off convert_loop rep 2 turn 1: edit, 276 tokens, 1.8 s
+edit off convert_loop rep 2 turn 2: prose, 89 tokens, 1.0 s
+edit off convert_loop rep 2: 3 turns (read edit prose), checks 2/2, 3.4 s
+edit off rust_consts rep 2 turn 0: read, 42 tokens, 0.5 s
+edit off rust_consts rep 2 turn 1: edit, 333 tokens, 2.2 s
+edit off rust_consts rep 2 turn 2: prose, 79 tokens, 0.7 s
+edit off rust_consts rep 2: 3 turns (read edit prose), checks 2/2, 3.4 s
+edit off extract_function rep 2 turn 0: read, 43 tokens, 0.5 s
+edit off extract_function rep 2 turn 1: edit, 490 tokens, 2.8 s
+edit off extract_function rep 2 turn 2: prose, 55 tokens, 0.8 s
+edit off extract_function rep 2: 3 turns (read edit prose), checks 2/2, 4.1 s
+edit off docstrings rep 2 turn 0: read, 54 tokens, 0.4 s
+edit off docstrings rep 2 turn 1: edit, 289 tokens, 2.1 s
+edit off docstrings rep 2 turn 2: prose, 87 tokens, 0.9 s
+edit off docstrings rep 2: 3 turns (read edit prose), checks 3/3, 3.5 s
+edit off two_file_rename rep 2 turn 0: read, 119 tokens, 1.1 s
+edit off two_file_rename rep 2 turn 1: edit, 348 tokens, 2.4 s
+edit off two_file_rename rep 2 turn 2: prose, 96 tokens, 0.8 s
+edit off two_file_rename rep 2: 3 turns (read edit prose), checks 4/4, 4.4 s
+edit off rewrite_small rep 2 turn 0: read, 68 tokens, 0.7 s
+edit off rewrite_small rep 2 turn 1: write, 426 tokens, 2.9 s
+edit off rewrite_small rep 2 turn 2: prose, 83 tokens, 0.9 s
+edit off rewrite_small rep 2: 3 turns (read write prose), checks 2/2, 4.6 s
+edit off rewrite_medium rep 2 turn 0: read, 62 tokens, 0.6 s
+edit off rewrite_medium rep 2 turn 1: write, 1392 tokens, 7.8 s
+edit off rewrite_medium rep 2 turn 2: write, 941 tokens, 4.1 s
+edit off rewrite_medium rep 2 turn 3: prose, 120 tokens, 1.2 s
+edit off rewrite_medium rep 2: 4 turns (read write write prose), checks 3/3, 13.7 s
+edit high rename_helper rep 2 turn 0: read, 70 tokens, 0.7 s
+edit high rename_helper rep 2 turn 1: edit, 145 tokens (14 reasoning), 1.2 s
+edit high rename_helper rep 2 turn 2: prose, 85 tokens, 0.9 s
+edit high rename_helper rep 2: 3 turns (read edit prose), checks 2/2, 2.8 s
+edit high add_param rep 2 turn 0: read, 53 tokens, 0.6 s
+edit high add_param rep 2 turn 1: edit, 137 tokens, 0.8 s
+edit high add_param rep 2 turn 2: prose, 37 tokens, 0.4 s
+edit high add_param rep 2: 3 turns (read edit prose), checks 2/2, 1.8 s
+edit high fix_comment rep 2 turn 0: read, 68 tokens, 0.7 s
+edit high fix_comment rep 2 turn 1: edit, 231 tokens (91 reasoning), 1.8 s
+edit high fix_comment rep 2 turn 2: prose, 65 tokens, 0.7 s
+edit high fix_comment rep 2: 3 turns (read edit prose), checks 2/2, 3.2 s
+edit high env_override rep 2 turn 0: read, 49 tokens, 0.6 s
+edit high env_override rep 2 turn 1: edit, 469 tokens (143 reasoning), 3.6 s
+edit high env_override rep 2 turn 2: read, 75 tokens, 0.7 s
+edit high env_override rep 2 turn 3: prose, 185 tokens, 1.7 s
+edit high env_override rep 2: 4 turns (read edit read prose), checks 0/3, 6.6 s
+edit high usage_error rep 2 turn 0: read, 69 tokens, 0.7 s
+edit high usage_error rep 2 turn 1: read, 97 tokens (39 reasoning), 1.1 s, 1 tool errors
+edit high usage_error rep 2 turn 2: read, 62 tokens, 0.7 s, 1 tool errors
+edit high usage_error rep 2 turn 3: edit, 239 tokens (53 reasoning), 1.9 s
+edit high usage_error rep 2 turn 4: read, 62 tokens, 0.5 s
+edit high usage_error rep 2 turn 5: prose, 82 tokens, 1.0 s
+edit high usage_error rep 2: 6 turns (read read read edit read prose), checks 2/2, 5.8 s
+edit high convert_loop rep 2 turn 0: read, 79 tokens, 0.8 s
+edit high convert_loop rep 2 turn 1: edit, 380 tokens (121 reasoning), 2.7 s
+edit high convert_loop rep 2 turn 2: read, 99 tokens, 0.7 s
+edit high convert_loop rep 2 turn 3: prose, 79 tokens, 1.0 s
+edit high convert_loop rep 2: 4 turns (read edit read prose), checks 2/2, 5.2 s
+edit high rust_consts rep 2 turn 0: read, 50 tokens, 0.5 s
+edit high rust_consts rep 2 turn 1: edit, 436 tokens (102 reasoning), 3.0 s
+edit high rust_consts rep 2 turn 2: prose, 109 tokens, 0.9 s
+edit high rust_consts rep 2: 3 turns (read edit prose), checks 2/2, 4.5 s
+edit high extract_function rep 2 turn 0: read, 50 tokens, 0.6 s
+edit high extract_function rep 2 turn 1: edit, 493 tokens, 2.8 s
+edit high extract_function rep 2 turn 2: read, 97 tokens (37 reasoning), 1.1 s
+edit high extract_function rep 2 turn 3: edit, 99 tokens, 0.7 s
+edit high extract_function rep 2 turn 4: prose, 89 tokens, 0.8 s
+edit high extract_function rep 2: 5 turns (read edit read edit prose), checks 2/2, 6.1 s
+edit high docstrings rep 2 turn 0: read, 54 tokens, 0.6 s
+edit high docstrings rep 2 turn 1: edit, 293 tokens (31 reasoning), 2.2 s
+edit high docstrings rep 2 turn 2: prose, 44 tokens, 0.4 s
+edit high docstrings rep 2: 3 turns (read edit prose), checks 3/3, 3.2 s
+edit high two_file_rename rep 2 turn 0: read, 119 tokens, 1.2 s
+edit high two_file_rename rep 2 turn 1: edit, 379 tokens (39 reasoning), 2.6 s
+edit high two_file_rename rep 2 turn 2: read, 100 tokens (6 reasoning), 0.9 s
+edit high two_file_rename rep 2 turn 3: prose, 74 tokens, 0.8 s
+edit high two_file_rename rep 2: 4 turns (read edit read prose), checks 4/4, 5.6 s
+edit high rewrite_small rep 2 turn 0: read, 69 tokens, 0.7 s
+edit high rewrite_small rep 2 turn 1: write, 428 tokens (6 reasoning), 2.9 s
+edit high rewrite_small rep 2 turn 2: prose, 78 tokens, 0.7 s
+edit high rewrite_small rep 2: 3 turns (read write prose), checks 2/2, 4.3 s
+edit high rewrite_medium rep 2 turn 0: read, 71 tokens, 0.7 s
+edit high rewrite_medium rep 2 turn 1: read, 85 tokens (27 reasoning), 1.0 s, 1 tool errors
+edit high rewrite_medium rep 2 turn 2: read, 95 tokens, 0.7 s
+edit high rewrite_medium rep 2 turn 3: write, 1452 tokens (472 reasoning), 11.5 s
+edit high rewrite_medium rep 2 turn 4: prose, 227 tokens, 2.1 s
+edit high rewrite_medium rep 2: 5 turns (read read read write prose), checks 3/3, 15.9 s

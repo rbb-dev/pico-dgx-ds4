@@ -54,9 +54,10 @@ these a session holds, whether its pieces are in the pool or on the disk tier.
 drafter's windows and Engram's history (5.8 MiB a line: rings 40 layers x (131,072 + 4,096) B, carries 0.25 MiB, the
 drafter's windows 0.39 MiB; Engram's history is host memory, 4 B a position). A line holds one conversation at a time and no
 cache memory of its own. A request takes its conversation's line; else a free one; else the least recently used one whose
-conversation no request uses; else, with turns, the line of the request whose turn comes last. A batch step takes 16
-conversations (`ops::kMaxSess`), so a run takes at most 16 requests and the other live ones take turns (`--slice`, 64
-tokens). The dashboard shows one row a line. A prompt with more rows to compute than `--interleave-whole-rows` is processed in
+conversation no request uses; else, with turns, the line of the request whose turn comes last. A batch step takes 32
+conversations (`ops::kMaxSess`), so with the 32 served lines every live request rides the step; beyond that, or when requests of
+different window factors decode, the others take turns by the turn rule of `--wait-bound-ms` ([batching.md](batching.md#turns); `--slice`
+is a test control). The dashboard shows one row a line. A prompt with more rows to compute than `--interleave-whole-rows` is processed in
 pieces between the decoding sessions' steps ([interleave.md](interleave.md)).
 
 ### The chunk pool
@@ -96,8 +97,8 @@ with `DSGB10_VMM_POISON=1`).
   records (cache lists, bookmarks, the count, the image link, the flights' image rows) and the lines' rows are rewritten. A conversation on
   a line, a pinned or a running one, and a running request's image rows no longer hold a change back: nothing in the pool is tied to its
   number, which is turned into an address only when it is used. The move waits for the whole device first and takes about one decode
-  step to a few; the log line says what moved and how long each part took. `DSGB10_MOVE_CHECK=1` sums every moved pair on the device and
-  stops the rank when a pair differs. Only a quarter slot's number keeps the old rule (the split makes none when the disk tier is on).
+  step to a few; the log line says what moved and how long each part took. `DSGB10_MOVE_CHECK=1` (a served default; `0` turns it off) sums every
+  moved pair on the device and stops the rank when a pair differs. Only a quarter slot's number keeps the old rule (the split makes none when the disk tier is on).
 - **A chunk given back.** Every device access to a chunk is queued on the model's stream or a stream joined to it at each
   step, so a chunk given back can be taken again at once. With poison on, a chunk given back holds 0xFD and a taken one 0xFF
   until written.
@@ -128,7 +129,7 @@ evictable conversations name (`state_giveable`: a shared chunk counts when every
 lets idle lines go; their conversations stay in the pool and become evictable.
 
 Every chunk is free, named by a running request, or cache. A request is running while it is in flight and not paused between
-turns (`--slice`); a queued long prompt is running from its admission. Cache is everything else: stored conversations,
+turns (`--wait-bound-ms`); a queued long prompt is running from its admission. Cache is everything else: stored conversations,
 conversations kept on an idle or paused line, their bookmarks, their images in the disk tier's file, an open window no request
 needs. Cache gives way in this order: free chunks; stored conversations, least recently used first (the last piece to the
 disk tier, or dropped whole without one); the conversation on an idle or paused line (the line is detached: its state saved
