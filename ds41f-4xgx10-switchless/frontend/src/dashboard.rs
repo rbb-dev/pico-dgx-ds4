@@ -1490,7 +1490,7 @@ mod settings_tests {
         assert_eq!(v["extend"], false, "off in these stats");
         let v = settings_json(Some(&EngineStats { il_share: 40, extend: 1, ..Default::default() }));
         assert_eq!(v["extend"], true);
-        // the expert re-route: the checkbox shows what was asked for; pending while the engine has not applied it (a request in flight)
+        // the lossy MoE re-route: the checkbox shows what was asked for; pending while the engine has not applied it (a request in flight)
         let c = parse_settings(&json!({"lossy": true}), 1 << 20).unwrap();
         assert_eq!((c.lossy, c.extend), (1, -1), "only the re-route changes");
         assert_eq!(parse_settings(&json!({"lossy": false}), 1 << 20).unwrap().lossy, 0);
@@ -1549,7 +1549,7 @@ mod tests {
         has("--bg: #f2eee6;"); has("--ink: #161514;"); has("--bg: #0b0d0e;");
         has("--serif: 'Newsreader', Georgia, 'Times New Roman', serif;");
         has("--mono: 'IBM Plex Mono',");
-        // the longer context is a switch in the header beside the lossy re-route, not a box in the MAX CONTEXT tile
+        // the longer context is a switch in the header beside the lossy MoE re-route, not a box in the MAX CONTEXT tile
         has("const ext = headSwitch('extend', 'Allow 4M context',");
         has("const rep = headSwitch('loop_repair', 'LOOP REPAIR',"); has("rep.update(st.loop_repair || null, st);");  // Loop Repair's switch (repair.rs)
         has("h('div', { class: 'tiles' }, lossy.el, ext.el, rep.el, eng.el, names.el)");  // LOOP REPAIR after Allow 4M context
@@ -2035,7 +2035,7 @@ mod tests {
         gone("refs.sub");  // the model name is SERVED AS, the line count is LINES'
         has("'connected ' + dur(en.connected_s)"); gone("front-end up");
         has("'MAX CONTEXT'"); gone("'longest per request'"); gone("extend on"); gone("'CAPACITY'");
-        has("'LOSSY RE-ROUTE'"); has("il.lossy_pending ? ['Applying', true]"); gone("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
+        has("'LOSSY MoE RE-ROUTE'"); has("'Not recommended. "); has("il.lossy_pending ? ['Applying', true]"); gone("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
         has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the header's switch, labelled by the start window
         has("long ${il.reading === 1 ? 'prompt' : 'prompts'} · "); gone("being processed ·");
         has("'CONVERSATIONS'"); has("saved to SSD"); gone("on SSD only");

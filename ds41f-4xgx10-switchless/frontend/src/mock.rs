@@ -218,7 +218,7 @@ struct MockIl {
     keep_days: u64,
     extend: u64,
     engram_mib: u64,
-    lossy: u64,  // the expert re-route: the mock has nothing in flight, so it is in force at once
+    lossy: u64,  // the lossy MoE re-route: the mock has nothing in flight, so it is in force at once
 }
 
 impl Default for MockIl {

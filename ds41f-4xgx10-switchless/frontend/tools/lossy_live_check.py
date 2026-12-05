@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The expert re-route switched while requests run (the dashboard's LOSSY RE-ROUTE), checked through the front-end's own API.
+"""The lossy MoE re-route switched while requests run (the dashboard's LOSSY MoE RE-ROUTE), checked through the front-end's own API.
 
 Run it with nothing else on the engine (no users), the key on stdin:
   python3 -I lossy_live_check.py http://HOST:8000 [--streams 8] [--tokens 1200] [--limit-s 5] < KEY_FILE
@@ -121,7 +121,7 @@ def wait_for(cond, limit, step=0.2):
 
 
 try:
-    check(settings() == (False, False), "control: the re-route is off and nothing is pending")
+    check(settings() == (False, False), "control: the lossy MoE re-route is off and nothing is pending")
     ref = four_copies()
     check(len(set(ref)) == 1, "control: four copies of one greedy prompt sent together are equal (exact shared steps)")
     ss = [Stream(i) for i in range(STREAMS)]
@@ -134,7 +134,7 @@ try:
     check(wait_for(lambda: all(s.chunks >= b + 10 or s.finish for s, b in zip(ss, before)), 120),
           "every stream goes on after the switch (10 more chunks each)")
     on_copies = four_copies()
-    print(f"INFO  with the re-route on beside the streams, the four copies {'differ from' if on_copies[0] != ref[0] else 'equal'}"
+    print(f"INFO  with the lossy MoE re-route on beside the streams, the four copies {'differ from' if on_copies[0] != ref[0] else 'equal'}"
           " the reference (the control that the last comparison can see a change; not required)", flush=True)
     t_off = switch(False, LIMIT)
     check(t_off is not None, f"off while the streams run: in force, not pending, within {LIMIT:g} s"
@@ -148,8 +148,8 @@ finally:
     try:
         if settings() != (False, False):
             t = switch(False, 300)
-            print(f"INFO  the re-route put back off: {'in force after %.1f s' % t if t is not None else 'STILL NOT OFF after 300 s'}", flush=True)
+            print(f"INFO  the lossy MoE re-route put back off: {'in force after %.1f s' % t if t is not None else 'STILL NOT OFF after 300 s'}", flush=True)
     except Exception as e:  # noqa: BLE001
-        print(f"INFO  could not read or set the re-route at the end: {e!r}"[:200], flush=True)
+        print(f"INFO  could not read or set the lossy MoE re-route at the end: {e!r}"[:200], flush=True)
 print("lossy_live_check: " + ("FAILED" if fails else "passed"), flush=True)
 sys.exit(1 if fails else 0)

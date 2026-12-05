@@ -365,9 +365,9 @@ pub struct EngineStats {
     pub copy_rows_accepted_total: u64,
     pub copy_chance_pm: [u64; 4],
     pub copy_failing_requests_total: u64,
-    /// the expert re-route (CONFIG lossy): in force, 1 on, 0 off
+    /// the lossy MoE re-route (CONFIG lossy): in force, 1 on, 0 off
     pub lossy: u64,
-    /// the re-route asked for; differs from `lossy` while it waits for no request in flight
+    /// the lossy MoE re-route asked for; differs from `lossy` while it waits for no request in flight
     pub lossy_want: u64,
     /// a tenant's change that has not landed (the Engram cache's size, a window, the prefill loan): milliseconds since it was first not under
     /// way or landed (0: none wanted), and why (low byte: 1 under way, 2 no room now, 3 refused or failed and asked again after 300 s, 4 answered
@@ -637,7 +637,7 @@ pub struct ConfigFrame {
     /// --engram-cache-max-mib, applies it at a run boundary and cuts a size the pool cannot lend; an engine that does not
     /// know the field reads only the fields it has and ignores this one
     pub engram_mib: i64,
-    /// the expert re-route (lossy, faster with several users): 0 off, 1 on; the engine applies it when no request is in
+    /// the lossy MoE re-route (not recommended; faster with several users): 0 off, 1 on; the engine applies it when no request is in
     /// flight. Sent as the 16th field: fields 10 to 14 (the Engram size of each Spark, a fault build's test field) go as -1, kept
     pub lossy: i64,
 }
