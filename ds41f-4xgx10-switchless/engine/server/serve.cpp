@@ -601,6 +601,14 @@ int lcp_img(const Session& s, const std::vector<int32_t>& prompt, const std::vec
   return p;
 }
 
+// A request's prompt as the counts that size a restore read it: its ids and its images. A base's history is compared with
+// lcp_img there too, as the plan compares it, so a restore never prepares a fork point the plan will not use.
+struct PromptRef {
+  const std::vector<int32_t>* ids = nullptr;  // none: no prompt to compare (a restore counts the request's own need only)
+  const std::vector<fe::ImageSpan>* spans = nullptr;
+};
+PromptRef ask_of(const Request& r) { return {&r.prompt, &r.spans}; }
+
 // A run's time split for the log: host ms from its start to the prompt's tokens and state operations
 // issued (and their GPU time), the chunks' GPU time (Model::prefill_split; rows: steps of run_rows), host
 // ms from the first token to the decode command, and from it to the first sample.
@@ -746,7 +754,7 @@ class Server {
         ready_.pop_front();
         admit(std::move(rq));
       } else if (!wait_.empty() && start_wait_.may_try(now_s()) && !vit_gated(wait_.front()) && window_ready(wait_.front()) &&
-                 pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), &wait_.front().prompt) >= 0) {
+                 pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), ask_of(wait_.front())) >= 0) {
         Request rq = std::move(wait_.front());
         wait_.pop_front();
         admit(std::move(rq), true);
@@ -1379,7 +1387,7 @@ class Server {
   // The read-back has a budget (kStUnspill's count): the lists that must come back, then what the admission found spare for
   // bookmarks (pool_rules.h restore_budget), so that it leaves the numbers the request's reservation takes next (it is made
   // after this): a request admitted on its need finds it. `need` and `keep` are the request's, as mem_ok is asked.
-  void unspill(const fe::SubmitHeader& h, int fac, int need, const std::set<uint64_t>& keep, const std::vector<int32_t>& prompt, bool join_now = true) {
+  void unspill(const fe::SubmitHeader& h, int fac, int need, const std::set<uint64_t>& keep, const PromptRef& pr, bool join_now = true) {
     uint64_t id = h.session_id;
     Session* x = find_at(id, fac, &id);
     if (!x && h.base_session_id) id = h.base_session_id, x = find_at(id, fac, &id);
@@ -1390,16 +1398,16 @@ class Server {
     const model::Model::StateInfo si = m_.state_info(x->h);
     join_incomplete_ = false;
     if (si.split && join_now) {  // its quarter slots come back first: whole numbers before anything reads or writes them
-      const RestoreAsk ra = restore_ask(h.session_id, base, need, &prompt);
+      const RestoreAsk ra = restore_ask(h.session_id, base, need, pr);
       const bool mine = ra.found && ra.src_id == id;
       int64_t budget = m_.state_info(x->h).slots;  // not the request's conversation (a stop's spill): every slot, a number each
       if (mine) {
         // the count of this join (a read-back's rule): the lists that must come back, then what the admission found spare for
         // bookmarks (its own bookmarks' numbers included), read once in the pass that makes the reservation; each command carries what is left, never 0 (0 is no limit)
         MemCache mc;
-        const int s = x->slot >= 0 ? x->slot : pick_slot(keep, need, h.session_id, base, &prompt);
+        const int s = x->slot >= 0 ? x->slot : pick_slot(keep, need, h.session_id, base, pr);
         int64_t have = 0, want = 0;
-        mem_sums(s >= 0 ? s : 0, need, keep, h.session_id, base, &mc, &have, &want, &prompt);
+        mem_sums(s >= 0 ? s : 0, need, keep, h.session_id, base, &mc, &have, &want, pr);
         if (s < 0) have = want;
         budget = model::rules::join_budget(ra.split, ra.bookmarks, have, want);
         give_back((int)std::min<int64_t>(budget, (int64_t)ra.split + ra.bookmarks) + ra.on_disk, {}, h.session_id, base, -1, 0, "a conversation joined", false);
@@ -1415,9 +1423,9 @@ class Server {
     bool nothing_below = false;  // a fork at position 0 reads nothing: its base's pieces all lie above it
     {
       MemCache mc;
-      const int s = x->slot >= 0 ? x->slot : pick_slot(keep, need, h.session_id, base, &prompt);
+      const int s = x->slot >= 0 ? x->slot : pick_slot(keep, need, h.session_id, base, pr);
       int64_t have = 0, want = 0;
-      mem_sums(s >= 0 ? s : 0, need, keep, h.session_id, base, &mc, &have, &want, &prompt);
+      mem_sums(s >= 0 ? s : 0, need, keep, h.session_id, base, &mc, &have, &want, pr);
       const int back = mc.ask.on_disk;  // the lists below the need (a fork: below its fork point) that must come back
       asked = back;
       if (s < 0) have = want;           // no slot to count against: the lists only
@@ -1641,6 +1649,7 @@ class Server {
     if (vit_gated(rq)) return wait_.push_back(std::move(rq));  // an image of another request is between its blocks: it waits for the last block
     if (!rq.built && !build_prompt(rq)) return;  // kFlagPrefix: the prompt, once, from the history as it is after the session's request in flight
     note_image_ask(rq);
+    const PromptRef rq_pref = ask_of(rq);
     const Session* cs = find_at(rq.h.session_id, factor_for((int64_t)rq.prompt.size()));  // its session at its factor
     const int need = need_clamped(rq);
     const uint64_t sid = rq.h.session_id;
@@ -1663,12 +1672,12 @@ class Server {
       cs = find_at(rq.h.session_id, fac);
     }
     const auto blocked = [&] {
-      return (!cs || cs->slot < 0 || !fits(cs->slot, need) || !mem_ok(cs->slot, need, {}, sid, base, nullptr, &rq.prompt)) && pick_slot({}, need, sid, base, &rq.prompt) < 0;
+      return (!cs || cs->slot < 0 || !fits(cs->slot, need) || !mem_ok(cs->slot, need, {}, sid, base, nullptr, rq_pref)) && pick_slot({}, need, sid, base, rq_pref) < 0;
     };
     if (blocked()) {
       if (!(flying_.empty() && pfq_.empty() && rot_.empty() && (front || wait_.empty())) || imager_work()) {  // running requests hold the rest, or images are still to be made
                                                                                                           // that free what it needs (never answered "cannot hold" while they are): it waits
-        const RestoreAsk ask = restore_ask(sid, base, need, &rq.prompt);
+        const RestoreAsk ask = restore_ask(sid, base, need, rq_pref);
         std::printf("serve: req %llu waits for a slot: %d positions need %d numbers; its stored conversation holds %d in the pool "
                     "and needs %d back; %d free and unreserved, %lld more can be given back (the request's own conversation "
                     "excepted), of %d numbers in the pool\n",
@@ -1703,7 +1712,7 @@ class Server {
       if (s0 >= 0) {
         MemCache mc;
         int64_t have = 0, want = 0;
-        mem_sums(s0, need, {}, sid, base, &mc, &have, &want, &rq.prompt);
+        mem_sums(s0, need, {}, sid, base, &mc, &have, &want, ask_of(rq));
         std::vector<int> held;
         for (const auto& p : sn) held.push_back(p.second);
         plan = model::rules::rescue_drops(have, want, held);
@@ -1814,21 +1823,22 @@ class Server {
     std::vector<int32_t> cont;
     if (resume) cont = f.rq.prompt, cont.insert(cont.end(), f.out.begin(), f.out.end());
     const std::vector<int32_t>& prompt = resume ? cont : f.rq.prompt;
+    const PromptRef pref{&prompt, &f.rq.spans};
     const int n = (int)prompt.size();
     forget_evicted();
     // a split conversation's return: back to back with the request's own work when it fits a decode step's gap (or nobody decodes),
     // else the request is read as a long prompt whose first units are the join commands
     bool join_now = true;
     if (o_.kv_split && ja) {
-      const JoinAsk a = join_ask(h.session_id, f.fac, bk(h, f.fac), need_now(f), prompt);
+      const JoinAsk a = join_ask(h.session_id, f.fac, bk(h, f.fac), need_now(f), pref);
       if (a.found && il::return_asks(a.back, a.exch, a.disk) && il::join_in_units(a.est_ms, o_.kv_join_whole_ms, run_edge_ms(f), il_.gap_ms, !rot_.empty()) &&
           (a.disk == 0 || il::return_fits(a.disk, return_room(h.session_id, bk(h, f.fac)))))
         *ja = a, ja->deferred = true, join_now = false;
       else if (a.found) *ja = a;
     }
-    unspill(h, f.fac, need_now(f), {}, prompt, join_now);
+    unspill(h, f.fac, need_now(f), {}, pref, join_now);
     if (o_.kv_split && ja && join_incomplete_) {  // the back-to-back join stopped for want of a number: the rest are units, whatever the estimate said
-      *ja = join_ask(h.session_id, f.fac, bk(h, f.fac), need_now(f), prompt);
+      *ja = join_ask(h.session_id, f.fac, bk(h, f.fac), need_now(f), pref);
       ja->deferred = true;
     }
     const Session* src = find_at(h.session_id, f.fac);
@@ -1914,7 +1924,7 @@ class Server {
     s.owed_ms = owed_ms_;
     s.reader = L.begun || L.joining;  // a join in flight reads like a piece: a command, then the decoders' window
     s.queued = !L.begun && !L.joining;
-    const bool picked = !L.begun && pick_slot({}, need_long(L), L.f.rq.h.session_id, bkf(L.f), &L.f.rq.prompt) >= 0;
+    const bool picked = !L.begun && pick_slot({}, need_long(L), L.f.rq.h.session_id, bkf(L.f), ask_of(L.f.rq)) >= 0;
     s.reader_fits = !L.begun && il::begin_fits(picked, L.jw, now_s());
     pf_waits_ = splitpace::pf_start_waits(!L.begun && !L.joining, picked, L.start_waited);  // the front waits for the pool (read by the idle imager, the age and the rides)
     Long* cand = nullptr;  // the second reader's candidate: the first queued one of at most push_rows rows that fits
@@ -1922,12 +1932,12 @@ class Server {
       for (size_t i = 1; i < pfq_.size() && !cand; ++i) {
         Long& q = *pfq_[i];
         if (!q.begun && q.rows <= st.push_rows && il::may_begin_beside(L.f.img.rows > 0, q.f.img.rows > 0, q.joining) &&
-            il::begin_fits(pick_slot({L.f.rq.h.session_id}, need_long(q), q.f.rq.h.session_id, bkf(q.f), &q.f.rq.prompt) >= 0, q.jw, now_s()))
+            il::begin_fits(pick_slot({L.f.rq.h.session_id}, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()))
           cand = &q;
       }
     s.push_fits = cand != nullptr;
     const bool waiting = !wait_.empty() && start_wait_.may_try(now_s()) && !vit_gated(wait_.front()) && window_ready(wait_.front()) &&
-                         pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), &wait_.front().prompt) >= 0;
+                         pick_slot({}, need_clamped(wait_.front()), wait_.front().h.session_id, bkr(wait_.front()), ask_of(wait_.front())) >= 0;
     s.arrivals = !join_active() && (!ready_.empty() || waiting || io_.submit_waiting());  // a join is a store change: nothing is admitted meanwhile
     s.admitted_last = il_admitted_;
     const double t0 = now_s();
@@ -2128,11 +2138,11 @@ class Server {
     if (!wait_.empty()) {
       const Request& r = wait_.front();
       id = r.h.req_id;
-      ok = start_wait_.may_try(t) && !vit_gated(r) && window_ready(r) && pick_slot({}, need_clamped(r), r.h.session_id, bkr(r), &r.prompt) >= 0;
+      ok = start_wait_.may_try(t) && !vit_gated(r) && window_ready(r) && pick_slot({}, need_clamped(r), r.h.session_id, bkr(r), ask_of(r)) >= 0;
     } else if (!pfq_.empty() && pf_waits_ && !pf_reading()) {
       Long& L = *pfq_.front();
       id = L.f.rq.h.req_id;
-      ok = il::begin_fits(pick_slot({}, need_long(L), L.f.rq.h.session_id, bkf(L.f), &L.f.rq.prompt) >= 0, L.jw, t);
+      ok = il::begin_fits(pick_slot({}, need_long(L), L.f.rq.h.session_id, bkf(L.f), ask_of(L.f.rq)) >= 0, L.jw, t);
     }
     if (!ok || !id) return false;
     if (cb_granted_ == id) {  // a run was ended for it and it waits again: a miss
@@ -2312,6 +2322,7 @@ class Server {
       if ((int)cont.size() >= ctx_limit()) return ended_at_start(f, fe::kContext);
     }
     const std::vector<int32_t>& prompt = resume ? cont : f.rq.prompt;
+    const PromptRef pref{&prompt, &f.rq.spans};
     const int n = (int)prompt.size();
     r.tu = resume ? &r.resumed : &f.tu;  // the log splits a request's first run
     Turn& tu = *r.tu;
@@ -2321,7 +2332,7 @@ class Server {
       std::printf("serve: req %llu: the window of factor %d is not open; the request ends\n", (unsigned long long)h.req_id, fac);
       return ended_at_start(f, fe::kError);
     }
-    unspill(h, fac, need_now(f), keep, prompt);
+    unspill(h, fac, need_now(f), keep, pref);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     // Only a session of this request's factor can continue it (find_at/acquire): its own, else its base's. A request
@@ -2340,19 +2351,19 @@ class Server {
     const int need = need_now(f);
     const uint64_t sid = h.session_id, base = bk(h, fac);
     int s = S ? S->slot : -1;
-    if (s >= 0 && (!fits(s, need) || !mem_ok(s, need, keep, sid, base, nullptr, &prompt)))
+    if (s >= 0 && (!fits(s, need) || !mem_ok(s, need, keep, sid, base, nullptr, pref)))
       persist_slot(s, true, holds(sid, base)), s = -1;  // a small slot (the session moves to a big one), or memory only another slot has
     if (!S && src && src->slot >= 0) {
-      if (!flying_.count(src_id) && fits(src->slot, need) && mem_ok(src->slot, need, keep, sid, base, nullptr, &prompt)) s = src->slot;
+      if (!flying_.count(src_id) && fits(src->slot, need) && mem_ok(src->slot, need, keep, sid, base, nullptr, pref)) s = src->slot;
       else persist_slot(src->slot, false, holds(sid, base));
     }
-    if (s < 0) s = pick_slot(keep, need, sid, base, &prompt);
-    if (s < 0) return begin_waits(f, "no slot", -1, need, keep, sid, base, &prompt);
+    if (s < 0) s = pick_slot(keep, need, sid, base, pref);
+    if (s < 0) return begin_waits(f, "no slot", -1, need, keep, sid, base, pref);
     const bool src_live = src && src->slot == s;
     // the session that holds slot s (unless it is the fork's own base) leaves the line first, in a command of its own:
     // its numbers then belong to a conversation no line holds, which room_for may evict for this request
     if (slot_[s] && slot_[s] != sid && !src_live) persist_slot(s, true, holds(sid, base));
-    if (!room_for(s, need, keep, sid, base, &prompt)) return begin_waits(f, "no room", s, need, keep, sid, base, &prompt);
+    if (!room_for(s, need, keep, sid, base, pref)) return begin_waits(f, "no room", s, need, keep, sid, base, pref);
     wait_logged_ = 0;
     int p = src ? std::min(lcp_img(*src, prompt, f.rq.spans), n - 1) : 0;
     if (src && join_incomplete_) {  // the join stopped for want of a number: the restart is planned from what is whole, never past the first slot the store's guard would cut at
@@ -2396,7 +2407,7 @@ class Server {
       // one count with the request's own reservation (room_for above): the copy's numbers must not come out of what the
       // reservation was admitted against
       if (cow > 0)
-        give_back(room_n(s, need, keep, sid, base, &prompt) + cow, keep, sid, base, s, 0,
+        give_back(room_n(s, need, keep, sid, base, pref) + cow, keep, sid, base, s, 0,
                   "a request and its copy at the restart point");
     }
     std::vector<StateOp> v, pv;  // pv: a fork's base's turn on this line, saved after the reservation
@@ -2501,7 +2512,7 @@ class Server {
   // pf_begin's third answer: the request stays as it was (a read-back and the line's detach are all it did), the count that let it
   // in disagrees with what the pool can give. One line a request; each retry is the caller's.
   Begin begin_waits(const Flight& f, const char* what, int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base,
-                    const std::vector<int32_t>* pr) {
+                    PromptRef pr) {
     if (wait_logged_ != f.rq.h.req_id) {
       wait_logged_ = f.rq.h.req_id;
       int t = s;
@@ -2886,7 +2897,7 @@ class Server {
   }
   // What the request continues from, read at the moment of the count (never kept across passes: the base may be rewritten
   // meanwhile): its own conversation, else its fork's base. The lists that hold positions below `upto` (the request's need for
-  // its own conversation; the fork point p = min(lcp(base history, prompt), n - 1), as the plan computes it, for a base), those
+  // its own conversation; the fork point p = min(lcp_img(base, prompt), n - 1), as the plan computes it, for a base), those
   // in the pool and those only on the disk, the bookmarks' numbers on the disk, and the copies a fork makes at p. mem_ok's want
   // takes the lists in the pool off (they become the slot's) and leaves the bookmarks out (they come back into what is spare:
   // unspill's budget).
@@ -2899,7 +2910,7 @@ class Server {
     int64_t bookmarks = 0;         // its bookmarks' numbers on the disk
     int64_t cow = 0;               // a fork's copies at p
   };
-  RestoreAsk restore_ask(uint64_t sid, uint64_t base, int need, const std::vector<int32_t>* pr) const {
+  RestoreAsk restore_ask(uint64_t sid, uint64_t base, int need, PromptRef pr) const {
     RestoreAsk a;
     auto it = sid ? sess_.find(sid) : sess_.end();
     int upto = need;
@@ -2907,7 +2918,7 @@ class Server {
       it = sess_.find(base);
       if (it != sess_.end()) {
         a.fork = true;
-        const int p = pr && !pr->empty() ? std::min(lcp(it->second.hist, *pr), (int)pr->size() - 1) : 0;
+        const int p = pr.ids && !pr.ids->empty() ? std::min(lcp_img(it->second, *pr.ids, *pr.spans), (int)pr.ids->size() - 1) : 0;
         upto = std::max(0, p);
         a.cow = (int64_t)m_.state_cow_numbers(it->second.h, -1, p);
       }
@@ -2930,7 +2941,7 @@ class Server {
   }
   // What the reservation of slot s still needs from free and given-back numbers (room_for, the copy at the restart
   // point): the same count, read now, with the slot's own commitment taken off.
-  int64_t room_n(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, const std::vector<int32_t>* pr) const {
+  int64_t room_n(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, PromptRef pr) const {
     const RestoreAsk a = restore_ask(sid, base, need, pr);
     return model::rules::room_want((int64_t)m_.slot_chunks_for(s, need), credit_of(s, a), img_extra(sid)) - own(s, keep, sid, base);
   }
@@ -2964,7 +2975,7 @@ class Server {
   // pool, what the store holds under unused sessions: room_for, Model::slot_reserve) must cover it. The request's own
   // session and base on disk count as restored first (restore_ask, want_of). Without the pool: always.
   bool mem_ok(int s, int need, const std::set<uint64_t>& keep, uint64_t sid = 0, uint64_t base = 0, MemCache* mc = nullptr,
-              const std::vector<int32_t>* pr = nullptr) const {
+              PromptRef pr = {}) const {
     MemCache tmp;
     MemCache& c = mc ? *mc : tmp;
     if (!c.ex) c.ask = restore_ask(sid, base, need, pr), c.img = img_extra(sid), c.ex = true;
@@ -3011,7 +3022,7 @@ class Server {
   }
   // mem_ok's two sums whole (no early stop): what the pool can give the request in slot s, and what it needs
   void mem_sums(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, MemCache* mc, int64_t* have_out,
-                int64_t* want_out, const std::vector<int32_t>* pr = nullptr) const {
+                int64_t* want_out, PromptRef pr = {}) const {
     MemCache& c = *mc;
     if (!c.ex) c.ask = restore_ask(sid, base, need, pr), c.img = img_extra(sid), c.ex = true;
     const int64_t have = m_.slot_spare() + own(s, keep, sid, base);
@@ -3033,7 +3044,7 @@ class Server {
   // flight leave their slots (their state saved to the store, their chunks back to the pool) until the pool can
   // commit it, counting what the store will give back at the reservation (giveable, with every slot's session left
   // alone: what Model::slot_reserve does). false when only running requests hold the rest (the caller waits)
-  bool room_for(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, const std::vector<int32_t>* pr = nullptr) {
+  bool room_for(int s, int need, const std::set<uint64_t>& keep, uint64_t sid, uint64_t base, PromptRef pr = {}) {
     char why[48];
     std::snprintf(why, sizeof why, "a request of %d positions", need);
     return give_back(room_n(s, need, keep, sid, base, pr), keep, sid, base, s, 0, why);
@@ -3080,7 +3091,7 @@ class Server {
   // slot of a session in `keep`. -1: none. (sid, base: the request's session and its base, whose stored state the
   // store keeps.)
   int pick_slot(const std::set<uint64_t>& keep, int need = 0, uint64_t sid = 0, uint64_t base = 0,
-                const std::vector<int32_t>* pr = nullptr) const {
+                PromptRef pr = {}) const {
     const int ns = (int)slot_.size();
     const int big = m_.slot_ctx(0);
     MemCache mc;
@@ -3259,11 +3270,12 @@ class Server {
         }
       }
       const Session* it = find_at(f.rq.h.session_id, f.fac);  // its session at its factor (none after a crossing)
+      const PromptRef f_pref = ask_of(f.rq);
       const int need = need_now(f);
       const bool live = it && it->slot >= 0 && fits(it->slot, need);
       if (live) ++holders;
       if (f.parked && !live) {  // parked on the SSD: back oldest first, when no holder waits to grow and the pool holds its whole need
-        const bool holds = pick_slot(keep, need, f.rq.h.session_id, bkf(f), &f.rq.prompt) >= 0;
+        const bool holds = pick_slot(keep, need, f.rq.h.session_id, bkf(f), f_pref) >= 0;
         if (f.t_parked != park_oldest || !reclaim::park_may_resume(ext_last_, holds)) {
           ++pool_waits;
           wait_say(f.rq, fe::kWaitParked, "parked on the SSD so that others can finish");
@@ -3277,7 +3289,7 @@ class Server {
         ++park_return_total_;
         wait_end(f.rq, "it goes on from the SSD");
       }
-      if (!live && pick_slot(keep, need, f.rq.h.session_id, bkf(f), &f.rq.prompt) < 0) {
+      if (!live && pick_slot(keep, need, f.rq.h.session_id, bkf(f), f_pref) < 0) {
         ++pool_waits;
         wait_say(f.rq, fe::kWaitSlot, "no line can be had for it to go on");
         later.push_back(std::move(f));
@@ -3290,7 +3302,7 @@ class Server {
         const int s = it->slot;
         // the pool must hold it: first by the count (mem_ok), then in fact (the lines that count was based on let their
         // conversations go); a flight that waits is paused for the next pass, and an extender after it may detach its line
-        const bool room = mem_ok(s, need, keep, f.rq.h.session_id, bkf(f), nullptr, &f.rq.prompt) && room_for(s, need, keep, f.rq.h.session_id, bkf(f), &f.rq.prompt);
+        const bool room = mem_ok(s, need, keep, f.rq.h.session_id, bkf(f), nullptr, f_pref) && room_for(s, need, keep, f.rq.h.session_id, bkf(f), f_pref);
         const int left = f.upto - (int)(f.rq.prompt.size() + f.out.size());
         if (!room && reclaim::ext_blocks(left)) {  // (b): only when its reservation is used up; else it runs on with what it holds
           ++ext_waits, ++pool_waits;
@@ -4277,13 +4289,13 @@ class Server {
   bool join_incomplete_ = false;  // unspill's join left a list entry below `upto` a slot: the request waits as the units of its read
   int fork_base_ = -1;  // a fork's base, put back on the pending list when the fork's setup is done
   il::JoinCost jc_;                // the per-piece times of a return: taken back, exchanged, read from the SSD (interleave.h)
-  JoinAsk join_ask(uint64_t sid, int fac, uint64_t base, int need, const std::vector<int32_t>& prompt) {
+  JoinAsk join_ask(uint64_t sid, int fac, uint64_t base, int need, const PromptRef& pr) {
     JoinAsk a;
     uint64_t id = sid;
     Session* x = find_at(sid, fac, &id);
     if (!x && base) id = base, x = find_at(base, fac, &id);
     if (!x) return a;
-    const RestoreAsk ra = restore_ask(sid, base, need, &prompt);
+    const RestoreAsk ra = restore_ask(sid, base, need, pr);
     if (!ra.found || ra.src_id != id) return a;
     a.found = true, a.h = x->h, a.key = id, a.upto = ra.upto, a.disk = ra.on_disk;
     m_.state_join_plan(x->h, ra.upto, &a.back, &a.exch);
