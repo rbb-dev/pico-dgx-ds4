@@ -515,6 +515,10 @@ struct Session {
                                // `factor` while another entry holds the id (Server::alt_)
   int slot = -1;               // the slot whose working state is this session's (-1: none, the store's only)
   std::vector<int32_t> hist;   // the tokens whose state the session holds: positions [0, size); empty while ids_out
+  // the images in hist (start, rows, hash), as the request that wrote them sent them. Every image position holds the same id
+  // (kImageTokenId), so lcp() alone cannot tell two images of one size apart: lcp_img() stops at the first image not held here.
+  // Not kept across a restart: empty = no image known, and reuse then stops at the first image.
+  std::vector<fe::ImageSpan> img;
   bool ids_out = false;        // the ids are in the ids file (<ids_dir>/<h>.ids), not in `hist`: Server::need_ids reads them back
   size_t ids_n = 0;            // their count while ids_out
   size_t len() const { return ids_out ? ids_n : hist.size(); }  // positions the history holds, wherever the ids are
@@ -578,6 +582,19 @@ int lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
   size_t i = 0;
   while (i < n && a[i] == b[i]) ++i;
   return (int)i;
+}
+
+// The common prefix of a session's history and a prompt, stopped at the first image of the prompt that the session does not
+// hold with the same start, rows and hash: a different image of the same size has the same ids, and its state must not be reused.
+int lcp_img(const Session& s, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans) {
+  int p = lcp(s.hist, prompt);
+  for (const fe::ImageSpan& r : spans) {  // in order (checked at submit)
+    if ((int)r.start >= p) break;
+    bool held = false;
+    for (const fe::ImageSpan& t : s.img) held = held || (t.start == r.start && t.rows == r.rows && t.hash == r.hash);
+    if (!held) return (int)r.start;
+  }
+  return p;
 }
 
 // A run's time split for the log: host ms from its start to the prompt's tokens and state operations
@@ -1800,7 +1817,7 @@ class Server {
     const Session* src = find_at(h.session_id, f.fac);
     if (!src && h.base_session_id) src = find_at(h.base_session_id, f.fac);
     if (!src) return n;
-    const int p = std::min(lcp(src->hist, prompt), n - 1);
+    const int p = std::min(lcp_img(*src, prompt, f.rq.spans), n - 1);
     return n - choose(*src, src->slot >= 0, p, n).q;
   }
 
@@ -2316,7 +2333,7 @@ class Server {
     if (slot_[s] && slot_[s] != sid && !src_live) persist_slot(s, true, holds(sid, base));
     if (!room_for(s, need, keep, sid, base, &prompt)) return begin_waits(f, "no room", s, need, keep, sid, base, &prompt);
     wait_logged_ = 0;
-    int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
+    int p = src ? std::min(lcp_img(*src, prompt, f.rq.spans), n - 1) : 0;
     if (src && join_incomplete_) {  // the join stopped for want of a number: the restart is planned from what is whole, never past the first slot the store's guard would cut at
       p = model::rules::whole_below(p, [&](int u) { return lists_split(src->h, u); });
     }
@@ -2408,6 +2425,7 @@ class Server {
     S->file_ok = false;  // the run changes the history: its ids file is stale (kept until the idle ids replace it)
     prefix::lose_below(&S->ep, (uint64_t)q, [&] { return new_epoch(); });  // the epoch's first site: the history is cut below what a DONE reported
     S->hist.assign(prompt.begin(), prompt.begin() + q);
+    S->img = f.rq.spans;  // the request's images: those below q are the base's too (lcp_img), the rest are written by this prefill
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
