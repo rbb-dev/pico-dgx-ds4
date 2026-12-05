@@ -281,7 +281,7 @@ fn spans(h: &Value, n_records: usize, max_rows: usize) -> Result<(Vec<u32>, Vec<
             return Err("image encoder: bad span".into());
         }
         rows.push(r as u32);
-        hashes.push(i.get("hash").and_then(Value::as_u64).unwrap_or(0));
+        hashes.push(i.get("hash").and_then(Value::as_u64).ok_or("image encoder: an image without its hash")?);
     }
     let total: usize = rows.iter().map(|&r| r as usize).sum();
     if total > max_rows {
@@ -352,7 +352,8 @@ fn image_frame(h: &Value) -> Result<(u32, u64, (u16, u16), usize), String> {
     if r as usize > MAX_PIXEL_ROWS {
         return Err(format!("cannot read the image: it takes {r} rows, over the {MAX_PIXEL_ROWS} an image takes"));
     }
-    Ok((r as u32, i.get("hash").and_then(Value::as_u64).unwrap_or(0), (n_h as u16, n_w as u16), PATCH_BYTES * n_h as usize * n_w as usize))
+    let hash = i.get("hash").and_then(Value::as_u64).ok_or("image encoder: an image without its hash")?;
+    Ok((r as u32, hash, (n_h as u16, n_w as u16), PATCH_BYTES * n_h as usize * n_w as usize))
 }
 
 /// The images' padded pixels from the media worker, as the SUBMIT's pixel part (`encode_pixels_counted` with the frame stage's
@@ -734,6 +735,17 @@ pub(crate) mod tests {
         assert!(t0.elapsed() < Duration::from_secs(5), "refused from the reply's header, without waiting for rows");
         // 40 of them are exactly 39,760: allowed
         assert!(spans(&reply_with_rows(&[994; 40]), 40, DEFAULT_MAX_IMAGE_ROWS).is_ok());
+    }
+
+    #[test]
+    fn an_image_without_its_hash_is_refused() {
+        // with no hash every image would compare as one (hash 0) in the front-end's and the engine's reuse checks
+        let no_hash = json!({"ok": true, "images": [{"rows": 3}]});
+        assert_eq!(spans(&no_hash, 1, DEFAULT_MAX_IMAGE_ROWS).unwrap_err(), "image encoder: an image without its hash");
+        let frame = json!({"image": {"rows": rows_of_grid(1, 1), "grid": [1, 1]}});
+        assert_eq!(image_frame(&frame).unwrap_err(), "image encoder: an image without its hash");
+        let with_hash = json!({"image": {"rows": rows_of_grid(1, 1), "grid": [1, 1], "hash": 7}});
+        assert_eq!(image_frame(&with_hash).unwrap().1, 7);
     }
 
     #[tokio::test]

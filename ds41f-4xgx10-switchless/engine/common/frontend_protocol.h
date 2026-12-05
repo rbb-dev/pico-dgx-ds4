@@ -77,7 +77,7 @@ struct SubmitPrefix {
 struct ImageSpan {
   uint32_t start;
   uint32_t rows;
-  uint64_t hash;  // of the image's bytes (logs)
+  uint64_t hash;  // of the image's bytes: a session's rows of an image are reused only for the same hash at the same place
 };
 constexpr int kImageDim = 5120;
 constexpr uint32_t kMaxImages = 100;
