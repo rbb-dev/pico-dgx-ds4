@@ -15,10 +15,10 @@
 
 use super::*;
 use deepseek_recipe::anthropic::MessagesRequest;
-use deepseek_recipe::openai::ResponsesRequest;
+use deepseek_recipe::openai::{ChatCompletionRequest, ResponsesRequest};
 use deepseek_recipe::request::{ConversationRequest, ConversionError, ConversionOptions, ModelVersion, ProtocolRequest, WebSearchBehavior};
 use deepseek_recipe::response::{Accumulate, ProtocolResponse};
-use deepseek_recipe::stream::{ChunkGenerator, InferenceChunk, InferenceFinishReason, PromptUsage, StreamProcessor};
+use deepseek_recipe::stream::{ChunkGenerator, InferenceChunk, InferenceFinishReason, PromptUsage, StreamProcessor, ThinkingInitialStage};
 use deepseek_recipe_core::multimodal::ImageSource;
 use deepseek_recipe_encoding::dsv41::DeepseekV41Encoding;
 use deepseek_recipe_encoding::PromptEncoding;
@@ -36,6 +36,8 @@ const RECIPE_IMAGE: &str = "<｜image｜>";
 enum Api {
     Messages,
     Responses,
+    /// OpenAI's chat completions (/v1/chat/completions)
+    Chat,
 }
 
 type ChunkOf<T> = <<<T as ProtocolRequest>::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk;
@@ -48,6 +50,10 @@ pub(super) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
     serve::<ResponsesRequest>(app, headers, body, Api::Responses).await
 }
 
+pub(super) async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    serve::<ChatCompletionRequest>(app, headers, body, Api::Chat).await
+}
+
 /// Anthropic's token count: the prompt the request would render, tokenised (an image counts as its one placeholder: its
 /// rows are known only once the media worker has read it).
 pub(super) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -55,7 +61,7 @@ pub(super) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
     if check_auth(&app, &headers).is_err() {
         return api_error(api, StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key");
     }
-    let (cr, _) = match convert::<MessagesRequest>(&app.cfg, &body, &app.repair) {
+    let (cr, _) = match convert::<MessagesRequest>(&app.cfg, &body, &app.repair, Api::Messages) {
         Ok(c) => c,
         Err(r) => return api_error(api, r.0, &r.1, r.2),
     };
@@ -101,6 +107,7 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
     cfg: &ServerConfig,
     body: &[u8],
     repair: &crate::repair::LoopRepair,
+    api: Api,
 ) -> Result<(ConversationRequest, Asked), ApiError> {
     let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), m);
     let mut req: Value = serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON: {e}")))?;
@@ -112,15 +119,22 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
     let key_label = key_label(r.get("user").or_else(|| r.get("metadata").and_then(|m| m.get("user_id"))));
     let fnum = |k: &str| r.get(k).filter(|v| !v.is_null()).map(|v| num_f64(v).ok_or(format!("{k} must be a number"))).transpose();
     let mut temperature = fnum("temperature").map_err(bad)?.map_or(cfg.default_temperature, |t| t as f32);
-    let mut top_p = fnum("top_p").map_err(bad)?.map_or(cfg.default_top_p, |t| t as f32);
+    let asked_top_p = fnum("top_p").map_err(bad)?;
+    let mut top_p = asked_top_p.map_or(cfg.default_top_p, |t| t as f32);
     if !(0.0..=100.0).contains(&temperature) || !(0.0..=1.0).contains(&top_p) {
         return Err(bad("temperature must be >= 0 and top_p in [0, 1]".into()));
     }
-    if top_p == 0.0 {
-        temperature = 0.0;
-        top_p = 1.0;
-    }
     let dump = if cfg.dump_dir.is_some() { req.clone() } else { Value::Null };
+    // top_p 0 (or one too small for the sampler's f32), the request's or the server's default, is greedy. OpenAI's chat and
+    // Responses APIs allow 0 (top_p minimum 0); DeepSeek's range starts above it, so recipe does not see a client's 0 there. Anthropic's
+    // reference lists no top_p: /v1/messages keeps recipe's range. The client's temperature stays for recipe's checks.
+    let greedy = top_p == 0.0;
+    if greedy && matches!(api, Api::Chat | Api::Responses) {
+        req.as_object_mut().unwrap().remove("top_p");
+    }
+    if greedy {
+        (temperature, top_p) = (0.0, 1.0);
+    }
     req.as_object_mut().unwrap().insert("model".into(), json!(model));
     let typed: T = serde_json::from_value(req).map_err(|e| bad(format!("invalid request body: {e}")))?;
     let cr = typed.convert(options(cfg)).map_err(|e: ConversionError| {
@@ -128,7 +142,259 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
         let r = e.into_error_response();
         ApiError(status, r.error.r#type, r.error.message)
     })?;
+    let mut cr = cr;
+    // the Responses object echoes the top_p the client asked for (OpenAI's Response.top_p), not recipe's default for a missing one
+    if let (true, Some(e)) = (asked_top_p.is_some() && greedy && api == Api::Responses, cr.response_options.responses_echo.as_mut()) {
+        e.top_p = 0.0;
+    }
     Ok((cr, Asked { model, ablit, key_label, temperature, top_p, dump }))
+}
+
+/// What the chat route takes from a request that recipe does not carry: vLLM's and SGLang's sampling extensions.
+#[derive(Default)]
+struct ChatExtras {
+    top_k: u32,
+    stop_ids: Vec<u32>,
+    ignore_eos: bool,
+    /// OpenAI's int64 seed as the sampler's 64 bits (recipe takes only [0, 2^63))
+    seed: Option<u64>,
+    /// the continued reasoning ends where it stands and the reply is the answer (this front end's prefix-continuation extension, for
+    /// Loop Repair's clients): `</think>` closes the prompt and recipe's parser starts in the content
+    close_reasoning: bool,
+}
+
+/// The chat route's translation onto recipe's request: what OpenAI's and DeepSeek's APIs accept and
+/// recipe 0.2.0 refuses or misreads is written in recipe's form, and the engine's own sampling fields are taken out. Every
+/// other rule is recipe's (OpenAI's and DeepSeek's documented 400s included).
+fn chat_prepass(req: &mut Value, cap: u32, default_thinking: bool) -> Result<ChatExtras, String> {
+    let r = req.as_object_mut().ok_or("the request body must be a JSON object")?;
+    let mut x = ChatExtras::default();
+    // audio output is refused, as the official APIs refuse what a model cannot give (recipe ignores the fields)
+    let audio_out = r.get("modalities").and_then(Value::as_array).is_some_and(|m| m.iter().any(|v| v.as_str() == Some("audio")))
+        || r.get("audio").is_some_and(|a| !a.is_null());
+    if audio_out {
+        return Err("audio output is not supported: this model writes text only (modalities [\"text\"])".into());
+    }
+    r.remove("modalities");
+    if let Some(n) = r.get("n").filter(|v| !v.is_null()) {
+        if num_i64(n) != Some(1) {
+            return Err("only n = 1 is supported".into());
+        }
+        r.remove("n");
+    }
+    // an integral float where recipe's typed fields take integers (4096.0), read as the integer
+    for k in ["max_tokens", "max_completion_tokens"] {
+        if let Some(i) = r.get(k).and_then(num_i64) {
+            r.insert(k.into(), json!(i));
+        }
+    }
+    // OpenAI's seed is an int64: a negative one is taken as its bits, as the chat route took it; the sampler's, not recipe's
+    if let Some(s) = r.remove("seed").filter(|s| !s.is_null()) {
+        x.seed = Some(num_i64(&s).ok_or("seed must be an integer")? as u64);
+    }
+    if let Some(k) = r.remove("top_k").filter(|k| !k.is_null()) {
+        x.top_k = num_f64(&k).ok_or("top_k must be a number")?.max(0.0) as u32;
+    }
+    if let Some(Value::Array(a)) = r.remove("stop_token_ids") {
+        x.stop_ids = a.iter().filter_map(|v| num_i64(v).map(|i| i as u32)).collect();
+    }
+    x.ignore_eos = truthy(r.remove("ignore_eos").as_ref());
+    // accepted without effect (recipe 0.2.0 would refuse some of them)
+    for k in ["logprobs", "top_logprobs", "parallel_tool_calls", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p"] {
+        r.remove(k);
+    }
+    if !truthy(r.get("stream")) {
+        r.remove("stream_options"); // OpenAI: only with stream; DeepSeek refuses it otherwise
+    }
+    // OpenAI's current name for the limit, over the deprecated max_tokens; a limit above the cap is the cap
+    if let Some(m) = r.remove("max_completion_tokens").filter(|m| !m.is_null()) {
+        r.insert("max_tokens".into(), m);
+    }
+    if r.get("max_tokens").and_then(num_f64).is_some_and(|m| m > cap as f64) {
+        r.insert("max_tokens".into(), json!(cap));
+    }
+    // OpenAI's legacy `functions`
+    let function_call = r.remove("function_call");
+    let mut named_function_call = false;
+    if let Some(Value::Array(f)) = r.remove("functions") {
+        if !r.contains_key("tools") {
+            r.insert("tools".into(), Value::Array(f.into_iter().map(|f| json!({"type": "function", "function": f})).collect()));
+            // its legacy chooser as tool_choice: "none", "auto", or {"name": ...} for that function
+            match function_call {
+                Some(Value::String(s)) if !r.contains_key("tool_choice") => {
+                    r.insert("tool_choice".into(), json!(s));
+                }
+                Some(Value::Object(o)) if !r.contains_key("tool_choice") => {
+                    named_function_call = true;
+                    r.insert("tool_choice".into(), json!({"type": "function", "function": {"name": o.get("name").cloned().unwrap_or(Value::Null)}}));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(Value::Array(tools)) = r.get_mut("tools") {
+        for t in tools.iter_mut().filter_map(Value::as_object_mut) {
+            t.entry("type").or_insert(json!("function"));
+            if let Some(f) = t.get_mut("function").and_then(Value::as_object_mut) {
+                f.remove("strict"); // recipe has no strict mode; OpenAI SDKs set it
+            }
+        }
+    }
+    // Thinking and effort by the chat route's rule, written in recipe's fields: every switch clients send
+    // (DeepSeek's `thinking`, a plain boolean, chat_template_kwargs.thinking / .enable_thinking, OpenRouter's reasoning.enabled),
+    // every effort field (top-level, chat_template_kwargs, reasoning.effort); any off-switch or effort `none` wins. A request
+    // that names none of them is left alone: recipe applies the served default.
+    let ctk = r.get("chat_template_kwargs").and_then(Value::as_object);
+    let reasoning = r.get("reasoning").and_then(Value::as_object);
+    let given = |v: Option<&Value>| v.filter(|v| !v.is_null()).cloned();
+    let top_effort = given(r.get("reasoning_effort"));
+    let template_effort = given(ctk.and_then(|c| c.get("reasoning_effort")));
+    let nested_effort = given(reasoning.and_then(|c| c.get("effort")));
+    let nested_reasoning_effort = given(reasoning.and_then(|c| c.get("reasoning_effort")));
+    let mut effort_off = false;
+    for e in [&top_effort, &template_effort, &nested_effort, &nested_reasoning_effort].into_iter().flatten() {
+        effort_off |= effort_budget(Some(e), 75)? == 0;
+    }
+    let switch = |v: Option<&Value>| v.filter(|v| !v.is_null()).map(|v| truthy(Some(v)));
+    let switches = [
+        r.get("thinking").filter(|v| !v.is_null()).map(thinking_switch).transpose()?.flatten(),
+        switch(ctk.and_then(|c| c.get("thinking"))),
+        switch(ctk.and_then(|c| c.get("enable_thinking"))),
+        switch(reasoning.and_then(|c| c.get("enabled"))),
+    ];
+    let nested = given(reasoning.and_then(|c| c.get("effort").or_else(|| c.get("reasoning_effort"))));
+    let effort = template_effort.as_ref().or(top_effort.as_ref()).or(nested.as_ref()).map(|e| effort_budget(Some(e), 75)).transpose()?;
+    let off = effort_off || switches.contains(&Some(false));
+    let on = switches.contains(&Some(true)) || top_effort.is_some() || nested_effort.is_some();
+    for k in ["thinking", "chat_template_kwargs", "reasoning", "reasoning_effort"] {
+        r.remove(k);
+    }
+    // thinking = no off-switch and (an on-switch or the served default); an effort inside chat_template_kwargs only says how much
+    let thinking = !off && (on || default_thinking);
+    // DeepSeek refuses a forced choice in thinking mode; said in the legacy field's own name when the request used it
+    if named_function_call && thinking {
+        return Err("a named function_call is not supported in thinking mode; send thinking {\"type\": \"disabled\"} with it".into());
+    }
+    if off || on || effort.is_some() {
+        r.insert("thinking".into(), json!({"type": if thinking { "enabled" } else { "disabled" }}));
+        // a budget of 1-100 as recipe's nearest name (it renders 50, 75 and 100)
+        if let Some(b) = effort.filter(|_| thinking) {
+            r.insert("reasoning_effort".into(), json!(match b { b if b >= 88 => "max", b if b >= 63 => "high", _ => "low" }));
+        }
+    }
+    // OpenAI's allowed_tools: the listed tools, chosen as its mode says
+    if let Some(at) = r.get("tool_choice").filter(|c| c.get("type").and_then(Value::as_str) == Some("allowed_tools")).map(|c| c["allowed_tools"].clone()) {
+        let names: Vec<String> = at["tools"].as_array().into_iter().flatten()
+            .filter_map(|t| t.get("function").and_then(|f| f.get("name")).or_else(|| t.get("name")).and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if let Some(Value::Array(tools)) = r.get_mut("tools") {
+            tools.retain(|t| t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).is_some_and(|n| names.iter().any(|x| x == n)));
+        }
+        r.insert("tool_choice".into(), json!(at["mode"].as_str().unwrap_or("auto")));
+    }
+    // a json_object without "json" in its messages from the claude-mem client (`user`) is taken out, not refused
+    let observer = r.get("user").and_then(Value::as_str) == Some("claude-mem"); // the client names itself in `user`
+    if observer && r.get("response_format").and_then(|f| f.get("type")).and_then(Value::as_str) == Some("json_object") && !mentions_json(r.get("messages")) {
+        eprintln!("chat: the claude-mem observer's json_object without \"json\" in its messages: response_format taken out");
+        r.remove("response_format");
+    }
+    let Some(Value::Array(msgs)) = r.get_mut("messages") else { return Ok(x) };
+    let last = msgs.len().saturating_sub(1);
+    for (i, m) in msgs.iter_mut().enumerate() {
+        let Some(m) = m.as_object_mut() else { continue };
+        if m.get("role").and_then(Value::as_str) == Some("developer") {
+            m.insert("role".into(), json!("system")); // OpenAI's role for new models
+        }
+        let assistant = m.get("role").and_then(Value::as_str) == Some("assistant");
+        if i != last {
+            m.remove("prefix"); // DeepSeek's prefix continuation is the last message's
+        }
+        if let Some(c) = m.remove("close_reasoning") {
+            x.close_reasoning = i == last && assistant && truthy(Some(&c)) && truthy(m.get("prefix"));
+        }
+        if assistant {
+            if let Some(reasoning) = m.remove("reasoning").filter(Value::is_string) {
+                if m.get("reasoning_content").is_none_or(Value::is_null) {
+                    m.insert("reasoning_content".into(), reasoning); // vLLM >= 0.20 / OpenRouter name
+                }
+            }
+            if m.get("tool_calls").and_then(Value::as_array).is_some_and(|a| a.is_empty()) {
+                m.remove("tool_calls");
+            }
+            if let Some(Value::Array(calls)) = m.get_mut("tool_calls") {
+                for c in calls.iter_mut().filter_map(Value::as_object_mut) {
+                    c.entry("type").or_insert(json!("function"));
+                    if let Some(f) = c.get_mut("function").and_then(Value::as_object_mut) {
+                        if let Some(a) = f.get("arguments").filter(|a| !a.is_string()).cloned() {
+                            f.insert("arguments".into(), json!(a.to_string()));
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Array(parts)) = m.get_mut("content") {
+                parts.retain(|p| p.get("type").and_then(Value::as_str) != Some("refusal"));
+            }
+            if m.get("content").is_none_or(Value::is_null) && !m.contains_key("tool_calls") {
+                m.insert("content".into(), json!(""));
+            }
+        } else if m.get("content").is_none_or(Value::is_null) {
+            m.insert("content".into(), json!(""));
+        }
+        if let Some(Value::Array(parts)) = m.get_mut("content") {
+            parts.iter_mut().for_each(image_part);
+        }
+    }
+    Ok(x)
+}
+
+/// An image part in OpenAI's form: `image_url` given as a bare string, an Anthropic-shaped `image`, an unknown `detail`; a file
+/// part in OpenAI's form.
+fn image_part(p: &mut Value) {
+    let Some(o) = p.as_object_mut() else { return };
+    match o.get("type").and_then(Value::as_str) {
+        // OpenAI's file part nests its fields under `file` (FileContentPart, developers.openai.com/api/reference/resources/chat);
+        // recipe 0.2.0 reads them flat on the part
+        Some("file") => {
+            if let Some(Value::Object(f)) = o.remove("file") {
+                for (k, v) in f {
+                    o.entry(k).or_insert(v);
+                }
+            }
+        }
+        Some("image") => {
+            let url = match o.get("source") {
+                Some(s) if s.get("type").and_then(Value::as_str) == Some("base64") => {
+                    format!("data:{};base64,{}", s["media_type"].as_str().unwrap_or("image/png"), s["data"].as_str().unwrap_or(""))
+                }
+                Some(s) => s.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+                None => o.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+            };
+            *p = json!({"type": "image_url", "image_url": {"url": url}});
+        }
+        Some("image_url") => {
+            if let Some(u) = o.get("image_url").and_then(Value::as_str).map(str::to_string) {
+                o.insert("image_url".into(), json!({"url": u}));
+            }
+            if let Some(iu) = o.get_mut("image_url").and_then(Value::as_object_mut) {
+                if !iu.get("detail").and_then(Value::as_str).is_some_and(|d| ["auto", "low", "high", "original"].contains(&d)) {
+                    iu.remove("detail");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether any message's text names JSON (OpenAI's rule for `json_object`).
+fn mentions_json(msgs: Option<&Value>) -> bool {
+    let text = |c: &Value| -> String {
+        match c {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" "),
+            _ => String::new(),
+        }
+    };
+    msgs.and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| text(&m["content"]).to_ascii_lowercase().contains("json")))
 }
 
 /// The prompt as recipe renders it, in this server's spelling, and the media worker's image records in prompt order.
@@ -169,6 +435,16 @@ pub(super) fn respell(prompt: &str, special: &[std::ops::Range<usize>]) -> Resul
     Ok(out)
 }
 
+/// The generation routes' key check, before the body is read (axum reads a `Bytes` body whole before the handler runs): an answer
+/// in the route's protocol (Anthropic's error on /v1/messages, OpenAI's on the others).
+pub(super) async fn key_first(State(app): State<Arc<App>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if check_auth(&app, req.headers()).is_err() {
+        let api = if req.uri().path().starts_with("/v1/messages") { Api::Messages } else { Api::Chat };
+        return api_error(api, StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key");
+    }
+    next.run(req).await
+}
+
 async fn serve<T>(app: Arc<App>, headers: HeaderMap, body: Bytes, api: Api) -> Response
 where
     T: ProtocolRequest + DeserializeOwned,
@@ -177,15 +453,53 @@ where
     if check_auth(&app, &headers).is_err() {
         return api_error(api, StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key");
     }
-    let (cr, asked) = match convert::<T>(&app.cfg, &body, &app.repair) {
+    // the chat route: videos to frames, then the translation onto recipe's request
+    let (body, extras, received) = if api == Api::Chat {
+        let mut req: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
+        };
+        drop(body);
+        if let Err(e) = crate::video::expand(&mut req, app.cfg.image_addr()).await {
+            return if e.starts_with("cannot read") {
+                api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e)
+            } else {
+                api_error(api, StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
+            };
+        }
+        // the dump keeps the body as the client sent it (videos as their frames), not the pass's translation
+        let received = if app.cfg.dump_dir.is_some() { Some(req.clone()) } else { None };
+        let x = match chat_prepass(&mut req, app.cfg.max_tokens_cap, app.cfg.default_thinking) {
+            Ok(x) => x,
+            Err(e) => return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e),
+        };
+        (Bytes::from(serde_json::to_vec(&req).unwrap_or_default()), x, received)
+    } else {
+        (body, ChatExtras::default(), None)
+    };
+    let (mut cr, mut asked) = match convert::<T>(&app.cfg, &body, &app.repair, api) {
         Ok(c) => c,
         Err(r) => return api_error(api, r.0, &r.1, r.2),
     };
+    if let Some(r) = received {
+        asked.dump = r;
+    }
     drop(body);
-    let (prompt, images) = match render(&cr) {
+    let (mut prompt, images) = match render(&cr) {
         Ok(r) => r,
         Err(e) => return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
+    if extras.close_reasoning {
+        if !matches!(cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ReasoningContinuation | ThinkingInitialStage::ReasoningStart)) {
+            return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", "close_reasoning closes a continued reasoning: thinking on, the last message an assistant prefix with reasoning_content and no content");
+        }
+        prompt.push_str(crate::encoding::THINK_END);
+        cr.parsing_options.thinking_initial_stage = Some(ThinkingInitialStage::ContentContinuation);
+    }
+    // an image with no media worker to read it is refused here, before the gate, as the chat route refused it
+    if !images.is_empty() && app.cfg.image_addr().is_none() {
+        return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", "image, audio and video input are not supported");
+    }
     let io = &cr.inference_options;
     let mut p = Prepared {
         prompt,
@@ -198,23 +512,25 @@ where
         max_tokens: io.max_tokens.unwrap_or(app.cfg.max_tokens_cap).clamp(1, app.cfg.max_tokens_cap),
         temperature: asked.temperature,
         top_p: asked.top_p,
-        top_k: 0,
-        seed: io.seed,
+        top_k: extras.top_k,
+        seed: extras.seed.or(io.seed),
         stops: cr.parsing_options.stop_sequences.clone(),
-        stop_ids: Vec::new(),
-        ignore_eos: false,
+        stop_ids: extras.stop_ids,
+        ignore_eos: extras.ignore_eos,
         images,
         rows_held: None,
         model: asked.model.clone(),
         key_label: asked.key_label.clone(),
         ablit: asked.ablit,
         raw: true,
+        // where recipe's parser starts: a continued answer (DeepSeek's prefix with content) is the answer from its first id
+        reasoning_first: cr.parsing_options.thinking_initial_stage.is_some_and(|s| s.starts_in_reasoning()),
     };
     if let Err(refusal) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
         return refusal;
     }
     if p.stream && !app.gate.open(app.engine.info().is_some()) {
-        return stream::<T>(app, api, p, cr, asked.dump, None);
+        return stream::<T>(app, api, p, cr, asked.dump, Begin::Wait);
     }
     let pass = match app.gate.enter(&app.engine).await {
         Ok(pass) => pass,
@@ -226,7 +542,17 @@ where
         }
     };
     if p.stream {
-        return stream::<T>(app, api, p, cr, asked.dump, Some(pass));
+        // a text request starts before its stream opens, so an error known before the first byte (the prompt past the window, the
+        // engine gone) is the protocol's HTTP error, which clients act on by status; a stream with an error event in a 200 is not.
+        // An image request opens its stream first: its images' encoding can take long, and the stream's keep-alive covers that.
+        if p.images.is_empty() {
+            let gen = match start(&app, &p, pass).await {
+                Ok(g) => g,
+                Err(e) => return api_error(api, e.0, &e.1, e.2),
+            };
+            return stream::<T>(app, api, p, cr, asked.dump, Begin::Started(gen));
+        }
+        return stream::<T>(app, api, p, cr, asked.dump, Begin::Pass(pass));
     }
     // not streamed: the whole reply's chunks, then recipe's processor over them into the protocol's response
     let mut gen = match start(&app, &p, pass).await {
@@ -257,9 +583,9 @@ where
             Err(e) => return api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("the reply could not be read: {e:?}")),
         }
     }
-    // a call whose arguments could not be read is no call a client may run (Anthropic's SDK throws on one); one the length limit
-    // cut stays max_tokens with the call as cut, as Anthropic answers
-    if response.unreadable_tool_input() && finish != Finish::Length {
+    // a call whose arguments could not be read is no call a client may run (Anthropic's SDK throws on one); the last call, when the
+    // engine's limit cut it, stays max_tokens with the call as cut, as Anthropic answers
+    if response.unreadable_tool_input() && !(gen.cut_by_limit && !response.unreadable_tool_input_before_last()) {
         return api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "server_error", "the model wrote a tool call whose arguments could not be read");
     }
     let mut body = match serde_json::to_value(&response) {
@@ -293,21 +619,7 @@ impl deepseek_recipe::stream::StreamTokenizer for RecipeTokens {
 
     /// From the bytes: a lead byte at most three bytes back whose character is longer than what follows it.
     fn ends_inside_a_character(&self, ids: &[u32]) -> Option<bool> {
-        let b = self.0.decode_bytes(ids);
-        for back in 1..=b.len().min(3) {
-            let c = b[b.len() - back];
-            if c & 0xC0 == 0x80 {
-                continue; // a continuation byte: its lead is further back
-            }
-            let need = match c {
-                0xF0.. => 4,
-                0xE0.. => 3,
-                0xC0.. => 2,
-                _ => 1,
-            };
-            return Some(back < need);
-        }
-        Some(false)
+        Some(ends_inside_a_character(&self.0.decode_bytes(ids)))
     }
 }
 
@@ -315,14 +627,18 @@ impl deepseek_recipe::stream::StreamTokenizer for RecipeTokens {
 /// first `Ready` only, the plan made before the engine said what it reused (a fork, a lost prefix, an image: the engine's
 /// cached count differs), so the counts the client and the gateway bill by are put right here: Anthropic's `input_tokens`
 /// (the prompt less what was read from cache) and `cache_read_input_tokens`; Responses' `input_tokens`, its cached tokens,
-/// the reasoning tokens and the total.
+/// the reasoning tokens and the total; chat's prompt tokens, cached tokens (OpenAI's and DeepSeek's names) and total. On every
+/// route the output count is the engine's too.
 fn engine_usage(api: Api, u: &mut Value, usage: &Usage) {
     let Some(u) = u.as_object_mut() else { return };
-    let (prompt, cached) = (usage.prompt as u64, usage.cached as u64);
+    // the engine's counts: every id it generated and the front end kept (an EOS too), nothing the front end wrote in itself
+    // (Loop Repair's `</think>`); recipe's count of the ids it decoded differs by those
+    let (prompt, cached, completion) = (usage.prompt as u64, usage.cached as u64, usage.completion as u64);
     match api {
         Api::Messages => {
             u.insert("input_tokens".into(), json!(prompt.saturating_sub(cached)));
             u.insert("cache_read_input_tokens".into(), json!(cached));
+            u.insert("output_tokens".into(), json!(completion));
         }
         Api::Responses => {
             u.insert("input_tokens".into(), json!(prompt));
@@ -330,20 +646,43 @@ fn engine_usage(api: Api, u: &mut Value, usage: &Usage) {
             if let Some(d) = u.get_mut("output_tokens_details").and_then(Value::as_object_mut) {
                 d.insert("reasoning_tokens".into(), json!(usage.reasoning));
             }
-            let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-            u.insert("total_tokens".into(), json!(prompt + output));
+            u.insert("output_tokens".into(), json!(completion));
+            u.insert("total_tokens".into(), json!(prompt + completion));
+        }
+        Api::Chat => {
+            u.insert("prompt_tokens".into(), json!(prompt));
+            u.insert("prompt_tokens_details".into(), json!({"cached_tokens": cached}));
+            // DeepSeek's names for the same split (its API reports both)
+            u.insert("prompt_cache_hit_tokens".into(), json!(cached));
+            u.insert("prompt_cache_miss_tokens".into(), json!(prompt.saturating_sub(cached)));
+            if let Some(d) = u.get_mut("completion_tokens_details").and_then(Value::as_object_mut) {
+                d.insert("reasoning_tokens".into(), json!(usage.reasoning));
+            }
+            u.insert("completion_tokens".into(), json!(completion));
+            u.insert("total_tokens".into(), json!(prompt + completion));
         }
     }
 }
 
 /// The usage object of a stream's event that carries the reply's final usage: Anthropic's `message_delta`, Responses'
-/// `response.completed` / `response.incomplete` (the earlier events carry the plan or none).
+/// `response.completed` / `response.incomplete`, a chat chunk with usage (asked for with `stream_options.include_usage`;
+/// recipe puts it on the last chunk, as DeepSeek's API does). The earlier events carry the plan or none.
 fn final_usage(api: Api, ev: &mut Value) -> Option<&mut Value> {
     let kind = ev.get("type").and_then(Value::as_str).unwrap_or("").to_string();
     match (api, kind.as_str()) {
         (Api::Messages, "message_delta") => ev.get_mut("usage"),
         (Api::Responses, "response.completed" | "response.incomplete") => ev.get_mut("response").and_then(|r| r.get_mut("usage")),
+        (Api::Chat, _) => ev.get_mut("usage").filter(|u| u.is_object()),
         _ => None,
+    }
+}
+
+/// Whether a stream's event says the reply finished: the final-usage event of Anthropic and Responses; on chat a chunk with a
+/// finish_reason (it carries usage only when the client asked for it).
+fn ends_reply(api: Api, ev: &mut Value) -> bool {
+    match api {
+        Api::Chat => ev.get("choices").and_then(Value::as_array).is_some_and(|c| c.iter().any(|c| !c["finish_reason"].is_null())),
+        _ => final_usage(api, ev).is_some(),
     }
 }
 
@@ -407,21 +746,30 @@ fn response_id(app: &App, api: Api) -> String {
     match api {
         Api::Messages => format!("msg_{}", app.random_hex(24)),
         Api::Responses => format!("resp_{}", app.random_hex(24)),
+        Api::Chat => format!("chatcmpl-{}", app.random_hex(24)),
     }
 }
 
 /// A streamed reply: the gate and the start as on the chat route's stream (waiting with a comment, the client leaving
 /// cancels), the reply's chunks into recipe's processor, its events out as SSE with their event names.
-fn stream<T>(app: Arc<App>, api: Api, p: Prepared, cr: ConversationRequest, dump_req: Value, pass: Option<Pass>) -> Response
+/// How a stream begins: waiting for the gate (its comment goes out first), with the gate's pass, or with the generation started.
+enum Begin {
+    Wait,
+    Pass(Pass),
+    Started(Gen),
+}
+
+fn stream<T>(app: Arc<App>, api: Api, p: Prepared, cr: ConversationRequest, dump_req: Value, begin: Begin) -> Response
 where
     T: ProtocolRequest,
     ChunkOf<T>: Serialize + Send,
 {
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
-        let pass = match pass {
-            Some(pass) => pass,
-            None => {
+        let pass = match begin {
+            Begin::Started(gen) => Err(gen),
+            Begin::Pass(pass) => Ok(pass),
+            Begin::Wait => {
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                 let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
                 if tx.send(Event::default().comment(note)).await.is_err() {
@@ -429,7 +777,7 @@ where
                 }
                 tokio::select! {
                     r = app.gate.enter(&app.engine) => match r {
-                        Ok(pass) => pass,
+                        Ok(pass) => Ok(pass),
                         Err(r) => {
                             let e = refused(r);
                             return error_event(&tx, api, e.0, &e.1, e.2).await;
@@ -439,9 +787,12 @@ where
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass).await {
-            Ok(g) => g,
-            Err(e) => return error_event(&tx, api, e.0, &e.1, e.2).await,
+        let mut gen = match pass {
+            Err(gen) => gen,
+            Ok(pass) => match start(&app, &p, pass).await {
+                Ok(g) => g,
+                Err(e) => return error_event(&tx, api, e.0, &e.1, e.2).await,
+            },
         };
         dump(&app, &dump_req, &p, &gen);
         let id = response_id(&app, api);
@@ -467,7 +818,7 @@ where
 /// The reply's chunks into recipe's processor as the engine sends them; ends with the engine's usage and the finish, or
 /// with the generation's error (`failed` set before recipe's input ends). The client leaving ends it early (dropping `gen`
 /// cancels the request).
-async fn feed(gen: &mut Gen, itx: mpsc::UnboundedSender<InferenceChunk>, tx: &mpsc::Sender<Event>, engine: &std::sync::Mutex<Option<(Usage, Option<String>)>>, failed: &AtomicBool) -> Result<(), GenError> {
+async fn feed(gen: &mut Gen, itx: mpsc::UnboundedSender<InferenceChunk>, tx: &mpsc::Sender<Event>, engine: &std::sync::Mutex<Option<(Usage, Option<String>, bool)>>, failed: &AtomicBool) -> Result<(), GenError> {
     let _ = itx.send(ready(gen));
     let (mut out, mut chunks) = (Vec::new(), Vec::new());
     loop {
@@ -483,7 +834,7 @@ async fn feed(gen: &mut Gen, itx: mpsc::UnboundedSender<InferenceChunk>, tx: &mp
         match end {
             None => continue,
             Some(Ok((finish, usage))) => {
-                *engine.lock().unwrap() = Some((usage, gen.stop_seq.clone()));
+                *engine.lock().unwrap() = Some((usage, gen.stop_seq.clone(), gen.cut_by_limit));
                 let _ = itx.send(last_chunk(finish));
                 return Ok(());
             }
@@ -503,7 +854,7 @@ async fn forward<T>(
     api: Api,
     events: impl futures_util::Stream<Item = Result<ChunkOf<T>, deepseek_recipe::stream::StreamError>>,
     tx: &mpsc::Sender<Event>,
-    engine: &std::sync::Mutex<Option<(Usage, Option<String>)>>,
+    engine: &std::sync::Mutex<Option<(Usage, Option<String>, bool)>>,
     failed: &AtomicBool,
 ) -> Result<(), String>
 where
@@ -511,25 +862,73 @@ where
     ChunkOf<T>: Serialize,
 {
     let mut events = std::pin::pin!(events);
+    // Anthropic's stream: a tool_use block's arguments are read whole at its content_block_stop. One that does not parse is no
+    // call a client may run (the whole reply answers an error, as Anthropic's SDK throws): the stream ends with the error event,
+    // unless it is the last block and the engine's limit cut it (max_tokens with the call as cut). Its stop is held until the
+    // next event says which.
+    let mut tool_json: std::collections::BTreeMap<u64, String> = Default::default();
+    let mut held: Vec<Event> = Vec::new();
+    const UNREADABLE: &str = "the model wrote a tool call whose arguments could not be read";
     while let Some(c) = events.next().await {
         let c = c.map_err(|e| format!("the reply could not be read: {e:?}"))?;
         let mut v = serde_json::to_value(&c).map_err(|e| e.to_string())?;
-        if final_usage(api, &mut v).is_some() && failed.load(Ordering::SeqCst) {
+        if api == Api::Messages {
+            let idx = v["index"].as_u64();
+            match v["type"].as_str() {
+                Some("content_block_start") if v["content_block"]["type"] == "tool_use" => {
+                    if !held.is_empty() {
+                        return Err(UNREADABLE.into()); // another block after an unreadable call
+                    }
+                    tool_json.insert(idx.unwrap_or(0), String::new());
+                }
+                Some("content_block_delta") => {
+                    if let (Some(i), Some(p)) = (idx, v["delta"]["partial_json"].as_str()) {
+                        if let Some(j) = tool_json.get_mut(&i) {
+                            j.push_str(p);
+                        }
+                    }
+                }
+                Some("message_delta") if !held.is_empty() => {
+                    let cut = engine.lock().unwrap().as_ref().is_some_and(|e| e.2);
+                    if !cut {
+                        return Err(UNREADABLE.into());
+                    }
+                    for ev in held.drain(..) {
+                        if tx.send(ev).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                Some("content_block_start") if !held.is_empty() => return Err(UNREADABLE.into()),
+                _ => {}
+            }
+        }
+        if ends_reply(api, &mut v) && failed.load(Ordering::SeqCst) {
             return Ok(());
         }
         let ended = engine.lock().unwrap().clone();
-        if let (Some(u), Some((usage, _))) = (final_usage(api, &mut v), &ended) {
+        if let (Some(u), Some((usage, _, _))) = (final_usage(api, &mut v), &ended) {
             engine_usage(api, u, usage);
         }
-        report_stop(api, &mut v, ended.as_ref().and_then(|(_, stop)| stop.as_deref()));
+        report_stop(api, &mut v, ended.as_ref().and_then(|(_, stop, _)| stop.as_deref()));
         let data = v.to_string();
         let ev = match <T::Response as ProtocolResponse>::sse_event_name(&c) {
             Some(name) => Event::default().event(name).data(data),
             None => Event::default().data(data),
         };
+        let unreadable_stop = api == Api::Messages
+            && v["type"] == "content_block_stop"
+            && v["index"].as_u64().and_then(|i| tool_json.remove(&i)).is_some_and(|j| serde_json::from_str::<Value>(&j).is_err());
+        if unreadable_stop || !held.is_empty() {
+            held.push(ev);
+            continue;
+        }
         if tx.send(ev).await.is_err() {
             return Ok(()); // the client went away
         }
+    }
+    if !held.is_empty() {
+        return Err(UNREADABLE.into());
     }
     if let Some(done) = <T::Response as ProtocolResponse>::sse_done_data() {
         let _ = tx.send(Event::default().data(done)).await;
@@ -555,7 +954,7 @@ fn anthropic_type(status: StatusCode, kind: &str) -> &'static str {
 fn error_body(api: Api, status: StatusCode, kind: &str, msg: &str) -> Value {
     match api {
         Api::Messages => json!({"type": "error", "error": {"type": anthropic_type(status, kind), "message": msg}}),
-        Api::Responses => json!({"error": {"message": msg, "type": kind, "param": null, "code": status.as_u16()}}),
+        Api::Responses | Api::Chat => json!({"error": {"message": msg, "type": kind, "param": null, "code": status.as_u16()}}),
     }
 }
 
@@ -563,12 +962,17 @@ fn api_error(api: Api, status: StatusCode, kind: &str, msg: impl Into<String>) -
     (status, [("content-type", "application/json")], error_body(api, status, kind, &msg.into()).to_string()).into_response()
 }
 
-/// A failure after the stream has begun: Anthropic's `error` event, or the Responses API's `error` event.
+/// A failure after the stream has begun: Anthropic's `error` event, the Responses API's `error` event, or chat's error chunk.
 async fn error_event(tx: &mpsc::Sender<Event>, api: Api, status: StatusCode, kind: &str, msg: impl Into<String>) {
     let msg = msg.into();
-    let data = match api {
-        Api::Messages => error_body(api, status, kind, &msg),
-        Api::Responses => json!({"type": "error", "code": kind, "message": msg, "param": null}),
+    let event = match api {
+        Api::Messages => Event::default().event("error").data(error_body(api, status, kind, &msg).to_string()),
+        Api::Responses => Event::default().event("error").data(json!({"type": "error", "code": kind, "message": msg, "param": null}).to_string()),
+        // OpenAI's chat stream has no event names: the error object as a data chunk, as the chat route sends it
+        Api::Chat => Event::default().data(error_body(api, status, kind, &msg).to_string()),
     };
-    let _ = tx.send(Event::default().event("error").data(data.to_string())).await;
+    let _ = tx.send(event).await;
+    if api == Api::Chat {
+        let _ = tx.send(Event::default().data("[DONE]")).await; // the chat route's stream always ends so
+    }
 }

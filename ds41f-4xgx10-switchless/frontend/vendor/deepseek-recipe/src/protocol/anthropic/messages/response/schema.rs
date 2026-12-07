@@ -32,6 +32,9 @@ pub struct MessagesResponse {
     /// (`ProtocolResponse::unreadable_tool_input`).
     #[serde(skip)]
     unreadable_tool_input: bool,
+    /// The content indices of the tool calls whose arguments did not parse.
+    #[serde(skip)]
+    unreadable_blocks: Vec<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -183,6 +186,10 @@ impl ProtocolResponse for MessagesResponse {
         self.unreadable_tool_input
     }
 
+    fn unreadable_tool_input_before_last(&self) -> bool {
+        self.unreadable_blocks.iter().any(|&i| i + 1 != self.content.len())
+    }
+
     fn new(
         id: String,
         model: String,
@@ -207,6 +214,7 @@ impl ProtocolResponse for MessagesResponse {
             )),
             partial_tool_inputs: BTreeMap::new(),
             unreadable_tool_input: false,
+            unreadable_blocks: Vec::new(),
         }
     }
 
@@ -263,6 +271,7 @@ impl Accumulate<MessagesStreamEvent> for MessagesResponse {
                 {
                     *input = serde_json::from_str(&json).unwrap_or_else(|_| {
                         self.unreadable_tool_input = true;
+                        self.unreadable_blocks.push(index);
                         serde_json::json!({})
                     });
                 }

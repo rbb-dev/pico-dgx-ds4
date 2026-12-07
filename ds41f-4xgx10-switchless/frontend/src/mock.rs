@@ -54,8 +54,8 @@ pub enum Seen {
     /// the version a front-end's HELLO said
     Hello(u32),
     /// a SUBMIT: the session and its base, the prefix it named (epoch, ids), the ids it carried, whether it had images, its flags,
-    /// seed and top_p (in thousandths)
-    Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, images: bool, flags: u32, seed: u64, top_p_milli: u32 },
+    /// seed, top_p and temperature (in thousandths)
+    Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, images: bool, flags: u32, seed: u64, top_p_milli: u32, temperature_milli: u32 },
     /// the image part of a SUBMIT that had one, byte for byte, and whether it was pixels (FLAG_PIXELS) or rows
     Images { pixels: bool, part: Vec<u8> },
 }
@@ -173,6 +173,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
                     flags: s.flags,
                     seed: s.seed,
                     top_p_milli: (s.top_p * 1000.0).round() as u32,
+                    temperature_milli: (s.temperature * 1000.0).round() as u32,
                 });
                 if let (Some(part), true) = (&s.images, cfg.seen.is_some()) {
                     note(&cfg, Seen::Images { pixels: s.flags & FLAG_PIXELS != 0, part: part.clone() });

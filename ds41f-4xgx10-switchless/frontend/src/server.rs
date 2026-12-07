@@ -1,13 +1,10 @@
-//! OpenAI-compatible HTTP server: /v1/models, /v1/chat/completions (streaming and not), /health; and
-//! Anthropic's /v1/messages (+ count_tokens) and OpenAI's /v1/responses through DeepSeek's deepseek-recipe
-//! (recipe_routes.rs).
+//! OpenAI-compatible HTTP server: /v1/models, /health, and the three generation routes, OpenAI's /v1/chat/completions and
+//! /v1/responses and Anthropic's /v1/messages (+ count_tokens), all through DeepSeek's deepseek-recipe (recipe_routes.rs).
 //!
-//! Requests are rendered with the publisher's chat encoding the way the kit's SGLang does it (tools
-//! hosted on a leading system message, effort tiers from chat_template_kwargs or reasoning_effort),
-//! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
-//! for stop strings and loops, and parsed into reasoning, content and tool calls.
+//! A request is rendered by recipe, matched to a session for prefix reuse, sent to rank 0, and the streamed ids are checked for
+//! stop strings and loops here and handed to recipe as ids, which parses them into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamCollect, StreamParser, ThinkingMode};
+use crate::encoding::{encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
 use crate::dashboard::ReqMeta;
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
@@ -360,13 +357,17 @@ impl App {
 
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
-    let routes = Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat))
+    // the key is checked before a body is read: a request without one is answered at its headers, never held while its body comes
+    let generation = Router::new()
+        .route("/v1/chat/completions", post(recipe_routes::chat))
         .route("/v1/messages", post(recipe_routes::messages))
         .route("/v1/messages/count_tokens", post(recipe_routes::count_tokens))
         .route("/v1/responses", post(recipe_routes::responses))
+        .route_layer(axum::middleware::from_fn_with_state(app.clone(), recipe_routes::key_first));
+    let routes = Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .merge(generation)
         .merge(crate::dashboard::routes());
     body_limit(routes, max_body).with_state(app)
 }
@@ -460,10 +461,6 @@ pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::Ro
 /// timeout sees bytes (and so does a long prefill's wait for its first token).
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-fn bad_request(msg: impl Into<String>) -> Response {
-    error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
-}
-
 pub(crate) fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Box<Response>> {
     let Some(key) = &app.cfg.api_key else { return Ok(()) };
     // `Authorization: Bearer KEY`, or Anthropic's `x-api-key: KEY` (its SDKs and Claude Code with ANTHROPIC_API_KEY)
@@ -505,6 +502,8 @@ fn models_body(names: &[String], max_len: Option<u32>) -> Value {
 
 /// Loop Repair's follow-up not sent because the request's max_tokens is used up (its reply ends at its length).
 const NO_BUDGET: &str = "the request's max_tokens is used up";
+/// Loop Repair's follow-up has no room in the context window: like NO_BUDGET, the reply ends at its length.
+const NO_ROOM: &str = "no room left in the window for an answer";
 
 /// A request refused before its SUBMIT reached the engine: the engine's copy of the conversation is as it was, so the session is
 /// given up (out of the request, kept if it has finished a turn), never abandoned (abandoning forgets a conversation the engine still
@@ -601,6 +600,9 @@ pub struct Prepared {
     /// The reply also goes out as its ids (`Gen::take_raw_ids`), for the routes whose replies deepseek-recipe writes
     /// (/v1/messages, /v1/responses); the chat route's parser runs either way.
     pub raw: bool,
+    /// The reply starts in the reasoning: a new thinking turn or a continued reasoning. Not a chat-mode turn, a continued
+    /// answer (DeepSeek's prefix with content) or a closed reasoning: there the reply is the answer from its first id.
+    pub reasoning_first: bool,
 }
 
 /// The served name and weights path a request's `model` asks for: `{name}-ablit` (when served) is the
@@ -730,19 +732,6 @@ fn tool_payload(t: &Value) -> Result<Value, String> {
     Ok(tool)
 }
 
-/// A tool call for the API, as 1017's tool_calls_to_openai_format makes it: a `namespace::name` the
-/// model wrote is the bare name, with the namespace beside the function (api_tool_name).
-fn tool_call_json(enc: Encoding, index: Option<usize>, id_hex: String, name: &str, args: String) -> Value {
-    let (ns, name) = api_tool_name(enc, name);
-    let mut call = json!({"id": format!("call_{id_hex}"), "type": "function", "function": {"name": name, "arguments": args}});
-    if let Some(i) = index {
-        call["index"] = json!(i);
-    }
-    if let Some(ns) = ns {
-        call["namespace"] = json!(ns);
-    }
-    call
-}
 
 /// Messages for the encoder: OpenAI fields only, developer → system, null content → "".
 fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> {
@@ -925,6 +914,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let key_label = key_label(r.get("user"));
     let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
     Ok(Prepared {
+        reasoning_first: !prompt.ends_with(crate::encoding::THINK_END),
         prompt,
         mode,
         tools: !tools.is_empty(),
@@ -991,6 +981,8 @@ struct Gen {
     req_id: u64,
     session_id: u64,
     prompt_text: String,
+    /// `Prepared::reasoning_first`
+    reasoning_first: bool,
     /// The prompt's images, for the session table (empty for text).
     images: Vec<ImageKey>,
     /// Where the ids this request carries begin in the prompt (`Cut::START`: they are the whole prompt's), and the ids.
@@ -1017,6 +1009,8 @@ struct Gen {
     stopped: Option<Finish>,
     /// The stop string that ended the answer, on the recipe routes (the bridge reports it: stop_reason stop_sequence)
     stop_seq: Option<String>,
+    /// The engine ended the reply at its limit (max_tokens or the window): a call it cut is a cut call, not an unreadable one
+    pub(crate) cut_by_limit: bool,
     /// The model's own `</think>` came (`in_answer`)
     past_reasoning: bool,
     /// The model's own `｜DSML｜` after `<` came in the answer of a request with tools: a tool-call block (`in_answer`)
@@ -1047,12 +1041,36 @@ struct Gen {
 /// The reply as recipe's decoder takes it: its ids, recipe telling the model's control tokens from the same text spelled in plain
 /// tokens. An id goes once the stop matcher has passed all of its text; a stop string that ends inside an id's text sends what
 /// passed of it as text, with the count of the ids the stop ends.
+/// Whether `b` ends inside a UTF-8 character: a lead byte at most three bytes back whose character is longer than what follows it.
+/// recipe's decoder holds ids while this is true (`RecipeTokens::ends_inside_a_character`), and `RawOut` releases ids to recipe only
+/// where it is false, by this one function, so the two agree. A byte that cannot lead a character (F8-FF) ends nothing.
+pub(crate) fn ends_inside_a_character(b: &[u8]) -> bool {
+    for back in 1..=b.len().min(3) {
+        let c = b[b.len() - back];
+        if c & 0xC0 == 0x80 {
+            continue; // a continuation byte: its lead is further back
+        }
+        let need = match c {
+            0xF8.. => 1,
+            0xF0.. => 4,
+            0xE0.. => 3,
+            0xC0.. => 2,
+            _ => 1,
+        };
+        return back < need;
+    }
+    false
+}
+
 #[derive(Default)]
 struct RawOut {
     /// The ids not taken yet (`Gen::take_raw_ids`)
     ids: Vec<u32>,
-    /// Ids whose text the stop matcher still holds, each with its text's length in bytes
-    held: std::collections::VecDeque<(u32, usize)>,
+    /// Ids whose text the stop matcher still holds, each with its text's length in bytes and whether it ends where recipe's
+    /// decoder lets text out (an added token, or the bytes since the last such id end on a whole character)
+    held: std::collections::VecDeque<(u32, usize, bool)>,
+    /// The bytes of the ids held since the last boundary (what recipe's decoder holds for them)
+    open_bytes: Vec<u8>,
     /// Text the stop matcher passed that is not matched with a held id yet
     passed: String,
     /// At a stop string: the text passed of the id it ends inside and the count of the ids it ends (`Gen::take_raw_tail`)
@@ -1060,37 +1078,45 @@ struct RawOut {
 }
 
 impl RawOut {
-    /// An id whose text (`n` bytes) went into the stop matcher.
-    fn hold(&mut self, id: u32, n: usize) {
-        self.held.push_back((id, n));
+    /// An id whose text (`n` bytes) went into the stop matcher; `bytes` its token's bytes, `added` whether it is an added token.
+    fn hold(&mut self, id: u32, n: usize, bytes: &[u8], added: bool) {
+        self.open_bytes.extend_from_slice(bytes);
+        let boundary = added || !ends_inside_a_character(&self.open_bytes);
+        if boundary {
+            self.open_bytes.clear();
+        }
+        self.held.push_back((id, n, boundary));
     }
 
     /// Text the stop matcher passed; `stop`: a stop string ends the reply right after it. The ids go whose text has all passed, up
-    /// to the last one that has text of its own: an id with none holds bytes of a character a later id completes, and goes with it.
+    /// to the last one that ends on a boundary: an id that ends inside a character (with text of its own before it, or none) goes
+    /// with the id that completes the character, as recipe's decoder lets them out together; at a stop they are the tail's.
     fn pass(&mut self, text: &str, stop: bool) {
         self.passed.push_str(text);
         let (mut take, mut bytes, mut sum) = (0, 0, 0);
-        for (k, &(_, n)) in self.held.iter().enumerate() {
+        for (k, &(_, n, boundary)) in self.held.iter().enumerate() {
             sum += n;
             if sum > self.passed.len() {
                 break;
             }
-            if n > 0 {
+            if boundary {
                 (take, bytes) = (k + 1, sum);
             }
         }
         self.passed.drain(..bytes);
-        self.ids.extend(self.held.drain(..take).map(|(id, _)| id));
+        self.ids.extend(self.held.drain(..take).map(|(id, _, _)| id));
         if stop {
             self.tail = Some((std::mem::take(&mut self.passed), self.held.len()));
             self.held.clear();
+            self.open_bytes.clear();
         }
     }
 
     /// The reply ended without a stop string: every id still held goes.
     fn release_all(&mut self) {
-        self.ids.extend(self.held.drain(..).map(|(id, _)| id));
+        self.ids.extend(self.held.drain(..).map(|(id, _, _)| id));
         self.passed.clear();
+        self.open_bytes.clear();
     }
 }
 
@@ -1151,7 +1177,7 @@ impl Gen {
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
                         if let Some(r) = self.raw.as_mut() {
-                            r.hold(id, text.len());
+                            r.hold(id, text.len(), self.app.tok.token_bytes(id), self.app.tok.is_added(id));
                         }
                         // on the recipe routes stop strings apply to the answer only, as recipe matches them: the reasoning, the
                         // model's own tokens and a tool-call block (recipe reads nothing of the answer after one) pass the matcher by
@@ -1211,6 +1237,7 @@ impl Gen {
                     }
                 }
                 EngineEvent::Done(d) => {
+                    self.cut_by_limit = matches!(d.reason, DoneReason::Length | DoneReason::Context);
                     if self.repairing {
                         self.repairing = false;
                         let ran = !matches!(d.reason, DoneReason::Error | DoneReason::TooLarge | DoneReason::PrefixGone);
@@ -1225,7 +1252,7 @@ impl Gen {
                             // nothing was sent again: the reply ends as without Loop Repair (at its length when max_tokens was used up)
                             Err(e) => {
                                 eprintln!("req {} session {}: loop repair not started ({e}); the reply ends here", self.req_id, self.session_id);
-                                self.stopped = Some(if e == NO_BUDGET { Finish::Length } else { Finish::Stop });
+                                self.stopped = Some(if e == NO_BUDGET || e == NO_ROOM { Finish::Length } else { Finish::Stop });
                             }
                         }
                     }
@@ -1278,10 +1305,14 @@ impl Gen {
                         } else if self.stop_seq.is_some() {
                             // a stop string in the answer came first, whatever the engine ran on to before the cancel reached it
                             Finish::Stop
+                        } else if let Some(f) = self.stopped {
+                            // the reply ended here (the loop guard, the budget): that is its finish, whatever the engine
+                            // reported after the cancel
+                            f
                         } else if !ended {
                             Finish::Length
                         } else {
-                            self.stopped.unwrap_or(Finish::Stop)
+                            Finish::Stop
                         }
                     // a call closed without its end marker is incomplete whatever ended the reply (the length
                     // limit, an EOS after a malformed call, a stop string, the loop guard): the client must not
@@ -1513,7 +1544,7 @@ impl Gen {
             }
         };
         let n_total = submit.prefix.map_or(0, |(_, n)| n as usize) + ids.len();
-        submit.max_new_tokens = reply_room(ctx, n_total, left).ok_or("no room left in the window for an answer")?;
+        submit.max_new_tokens = reply_room(ctx, n_total, left).ok_or(NO_ROOM)?;
         submit.prompt = ids;
         submit.base_session_id = 0; // the session's own entry, never a fork's base
         submit.top_p = 1.0;
@@ -1566,10 +1597,9 @@ impl Gen {
         !reasoning && !self.in_calls && !self.app.tok.is_added(id)
     }
 
-    /// The reply starts in the reasoning: the prompt ends in `<think>`, or in the reasoning a continuation carries (chat mode's prompt
-    /// ends in `</think>`).
+    /// The reply starts in the reasoning (`Prepared::reasoning_first`: recipe's parsing stage on the recipe routes).
     fn parser_was_thinking(&self) -> bool {
-        !self.prompt_text.ends_with(crate::encoding::THINK_END)
+        self.reasoning_first
     }
 }
 
@@ -1622,7 +1652,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
-            format!("the prompt is {n_prompt} tokens; the context window is {ctx}"),
+            // Anthropic's wording for a prompt past the window: clients that compact a conversation (Claude Code) match it
+            format!("prompt is too long: {n_prompt} tokens > {ctx} maximum"),
         ));
     };
     let mut stop_ids = p.stop_ids.clone();
@@ -1668,6 +1699,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
+        reasoning_first: p.reasoning_first,
         images: Vec::new(),
         from,
         state,
@@ -1694,6 +1726,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         gen_ends: Vec::new(),
         stopped: None,
         stop_seq: None,
+        cut_by_limit: false,
         past_reasoning: false,
         in_calls: false,
         parse_calls: p.tools,
@@ -1765,7 +1798,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     // The image spans are positions in the whole prompt, so a request with images carries its whole prompt.
     let ids = if plan.from == Cut::START { plan.suffix } else { whole_ids(app, &text).await? };
     let Some(max_new) = reply_room(ctx, ids.len(), p.max_tokens) else {
-        return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
+        return Err(bad(format!("prompt is too long: {} tokens > {ctx} maximum (with its images)", ids.len())));
     };
     let starts = crate::vision::span_starts(&ids, &enc.rows).map_err(bad)?;
     let mut stop_ids = p.stop_ids.clone();
@@ -1815,6 +1848,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         req_id,
         session_id,
         prompt_text: text,
+        reasoning_first: p.reasoning_first,
         images: keys,
         from: Cut::START,
         state: Resume::start(),
@@ -1841,6 +1875,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         gen_ends: Vec::new(),
         stopped: None,
         stop_seq: None,
+        cut_by_limit: false,
         past_reasoning: false,
         in_calls: false,
         parse_calls: p.tools,
@@ -1851,90 +1886,6 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     })
 }
 
-async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = check_auth(&app, &headers) {
-        return *r;
-    }
-    let mut req: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return bad_request(format!("invalid JSON: {e}")),
-    };
-    // A request with inline images is megabytes: each copy is freed when its last reader is done,
-    // rather than held until the answer ends. The body's bytes are not needed once parsed.
-    drop(body);
-    if let Err(e) = crate::video::expand(&mut req, app.cfg.image_addr()).await {
-        return if e.starts_with("cannot read") { bad_request(e) } else { error(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) };
-    }
-    // Loop Repair: looped spans of earlier turns' reasoning are cut before the model reads them (the client's copy is not touched)
-    app.repair.clean(&mut req);
-    let mut p = match prepare(&app.cfg, &req) {
-        Ok(p) => p,
-        Err(e) => return bad_request(e),
-    };
-    if let Err(refusal) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
-        return refusal;
-    }
-    // The parsed request is only read again by --dump-dir's record.
-    let req = if app.cfg.dump_dir.is_some() { req } else { Value::Null };
-    // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
-    // stream that has to wait starts at once and carries comments meanwhile, so that its client's
-    // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
-    // 503 and Retry-After.
-    if p.stream && !app.gate.open(app.engine.info().is_some()) {
-        return stream(app, p, req, None);
-    }
-    let pass = match app.gate.enter(&app.engine).await {
-        Ok(pass) => pass,
-        Err(r) => {
-            let mut resp = refused(r).response();
-            resp.headers_mut().insert("retry-after", RETRY_AFTER_S.into());
-            return resp;
-        }
-    };
-    if p.stream {
-        return stream(app, p, req, Some(pass));
-    }
-    let mut gen = match start(&app, &p, pass).await {
-        Ok(g) => g,
-        Err(e) => return e.response(),
-    };
-    dump(&app, &req, &p, &gen);
-    let id = format!("chatcmpl-{}", app.random_hex(24));
-    let created = now_secs();
-    let model = p.model.clone();
-    // non-streaming
-    // a reply that is sent whole carries its calls whole: an incomplete call stays text, as it always was
-    gen.parser.hold_calls();
-    let mut acc = StreamCollect::default();
-    let mut out = Vec::new();
-    let (finish, usage) = loop {
-        let end = gen.next(&mut out).await;
-        acc.drain(&mut out);
-        match end {
-            None => continue,
-            Some(Ok(x)) => break x,
-            Some(Err(e)) => return error(e.status, e.kind, e.msg),
-        }
-    };
-    let calls: Vec<Value> = acc
-        .calls
-        .iter()
-        .map(|(name, args)| tool_call_json(app.cfg.encoding, None, app.random_hex(24), name, args.clone()))
-        .collect();
-    let (reasoning, content) = (acc.reasoning, acc.content);
-    let mut message = json!({"role": "assistant",
-        "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
-    if p.mode == ThinkingMode::Thinking {
-        message["reasoning_content"] = json!(reasoning);
-    }
-    if !calls.is_empty() {
-        message["tool_calls"] = Value::Array(calls);
-    }
-    let body = json!({"id": id, "object": "chat.completion", "created": created, "model": model,
-        "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": finish.as_str()}],
-        "usage": usage.json()});
-    (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
-}
 
 /// The request's record, with --dump-dir.
 fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
@@ -1947,104 +1898,6 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     }
 }
 
-/// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
-/// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
-/// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
-fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Response {
-    let (tx, rx) = mpsc::channel::<Event>(256);
-    tokio::spawn(async move {
-        let last = |e: ApiError| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send(Event::default().data(e.json().to_string())).await;
-                let _ = tx.send(Event::default().data("[DONE]")).await;
-            }
-        };
-        let pass = match pass {
-            Some(pass) => pass,
-            None => {
-                let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
-                let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
-                if tx.send(Event::default().comment(note)).await.is_err() {
-                    return;
-                }
-                tokio::select! {
-                    r = app.gate.enter(&app.engine) => match r {
-                        Ok(pass) => pass,
-                        Err(r) => return last(refused(r)).await,
-                    },
-                    _ = tx.closed() => return, // the client went away: counted out at the gate
-                }
-            }
-        };
-        let mut gen = match start(&app, &p, pass).await {
-            Ok(g) => g,
-            Err(e) => return last(e).await,
-        };
-        dump(&app, &req, &p, &gen);
-        let id = format!("chatcmpl-{}", app.random_hex(24));
-        let created = now_secs();
-        let model = p.model.clone();
-        let chunk = |delta: Value, finish: Option<&str>| {
-            json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                   "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]})
-        };
-        let send = |v: Value| tx.send(Event::default().data(v.to_string()));
-        if send(chunk(json!({"role": "assistant", "content": ""}), None)).await.is_err() {
-            return;
-        }
-        // The streamed tool calls' ids, one per index: every fragment of a call carries the same
-        // one, so a client assembles one call in the OpenAI shape.
-        let mut call_ids: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-        let mut out = Vec::new();
-        loop {
-            // The engine may send nothing for a long time (queued, waiting for memory, a long prefill): the client leaving must end the
-            // request then too, not only at the next failed send. Dropping `gen` cancels it; `Gen::next` awaits only the engine's
-            // channel and keeps its state in `gen`, so dropping it at that await loses nothing.
-            let end = tokio::select! {
-                e = gen.next(&mut out) => e,
-                _ = tx.closed() => return,
-            };
-            for d in out.drain(..) {
-                let delta = match d {
-                    Delta::Reasoning(s) => json!({"reasoning_content": s}),
-                    Delta::Content(s) => json!({"content": s}),
-                    Delta::ToolCallStart { index, name } => {
-                        let id = call_ids.entry(index).or_insert_with(|| app.random_hex(24)).clone();
-                        json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(index), id, &name, String::new())]})
-                    }
-                    Delta::ToolCallArgs { index, fragment } => {
-                        json!({"tool_calls": [{"index": index, "function": {"arguments": fragment}}]})
-                    }
-                    Delta::ToolCallEnd { .. } => continue,
-                };
-                if send(chunk(delta, None)).await.is_err() {
-                    return; // client gone; dropping gen cancels the request
-                }
-            }
-            match end {
-                None => continue,
-                Some(Ok((finish, usage))) => {
-                    let _ = send(chunk(json!({}), Some(finish.as_str()))).await;
-                    if p.include_usage {
-                        let _ = send(json!({"id": id, "object": "chat.completion.chunk", "created": created,
-                                            "model": model, "choices": [], "usage": usage.json()}))
-                        .await;
-                    }
-                    break;
-                }
-                Some(Err(e)) => {
-                    let _ = send(json!({"error": {"message": e.msg, "type": e.kind, "param": null, "code": e.status.as_u16()}})).await;
-                    break;
-                }
-            }
-        }
-        let _ = tx.send(Event::default().data("[DONE]")).await;
-    });
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let stream = futures_util::StreamExt::map(stream, Ok::<_, Infallible>);
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)).into_response()
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

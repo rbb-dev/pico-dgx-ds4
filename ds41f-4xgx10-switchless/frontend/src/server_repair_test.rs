@@ -43,6 +43,11 @@ const TOKEN_DELAY: Duration = Duration::from_millis(1);
 /// for `VisionKind::Engine`'s pixels, the container for its rows) and the tokenizer with the image placeholder, and the mock's delay
 /// between ids (zero: it runs on long past the guard's cancel).
 async fn rig_with(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration) -> Rig {
+    rig_full(tag, repair, prefix, vision, delay, 1 << 20).await
+}
+
+/// `rig_with` with the mock engine's context window `max_context` tokens.
+async fn rig_full(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration, max_context: u32) -> Rig {
     let tok = if vision.is_some() { super::pixels_test::tokenizer() } else { Arc::new(crate::tokenizer::synthetic::tokenizer()) };
     let path = std::env::temp_dir().join(format!("dsfront-repair-{}-{tag}.sock", std::process::id()));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -51,7 +56,7 @@ async fn rig_with(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKi
         tok: tok.clone(),
         delay,
         prefill_tok_per_s: 0.0,
-        max_context: 1 << 20,
+        max_context,
         version: VERSION_PREFIX,
         seen: Some(seen.clone()),
     };
@@ -420,4 +425,43 @@ async fn a_reasoning_that_spells_its_end_is_still_repaired() {
     let v: Value = serde_json::from_str(&body).unwrap();
     let text: String = v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect();
     assert_eq!((text.as_str(), &r.app.repair.json()["repaired"]), (ANSWER, &json!(1)), "{v}");
+}
+
+/// A reasoning loop that fills the context window: Loop Repair has no room left for an answer, so the reply ends at its length
+/// (as when max_tokens is used up), never "stop" with no answer. The loop's length comes from a wide window; windows around it
+/// put the guard's turn on the window's last ids (the mock cannot say which id the guard fired on, so several are tried).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reasoning_loop_that_fills_the_window_ends_at_its_length() {
+    let wide = rig("fill-wide", true).await;
+    let (_, body) = post(wide.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP", false)).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let p = v["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+    let reasoned = v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap() as usize;
+    assert!(reasoned > 0, "the wide window repaired the loop: {v}");
+    let mut seen = Vec::new();
+    for extra in 0..4 {
+        let r = rig_full(&format!("fill-{extra}"), true, true, None, TOKEN_DELAY, (p + reasoned + extra) as u32).await;
+        let (status, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP", false)).await;
+        assert!(status.contains("200"), "{status} {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let (_, answer) = reasoning_and_answer(&v);
+        let finish = v["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
+        assert!(finish != "stop" || !answer.is_empty(), "window {}: a stop with no answer: {v}", p + reasoned + extra);
+        seen.push((extra, finish, answer.is_empty()));
+    }
+    assert!(seen.iter().any(|(_, f, empty)| f == "length" && *empty), "{seen:?}");
+}
+
+/// A continued answer (DeepSeek's prefix with content) that loops is answer, not reasoning: the guard ends it (stop) and Loop
+/// Repair, which closes a looping reasoning, never runs on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_answer_that_loops_is_not_repaired() {
+    let r = rig("contloop", true).await;
+    let (status, body) = post(r.addr, "/v1/chat/completions", json!({"messages": [{"role": "user", "content": "MOCK_LOOP"},
+        {"role": "assistant", "content": "Sure: ", "prefix": true}], "thinking": {"type": "enabled"}, "max_tokens": 2000})).await;
+    assert!(status.contains("200"), "{status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+    assert_eq!(r.app.repair.json()["repaired"], 0, "{v}");
+    assert_eq!(v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0), 0, "{v}");
 }

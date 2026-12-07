@@ -1,6 +1,6 @@
 //! Tool calls on the wire: the real router against the mock engine on a local socket, with a real TCP
 //! client. A streamed call is named in its first chunk, its arguments follow in fragments, one id
-//! stays with an index; a reply that is not streamed is the same as it always was.
+//! stays with an index; a reply that is not streamed carries the same calls, each with recipe's index.
 
 use super::*;
 use crate::mock::MockConfig;
@@ -195,7 +195,7 @@ async fn two_calls_have_distinct_stable_ids() {
 
 /// T6 on the wire: under 1017 the name and namespace of a streamed call are those of the whole call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_namespaced_call_streams_name_and_namespace() {
+async fn a_namespaced_name_comes_as_the_model_wrote_it() {
     let r = rig("ns", Encoding::V41_1017).await;
     let user = user_for(&[("web::search", json!({"q": "streams"}))]);
     let (entries, _) = tool_entries(&streamed(r.addr, &user, true, None).await);
@@ -203,14 +203,15 @@ async fn a_namespaced_call_streams_name_and_namespace() {
     assert_eq!(calls.len(), 1);
     let w = whole(r.addr, &user, true, None).await;
     let c = &w["choices"][0]["message"]["tool_calls"][0];
-    assert_eq!(c["function"]["name"], "search");
-    assert_eq!(c["namespace"], "web");
-    assert_eq!((calls[0].1.as_str(), calls[0].2.as_deref()), ("search", Some("web")));
+    // OpenAI's chat calls carry a name, no namespace: the name as the model wrote it
+    assert_eq!(c["function"]["name"], "web::search");
+    assert!(c.get("namespace").is_none_or(Value::is_null), "{c}");
+    assert_eq!(calls[0].1.as_str(), "web::search");
     assert_eq!(c["function"]["arguments"].as_str().unwrap(), calls[0].3);
 }
 
-/// T3 on the wire: the engine stops on the length limit inside a value: the call is there, its
-/// arguments close as JSON, and the finish reason is length (not the unfinished block as text).
+/// T3 on the wire: the engine stops on the length limit inside a value: the call is there with its
+/// arguments as cut (not closed into JSON), and the finish reason is length, as OpenAI and Anthropic answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_cut_by_the_length_limit_ends_with_length() {
     let r = rig("cut", Encoding::V41).await;
@@ -221,12 +222,13 @@ async fn a_call_cut_by_the_length_limit_ends_with_length() {
     assert_eq!(finish.as_deref(), Some("length"));
     let calls = assemble(&entries);
     assert_eq!(calls.len(), 1, "the call that was named is still there");
-    let args: Value = serde_json::from_str(&calls[0].3).unwrap_or_else(|e| panic!("{e}: {}", calls[0].3));
-    assert!(args["content"].as_str().unwrap().starts_with("line 0:"));
+    // as OpenAI and Anthropic answer a call the limit cut: its arguments as cut, finish length (the client retries)
+    assert!(calls[0].3.starts_with("{\"path\": \"/tmp/a\", \"content\": \"line 0:"), "{}", calls[0].3);
+    assert!(serde_json::from_str::<Value>(&calls[0].3).is_err(), "not closed into valid JSON: {}", calls[0].3);
 }
 
 /// T4: what a reply that is not streamed carries, for a set of calls and a cut-off one: equal to the
-/// golden of whole replies (ids replaced; the answers' own ids and times are random).
+/// golden of whole replies (ids replaced; the answers' own ids and times are random). Each call carries recipe's `index`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whole_replies_are_unchanged() {
     let r = rig("golden", Encoding::V41).await;
@@ -252,7 +254,7 @@ async fn whole_replies_are_unchanged() {
     for c in &cases {
         got.push(norm(&whole(r.addr, &user_for(c), false, None).await));
     }
-    // cut off inside the value: the block comes back as text
+    // cut by the length limit inside the value, then after the value: finish length, the call as cut (OpenAI, Anthropic)
     let user = user_for(&[("write", json!({"path": "/tmp/a", "content": long_value()}))]);
     let full = whole(r.addr, &user, false, None).await["usage"]["completion_tokens"].as_u64().unwrap() as u32;
     got.push(norm(&whole(r.addr, &user, false, Some(full / 2)).await));
@@ -281,33 +283,37 @@ async fn streamed_extra(addr: std::net::SocketAddr, user: &str, extra: Value) ->
         .collect()
 }
 
-/// What an incomplete call must look like to a client: named, its arguments closed JSON, and the reply
-/// ending "length", so a client does not run it as a finished call.
+/// What an incomplete call looks like to a client, as OpenAI and Anthropic give it: named, its arguments as cut (not closed into
+/// valid JSON), and the reply ending "length", so a client does not run it as a finished call.
 fn incomplete_call(chunks: &[Value]) {
     let (entries, finish) = tool_entries(chunks);
     assert_eq!(finish.as_deref(), Some("length"), "an incomplete call ends the reply with length");
     let calls = assemble(&entries);
     assert_eq!(calls.len(), 1, "the call that was named is there");
-    serde_json::from_str::<Value>(&calls[0].3).unwrap_or_else(|e| panic!("{e}: {}", calls[0].3));
+    assert!(calls[0].3.starts_with('{') && serde_json::from_str::<Value>(&calls[0].3).is_err(), "arguments as cut: {}", calls[0].3);
 }
 
-/// (a) A call that was named and then fails the grammar (a repeated parameter name), the reply ending
-/// by EOS: the engine's reason is Stop, and the reply still ends "length" (not "stop" with a closed,
-/// short call in it).
+/// (a) A call that names a parameter twice, the reply ending by EOS: the call comes as the model wrote it, finish
+/// tool_calls (OpenAI: the arguments may not be valid JSON; the client validates them).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_named_call_that_fails_the_grammar_ends_with_length() {
+async fn a_call_naming_a_parameter_twice_comes_as_written() {
+    // OpenAI's chat API gives a call's arguments as the model wrote them, for the client to validate; this route's own
+    // grammar (which ended such a call with length) is gone with its parser
     let r = rig("bad", Encoding::V41).await;
-    incomplete_call(&streamed(r.addr, &raw_call("path", "second"), false, None).await);
+    let (entries, finish) = tool_entries(&streamed(r.addr, &raw_call("path", "second"), false, None).await);
+    assert_eq!(finish.as_deref(), Some("tool_calls"));
+    assert_eq!(assemble(&entries)[0].3, "{\"path\": \"a.txt\", \"path\": \"second\"}");
 }
 
 /// (b) A stop string hit inside a named call's value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_string_inside_a_call_ends_with_length() {
+async fn a_stop_string_inside_a_call_leaves_the_call() {
+    // stop strings apply to the answer's text only, as deepseek-recipe matches them: a call's value is not cut by one
     let r = rig("stop", Encoding::V41).await;
     let chunks = streamed_extra(r.addr, &raw_call("content", "first half STOPHERE second half"), json!({"stop": ["STOPHERE"]})).await;
-    incomplete_call(&chunks);
-    let (entries, _) = tool_entries(&chunks);
-    assert_eq!(assemble(&entries)[0].3, "{\"path\": \"a.txt\", \"content\": \"first half \"}");
+    let (entries, finish) = tool_entries(&chunks);
+    assert_eq!(finish.as_deref(), Some("tool_calls"));
+    assert_eq!(assemble(&entries)[0].3, "{\"path\": \"a.txt\", \"content\": \"first half STOPHERE second half\"}");
 }
 
 /// (c) The repetition guard firing inside a call's value (eight identical lines).

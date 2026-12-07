@@ -41,6 +41,18 @@ pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
                 s.read_exact(&mut body).await.unwrap();
                 let req: Value = serde_json::from_slice(&body).unwrap();
                 sent.lock().unwrap().push(req.clone());
+                // a video (the media worker's decoder): each clip two frames, tags 7 and 8, as images the worker knows
+                if let Some(v) = req.get("videos").and_then(Value::as_array) {
+                    let clips: Vec<Value> = v.iter().map(|_| json!({"duration": 2.0, "frames": [
+                        {"timestamp": 0.0, "url": image_url(3, 3, 7)}, {"timestamp": 1.0, "url": image_url(3, 3, 8)}]})).collect();
+                    let hdr = json!({"ok": true, "videos": clips}).to_string().into_bytes();
+                    let mut out: Vec<u8> = Vec::new();
+                    out.extend((hdr.len() as u32).to_le_bytes());
+                    out.extend(hdr);
+                    out.extend(0u64.to_le_bytes());
+                    let _ = s.write_all(&out).await;
+                    return;
+                }
                 let imgs: Vec<(u16, u16, u64)> = req["images"].as_array().unwrap().iter().map(|r| grid_of(r["url"].as_str().unwrap())).collect();
                 let mut out: Vec<u8> = Vec::new();
                 let mut frame = |j: Value, data: &[u8]| {
@@ -303,4 +315,19 @@ async fn a_request_over_front_image_mib_is_refused_after_the_frame_that_crosses_
     assert_eq!(r.app.image_rows.image_bytes(), 0, "what the frames counted is given back");
     let (status, a) = chat(r.addr, json!([user("look", &[image_url(39, 39, 1)])])).await;
     assert_eq!(status, 200, "one image is under the limit: {a}");
+}
+
+/// A video on the chat route (recipe's path): the media worker decodes it into frames before the typed parse, the frames go as
+/// images, and the engine gets their pixels in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_video_on_chat_reaches_the_engine_as_its_frames() {
+    let r = rig("video", VisionKind::Engine).await;
+    let msg = json!({"role": "user", "content": [{"type": "text", "text": "what happens"}, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]});
+    let (status, a) = chat(r.addr, json!([msg])).await;
+    assert_eq!(status, 200, "{a}");
+    let p = parts(&r);
+    assert_eq!(p.len(), 1, "one SUBMIT with images");
+    assert_eq!(spans(&p[0].1).iter().map(|s| s.2).collect::<Vec<_>>(), vec![(0x9000 + 7) ^ ENGINE_ENCODER_KIND, (0x9000 + 8) ^ ENGINE_ENCODER_KIND]);
+    let w = r.workers.lock().unwrap().clone();
+    assert_eq!((w.len(), w[0].get("videos").is_some(), w[1].get("images").is_some()), (2, true, true), "{w:?}");
 }

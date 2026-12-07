@@ -1,0 +1,109 @@
+[
+  {
+    "row": "eos, no thinking",
+    "finish": "stop",
+    "content": "Mock reply to: hello",
+    "reasoning": null,
+    "calls": [],
+    "completion": 21
+  },
+  {
+    "row": "eos, thinking",
+    "finish": "stop",
+    "content": "Mock reply to: hello",
+    "reasoning": "Mock reasoning: the last turn has 5 characters.",
+    "calls": [],
+    "completion": 69
+  },
+  {
+    "row": "a call",
+    "finish": "tool_calls",
+    "content": "Calling the tool.",
+    "reasoning": null,
+    "calls": [
+      [
+        "write",
+        "{\"path\": \"a.txt\", \"content\": \"hi\"}"
+      ]
+    ],
+    "completion": 194
+  },
+  {
+    "row": "a call, thinking",
+    "finish": "tool_calls",
+    "content": "Calling the tool.",
+    "reasoning": "Mock reasoning: the last turn has 33 characters.",
+    "calls": [
+      [
+        "write",
+        "{\"path\": \"t.txt\"}"
+      ]
+    ],
+    "completion": 184
+  },
+  {
+    "row": "two calls",
+    "finish": "tool_calls",
+    "content": "Calling the tool.",
+    "reasoning": null,
+    "calls": [
+      [
+        "write",
+        "{\"path\": \"a\"}"
+      ],
+      [
+        "write",
+        "{\"path\": \"b\"}"
+      ]
+    ],
+    "completion": 222
+  },
+  {
+    "row": "limit in the reasoning",
+    "finish": "length",
+    "content": "",
+    "reasoning": "Mock",
+    "calls": [],
+    "completion": 4
+  },
+  {
+    "row": "limit in the answer",
+    "finish": "length",
+    "content": "word0 word1 ",
+    "reasoning": null,
+    "calls": [],
+    "completion": 12
+  },
+  {
+    "row": "limit in a call",
+    "finish": "length",
+    "content": "Calling the tool.",
+    "reasoning": null,
+    "calls": [],
+    "completion": 30
+  },
+  {
+    "row": "stop string",
+    "finish": "stop",
+    "content": "hello world ",
+    "reasoning": null,
+    "calls": [],
+    "completion": 20
+  },
+  {
+    "row": "loop in the answer",
+    "finish": "stop",
+    "content": "Let me think about this again. Let me think about this again. Let me think about this again. Let me think about this again. Let me think about this again. Let me think about this again. Let me think about this again. Let me think about this again. ",
+    "reasoning": null,
+    "calls": [],
+    "completion": 248
+  },
+  {
+    "row": "a quoted call block",
+    "finish": "stop",
+    "content": "This is how a call looks:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\nAnd the answer goes on after it.",
+    "reasoning": null,
+    "calls": [],
+    "completion": 226
+  }
+]

@@ -31,6 +31,16 @@ impl Drop for Rig {
 
 /// The served front-end's settings (1017 encoding, thinking on unless a request says off), the mock engine behind it.
 async fn rig(tag: &str, key: Option<&str>, dump: bool) -> Rig {
+    rig_with(tag, key, dump, |_| {}).await
+}
+
+/// `rig` with its settings changed by `f` first.
+async fn rig_with(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut ServerConfig)) -> Rig {
+    rig_window(tag, key, dump, f, 1 << 20).await
+}
+
+/// `rig_with` with the mock engine's context window `max_context` tokens.
+async fn rig_window(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut ServerConfig), max_context: u32) -> Rig {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
     let path = std::env::temp_dir().join(format!("dsfront-recipe-{}-{tag}.sock", std::process::id()));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -39,7 +49,7 @@ async fn rig(tag: &str, key: Option<&str>, dump: bool) -> Rig {
         tok: tok.clone(),
         delay: Duration::ZERO,
         prefill_tok_per_s: 0.0,
-        max_context: 1 << 20,
+        max_context,
         version: crate::protocol::VERSION_PREFIX,
         seen: Some(seen.clone()),
     };
@@ -50,6 +60,7 @@ async fn rig(tag: &str, key: Option<&str>, dump: bool) -> Rig {
     c.encoding = Encoding::V41_1017;
     c.default_thinking = true;
     c.api_key = key.map(str::to_string);
+    f(&mut c);
     let dumps = dump.then(|| std::env::temp_dir().join(format!("dsfront-recipe-dumps-{}-{tag}", std::process::id())));
     if let Some(d) = &dumps {
         std::fs::create_dir_all(d).unwrap();
@@ -450,7 +461,8 @@ async fn a_cut_after_the_last_invoke_is_max_tokens() {
     assert_eq!((m["status"].as_str(), m["incomplete_details"]["reason"].as_str()), (Some("incomplete"), Some("max_output_tokens")), "{m}");
 }
 
-/// A reply cut by max_tokens inside a character (here `€`, three byte tokens in the test tokenizer): the ids recipe still holds for
+/// A reply cut by max_tokens inside a character (here `€`, three byte tokens in the test tokenizer; the full count includes the
+/// end-of-sequence id, so `full - 2` stops one byte short of the character's end): the ids recipe still holds for
 /// it when the reply ends are part of the reply, its text (a replacement character) and its count, so
 /// output_tokens is the count of the ids the engine ran.
 #[tokio::test]
@@ -459,10 +471,10 @@ async fn a_cut_inside_a_character_keeps_its_last_ids() {
     let ask = json!({"model": "m", "max_tokens": 400, "messages": [{"role": "user", "content": "MOCK_RAW xy€"}]});
     let full = whole(r.addr, "/v1/messages", &ask).await["usage"]["output_tokens"].as_u64().unwrap();
     let mut cut = ask.clone();
-    cut["max_tokens"] = json!(full - 1);
+    cut["max_tokens"] = json!(full - 2);
     let m = whole(r.addr, "/v1/messages", &cut).await;
     let text: String = m["content"].as_array().unwrap().iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-    assert_eq!((m["stop_reason"].as_str(), m["usage"]["output_tokens"].as_u64()), (Some("max_tokens"), Some(full - 1)), "{m}");
+    assert_eq!((m["stop_reason"].as_str(), m["usage"]["output_tokens"].as_u64()), (Some("max_tokens"), Some(full - 2)), "{m}");
     assert!(text.ends_with("xy\u{FFFD}"), "{m}");
 }
 
@@ -507,26 +519,26 @@ async fn a_stop_string_still_ends_the_reply() {
 #[test]
 fn ids_wait_behind_the_stop_matcher() {
     let mut r = super::RawOut::default();
-    r.hold(7, 2); // "ab"
+    r.hold(7, 2, b"ab", false); // "ab"
     r.pass("a", false);
     assert!(r.ids.is_empty(), "half of its text is out: the id waits");
     r.pass("b", false);
     assert_eq!(r.ids, vec![7]);
-    r.hold(8, 3); // "cST": the stop "STP" starts inside it
-    r.hold(9, 1); // "P"
+    r.hold(8, 3, b"cST", false); // "cST": the stop "STP" starts inside it
+    r.hold(9, 1, b"P", false); // "P"
     r.pass("c", true);
     assert_eq!((r.ids.clone(), r.tail.clone()), (vec![7], Some(("c".to_string(), 2))));
     assert!(r.held.is_empty() && r.passed.is_empty());
     // ids with no text of their own (bytes of a character a later id completes) wait for that id
     let mut r = super::RawOut::default();
-    r.hold(1, 0);
-    r.hold(2, 0);
+    r.hold(1, 0, &[0xE2], false);
+    r.hold(2, 0, &[0x82], false);
     r.pass("", false);
     assert!(r.ids.is_empty(), "no text has passed for the character yet");
-    r.hold(3, 3); // "€"
+    r.hold(3, 3, &[0xAC], false); // "€"
     r.pass("€", false);
     assert_eq!(r.ids, vec![1, 2, 3]);
-    r.hold(4, 0);
+    r.hold(4, 0, &[0xE2], false);
     r.release_all();
     assert_eq!(r.ids, vec![1, 2, 3, 4]);
 }
@@ -648,14 +660,13 @@ async fn a_stopped_stream_reports_the_engines_usage() {
     assert_eq!(md.1["usage"]["cache_read_input_tokens"], 0, "the engine read it all again: {md:?}");
 }
 
-/// A tool call whose arguments cannot be read (here a parameter name with a space, which recipe's parser ends at the space)
-/// answers an error, as Anthropic's SDK throws on one: it came back tool_use with input {}, a call with no arguments a client
+/// A tool call whose arguments cannot be read (here a value marked as JSON, string="false", that is not JSON) answers an error, as Anthropic's SDK throws on one: it came back tool_use with input {}, a call with no arguments a client
 /// could run. A call cut by max_tokens is not this: it stays max_tokens with the call as cut (as Anthropic answers).
 #[tokio::test]
 async fn an_unreadable_tool_call_is_an_error() {
     let r = rig("unreadable", None, false).await;
     let tools = json!([{"name": "f", "description": "f", "input_schema": {"type": "object", "properties": {}}}]);
-    let block = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"start date\" string=\"true\">x</｜DSML｜parameter>\n\
+    let block = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"n\" string=\"false\">not json</｜DSML｜parameter>\n\
                  </｜DSML｜invoke>\n</｜DSML｜tool_calls>";
     let body = json!({"model": "m", "max_tokens": 400, "tools": tools, "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n{block}")}]});
     let (status, text) = post(r.addr, "/v1/messages", &body, &[]).await;
@@ -681,6 +692,182 @@ async fn a_spaced_self_closing_parameter_keeps_the_next_one() {
     let block = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter name=\"mode\" string=\"false\" />\n\
                  <｜DSML｜parameter name=\"content\" string=\"true\">hi</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
     assert_eq!(call_of(&r, "write", block).await, json!({"mode": null, "content": "hi"}));
+}
+
+/// What a tool-call block the model wrote (the mock sends it as the model's own tokens) comes back as, whole, on both routes:
+/// /v1/messages as each tool_use's (name, input), or the status of its error reply (api_error); /v1/chat/completions as each
+/// call's (name, arguments as sent), finish tool_calls.
+async fn calls_both(r: &Rig, names: &[&str], block: &str) -> (Result<Vec<(String, Value)>, u16>, Vec<(String, String)>) {
+    let content = format!("MOCK_RAW Calling.\n\n{block}");
+    let tools: Vec<Value> =
+        names.iter().map(|n| json!({"name": n, "description": n, "input_schema": {"type": "object", "properties": {}}})).collect();
+    let (status, text) = post(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 400, "tools": tools,
+        "messages": [{"role": "user", "content": content}]}), &[]).await;
+    let messages = if status == 200 {
+        let m: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(m["stop_reason"], "tool_use", "{m}");
+        Ok(m["content"].as_array().unwrap().iter().filter(|b| b["type"] == "tool_use")
+            .map(|b| (b["name"].as_str().unwrap().to_string(), b["input"].clone())).collect())
+    } else {
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        assert_eq!(v["error"]["type"], "api_error", "{status} {text}");
+        Err(status)
+    };
+    let tools: Vec<Value> = names.iter()
+        .map(|n| json!({"type": "function", "function": {"name": n, "description": n, "parameters": {"type": "object", "properties": {}}}}))
+        .collect();
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "tools": tools,
+        "messages": [{"role": "user", "content": content}]})).await;
+    assert_eq!(m["choices"][0]["finish_reason"], "tool_calls", "{m}");
+    let chat = m["choices"][0]["message"]["tool_calls"].as_array().unwrap_or_else(|| panic!("{m}")).iter()
+        .map(|c| (c["function"]["name"].as_str().unwrap().to_string(), c["function"]["arguments"].as_str().unwrap().to_string()))
+        .collect();
+    (messages, chat)
+}
+
+/// `calls_both` for a block whose every call can be read: its calls with their arguments, the same on both routes.
+async fn readable_calls(r: &Rig, names: &[&str], block: &str) -> Vec<(String, Value)> {
+    let (messages, chat) = calls_both(r, names, block).await;
+    let messages = messages.unwrap_or_else(|status| panic!("/v1/messages answered {status}; chat sent {chat:?}"));
+    let chat: Vec<(String, Value)> = chat.into_iter()
+        .map(|(n, a)| { let v = serde_json::from_str(&a).unwrap_or_else(|e| panic!("chat arguments {a:?}: {e}")); (n, v) }).collect();
+    assert_eq!(messages, chat, "both routes");
+    messages
+}
+
+/// A streamed /v1/messages reply's tool_use blocks: (name, its input_json_delta pieces joined).
+async fn streamed_tool_inputs(r: &Rig, names: &[&str], block: &str) -> Vec<(String, String)> {
+    let tools: Vec<Value> =
+        names.iter().map(|n| json!({"name": n, "description": n, "input_schema": {"type": "object", "properties": {}}})).collect();
+    let ev = events(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 400, "stream": true, "tools": tools,
+        "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n{block}")}]})).await;
+    let mut calls: Vec<(u64, String, String)> = Vec::new();
+    for (n, d) in &ev {
+        if n == "content_block_start" && d["content_block"]["type"] == "tool_use" {
+            calls.push((d["index"].as_u64().unwrap(), d["content_block"]["name"].as_str().unwrap().to_string(), String::new()));
+        } else if n == "content_block_delta" && d["delta"]["type"] == "input_json_delta" {
+            let i = d["index"].as_u64().unwrap();
+            let call = calls.iter_mut().find(|c| c.0 == i).unwrap_or_else(|| panic!("a delta of no tool_use block: {ev:?}"));
+            call.2.push_str(d["delta"]["partial_json"].as_str().unwrap());
+        }
+    }
+    calls.into_iter().map(|(_, n, i)| (n, i)).collect()
+}
+
+/// A self-closing parameter is an empty value whatever whitespace comes before its "/>" or between "/" and ">", and the next
+/// parameter keeps its own name, with a newline, a tab or two spaces too, never the next tag's value read as this one's
+/// ({"path": "hello"}: valid arguments with "content" gone).
+#[tokio::test]
+async fn a_self_closing_parameter_takes_any_whitespace_before_its_end() {
+    let r = rig("selfclosews", None, false).await;
+    let block = |head: &str, end: &str| {
+        format!("<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter {head}{end}\n\
+                 <｜DSML｜parameter name=\"content\" string=\"true\">hello</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>")
+    };
+    let mut wrong = Vec::new();
+    for end in ["\n/>", "  />", "\t/>", "/ >", " /\n>"] {
+        let calls = readable_calls(&r, &["write"], &block("name=\"path\" string=\"true\"", end)).await;
+        if calls != vec![("write".to_string(), json!({"path": "", "content": "hello"}))] {
+            wrong.push(format!("{end:?}: {calls:?}"));
+        }
+    }
+    let calls = readable_calls(&r, &["write"], &block("name=\"mode\" string=\"false\"", "\n/>")).await;
+    if calls != vec![("write".to_string(), json!({"mode": null, "content": "hello"}))] {
+        wrong.push(format!("string=false \"\\n/>\": {calls:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Two calls, call a's tag written as `tag`, call b whole.
+fn two_calls(tag: &str) -> String {
+    format!("<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"a\">\n{tag}\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"b\">\n\
+             <｜DSML｜parameter name=\"q\" string=\"true\">v</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>")
+}
+
+/// A self-closing tag with a newline before its "/>", then a second call: two calls, each with its own arguments: the tag is
+/// never read on past its own end, which would give call a call b's value, {"p": "v"}, and lose call b.
+#[tokio::test]
+async fn a_spelled_self_closing_tag_leaves_the_next_call_whole() {
+    let r = rig("tagnext", None, false).await;
+    assert_eq!(readable_calls(&r, &["a", "b"], &two_calls("<｜DSML｜parameter name=\"p\" string=\"true\"\n/>")).await,
+        vec![("a".to_string(), json!({"p": ""})), ("b".to_string(), json!({"q": "v"}))]);
+}
+
+/// A parameter tag that cannot be read (a string flag neither true nor false; an attribute after it) ends its own call, as
+/// arguments no JSON reader takes, and the call after it comes whole: whole /v1/messages answers the error and its stream ends
+/// with the error event at call a; chat sends call a unreadable and call b whole (OpenAI: the client validates). The tag is
+/// never read on past its own end, which would give call a call b's value, {"p": "v"}, valid arguments, and lose call b.
+#[tokio::test]
+async fn a_parameter_tag_that_cannot_be_read_ends_its_call_alone() {
+    let r = rig("tagunread", None, false).await;
+    let mut wrong = Vec::new();
+    for tag in ["<｜DSML｜parameter name=\"p\" string=\"yes\"/>", "<｜DSML｜parameter name=\"p\" string=\"true\" default=\"\"/>"] {
+        let (messages, chat) = calls_both(&r, &["a", "b"], &two_calls(tag)).await;
+        let streamed = streamed_tool_inputs(&r, &["a", "b"], &two_calls(tag)).await;
+        let whole_ok = messages == Err(500);
+        let ends_alone = |calls: &[(String, String)]| {
+            calls.len() == 2 && calls[0].0 == "a" && calls[1].0 == "b" && serde_json::from_str::<Value>(&calls[0].1).is_err()
+                && serde_json::from_str::<Value>(&calls[1].1).ok() == Some(json!({"q": "v"}))
+        };
+        let stream_stops_at_a = streamed.len() == 1 && streamed[0].0 == "a" && serde_json::from_str::<Value>(&streamed[0].1).is_err();
+        if !(whole_ok && ends_alone(&chat) && stream_stops_at_a) {
+            wrong.push(format!("{tag}: messages {messages:?}; chat {chat:?}; streamed {streamed:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same tag as the last of the reply, streamed: the input is closed and still does not parse, never `{"p": ` left
+/// unclosed, which the Anthropic SDK's partial reader takes for {}, a call it would run.
+#[tokio::test]
+async fn a_last_tag_that_cannot_be_read_streams_closed_and_unreadable() {
+    let r = rig("tagunreadlast", None, false).await;
+    let last = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"a\">\n<｜DSML｜parameter name=\"p\" string=\"yes\"/>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let streamed = streamed_tool_inputs(&r, &["a"], last).await;
+    assert_eq!(streamed.len(), 1, "{streamed:?}");
+    let input = &streamed[0].1;
+    assert!(input.ends_with('}') && serde_json::from_str::<Value>(input).is_err(), "closed and unreadable: {input:?}");
+}
+
+/// A value written as an attribute (`<｜DSML｜parameter data="[1,2,3]" string="false" />`, the form deepseek-recipe issue #61
+/// captured from V4; the reference encoder writes `name="data"` and the value inside the tag) cannot be read: the call comes as
+/// arguments no JSON reader takes, never {} or a call without that argument, which a client would run.
+#[tokio::test]
+async fn a_value_written_as_an_attribute_is_unreadable() {
+    let r = rig("attrvalue", None, false).await;
+    let tag = "<｜DSML｜parameter data=\"[1,2,3]\" string=\"false\" />";
+    let mut wrong = Vec::new();
+    for params in [tag.to_string(), format!("<｜DSML｜parameter name=\"n\" string=\"false\">1</｜DSML｜parameter>\n{tag}")] {
+        let block = format!("<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"capture_data\">\n{params}\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>");
+        let (messages, chat) = calls_both(&r, &["capture_data"], &block).await;
+        if !(messages == Err(500) && chat.len() == 1 && serde_json::from_str::<Value>(&chat[0].1).is_err()) {
+            wrong.push(format!("{params}: messages {messages:?}; chat {chat:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An empty value of a parameter that is not a string is null, as a self-closing one is, never `"x": ` with no value, which
+/// would leave the call unreadable with every argument of it.
+#[tokio::test]
+async fn an_empty_value_that_is_not_a_string_is_null() {
+    let r = rig("emptyraw", None, false).await;
+    let block = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter name=\"x\" string=\"false\"></｜DSML｜parameter>\n\
+                 <｜DSML｜parameter name=\"y\" string=\"true\">v</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    assert_eq!(readable_calls(&r, &["write"], block).await, vec![("write".to_string(), json!({"x": null, "y": "v"}))]);
+}
+
+/// A parameter name is read up to its closing quote (deepseek-recipe PR #3): a space in it is kept, and a '>' with it. The name
+/// ended at the first space, so `name="start date"` became the key `"start` and the call could not be read.
+#[tokio::test]
+async fn a_parameter_name_keeps_its_spaces() {
+    let r = rig("namespace", None, false).await;
+    let block = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"book\">\n\
+                 <｜DSML｜parameter name=\"start date\" string=\"true\">2026-10-22</｜DSML｜parameter>\n\
+                 <｜DSML｜parameter name=\"a>b\" string=\"false\">1</｜DSML｜parameter>\n\
+                 <｜DSML｜parameter name=\"party size\" string=\"false\">2</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    assert_eq!(readable_calls(&r, &["book"], block).await,
+        vec![("book".to_string(), json!({"start date": "2026-10-22", "a>b": 1, "party size": 2}))]);
 }
 
 /// A stop string the front end matched ends the reply as stop_sequence even when the engine, before the cancel reached it, ran
@@ -738,4 +925,844 @@ async fn a_dsml_token_outside_a_tool_block_keeps_stops() {
     let body = json!({"model": "m", "max_tokens": 400, "stop_sequences": ["STOP"], "thinking": {"type": "disabled"}, "tools": tool(),
                       "messages": [{"role": "user", "content": "MOCK_RAW see </｜DSML｜invoke> then STOP more"}]});
     check(&whole(r.addr, "/v1/messages", &body).await, "see </｜DSML｜invoke> then ");
+}
+
+fn chat_tool() -> Value {
+    json!([{"type": "function", "function": {"name": "write", "description": "Write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}])
+}
+
+/// The chat route reads the reply as recipe does, as ids: a reply quoting a tool-call block stays text, the rest of it whole. Our
+/// chat parser read text, so the quoted block became a call.
+#[tokio::test]
+async fn chat_a_spelled_block_stays_text() {
+    let r = rig("chatspelled", None, false).await;
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "tools": chat_tool(),
+        "messages": [{"role": "user", "content": "MOCK_SPELLED"}]})).await;
+    let msg = &m["choices"][0]["message"];
+    assert!(msg["content"].as_str().unwrap_or("").contains("And the answer goes on after it."), "{m}");
+    assert!(msg["tool_calls"].as_array().is_none_or(|a| a.is_empty()), "no tool call: {m}");
+    assert_eq!(m["choices"][0]["finish_reason"], "stop", "{m}");
+}
+
+/// A stop string on the chat route ends the answer where it starts, finish_reason stop (OpenAI reports no stop string); one that
+/// comes in the reasoning leaves the answer. Whole here; streamed in chat_endings_streamed_and_whole.
+#[tokio::test]
+async fn chat_stop_strings() {
+    let r = rig("chatstop", None, false).await;
+    let body = json!({"model": "m", "max_tokens": 400, "stop": ["STOP"], "messages": [{"role": "user", "content": "MOCK_RAW hello world STOP more"}]});
+    let m = whole(r.addr, "/v1/chat/completions", &body).await;
+    assert_eq!((m["choices"][0]["message"]["content"].as_str(), m["choices"][0]["finish_reason"].as_str()), (Some("hello world "), Some("stop")), "{m}");
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "stop": ["characters"],
+        "messages": [{"role": "user", "content": "MOCK_RAW Hello"}]})).await;
+    assert_eq!(m["choices"][0]["message"]["content"], "Hello", "a stop in the reasoning leaves the answer: {m}");
+}
+
+/// Usage on the chat route is the engine's: a turn the engine forgot reports cached 0 (OpenAI's cached_tokens and DeepSeek's
+/// prompt_cache_hit_tokens), not the planned hit.
+#[tokio::test]
+async fn chat_usage_is_the_engines() {
+    let r = rig("chatusage", None, false).await;
+    let q1 = "Tell me about the build and the tests of this project, please, in a few words";
+    let m1 = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 200, "messages": [{"role": "user", "content": q1}]})).await;
+    let answer = m1["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    engine_forgets(&r);
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 200, "messages": [
+        {"role": "user", "content": q1}, {"role": "assistant", "content": answer}, {"role": "user", "content": "and the second question"}]})).await;
+    let u = &m["usage"];
+    assert_eq!((u["prompt_tokens_details"]["cached_tokens"].as_u64(), u["prompt_cache_hit_tokens"].as_u64()), (Some(0), Some(0)), "{m}");
+    assert_eq!(u["prompt_cache_miss_tokens"].as_u64(), u["prompt_tokens"].as_u64(), "{m}");
+    assert_eq!(u["total_tokens"].as_u64(), Some(u["prompt_tokens"].as_u64().unwrap() + u["completion_tokens"].as_u64().unwrap()), "{m}");
+    // the next turn finds the engine's prefix: hit = cached > 0, miss = prompt - hit; whole, streamed with and without include_usage
+    let answer2 = m["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    let next = |n: usize| json!({"model": "m", "max_tokens": 200, "messages": [
+        {"role": "user", "content": q1}, {"role": "assistant", "content": answer.clone()}, {"role": "user", "content": "and the second question"},
+        {"role": "assistant", "content": answer2.clone()}, {"role": "user", "content": format!("and question number {n}")}]});
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let w = whole(r.addr, "/v1/chat/completions", &next(3)).await;
+    let mut seen = vec![w["usage"].clone()];
+    for opts in [json!({"include_usage": true}), Value::Null] {
+        let mut b = next(3);
+        b["stream"] = json!(true);
+        if !opts.is_null() {
+            b["stream_options"] = opts;
+        }
+        let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+        assert_eq!(status, 200, "{text}");
+        let us: Vec<Value> = text.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]")
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok()).filter(|v| v["usage"].is_object()).map(|v| v["usage"].clone()).collect();
+        assert_eq!(us.len(), 1, "usage once, on the last chunk: {text}");
+        seen.push(us[0].clone());
+    }
+    for u in &seen {
+        let (prompt, hit) = (u["prompt_tokens"].as_u64().unwrap(), u["prompt_cache_hit_tokens"].as_u64().unwrap());
+        assert!(hit > 0, "{u}");
+        assert_eq!(u["prompt_tokens_details"]["cached_tokens"].as_u64(), Some(hit), "{u}");
+        assert_eq!(u["prompt_cache_miss_tokens"].as_u64(), Some(prompt - hit), "{u}");
+        assert_eq!(u["completion_tokens"].as_u64(), seen[0]["completion_tokens"].as_u64(), "{u}");
+    }
+}
+
+/// Chat: every thinking switch clients send keeps its meaning on recipe's route (the chat route's rule): OpenRouter's
+/// `reasoning: {enabled: false}`, chat_template_kwargs' `enable_thinking` / `thinking`, a plain boolean, and any off-switch or
+/// effort `none` winning over an on-switch; an effort in any of its spellings switches thinking on.
+#[tokio::test]
+async fn chat_thinking_switches_are_kept() {
+    let r = rig("chatthink", None, false).await;
+    let ask = |extra: Value| {
+        let mut b = json!({"model": "m", "max_tokens": 200, "messages": [{"role": "user", "content": "hello"}]});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let thinks = |m: &Value| m["choices"][0]["message"]["reasoning_content"].as_str().is_some_and(|s| !s.is_empty());
+    for off in [json!({"reasoning": {"enabled": false}}), json!({"chat_template_kwargs": {"enable_thinking": false}}), json!({"chat_template_kwargs": {"thinking": false}}),
+                json!({"thinking": false}), json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}), json!({"thinking": true, "reasoning": {"enabled": false}})] {
+        let m = whole(r.addr, "/v1/chat/completions", &ask(off.clone())).await;
+        assert!(!thinks(&m), "{off}: {m}");
+    }
+    for on in [json!({"thinking": true}), json!({"reasoning_effort": " High "}), json!({"reasoning": {"effort": "max"}}), json!({"reasoning_effort": 40}),
+               json!({"chat_template_kwargs": {"thinking": true, "reasoning_effort": "ultra"}})] {
+        let m = whole(r.addr, "/v1/chat/completions", &ask(on.clone())).await;
+        assert!(thinks(&m), "{on}: {m}");
+    }
+    // a forced tool choice in thinking mode (the served default) is DeepSeek's 400; with thinking off it is served
+    let tools = json!([{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}},
+                       {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]);
+    let (status, text) = post(r.addr, "/v1/chat/completions", &ask(json!({"tools": tools, "tool_choice": "required"})), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("tool_choice"), "{text}");
+    let (status, text) = post(r.addr, "/v1/chat/completions", &ask(json!({"tools": tools, "tool_choice": "required", "thinking": {"type": "disabled"}})), &[]).await;
+    assert_eq!(status, 200, "{text}");
+    // OpenAI's allowed_tools in mode auto forces nothing: the request thinks as the default says
+    let m = whole(r.addr, "/v1/chat/completions", &ask(json!({"tools": tools,
+        "tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [{"type": "function", "function": {"name": "write"}}]}}}))).await;
+    assert!(thinks(&m), "{m}");
+}
+
+/// `json_object` with messages that never say "json" is DeepSeek's (and OpenAI's) 400 for every client but claude-mem (named in
+/// `user`), whose response_format is taken out.
+#[tokio::test]
+async fn chat_json_object_without_json_is_refused_but_for_the_observer() {
+    let r = rig("chatjson", None, false).await;
+    let ask = |user: Option<&str>| {
+        let mut b = json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}],
+            "response_format": {"type": "json_object"}});
+        if let Some(u) = user {
+            b["user"] = json!(u);
+        }
+        b
+    };
+    let (status, text) = post(r.addr, "/v1/chat/completions", &ask(Some("claude-mem")), &[]).await;
+    assert_eq!(status, 200, "{text}");
+    for user in [None, Some("Kilo Code")] {
+        let (status, text) = post(r.addr, "/v1/chat/completions", &ask(user), &[]).await;
+        assert_eq!(status, 400, "{user:?}: {text}");
+        assert!(text.contains("json"), "{text}");
+    }
+    // messages that say JSON: DeepSeek's JSON handling for any client
+    let mut b = ask(Some("Kilo Code"));
+    b["messages"] = json!([{"role": "user", "content": "Answer in JSON: hello"}]);
+    let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+    assert_eq!(status, 200, "{text}");
+}
+
+/// Chat: the engine failing part way through a streamed reply ends the stream as the chat route does: no finish chunk, a
+/// data-only error chunk (OpenAI's stream has no event names), then `[DONE]`; with include_usage too (every chunk carries a usage
+/// field, null until the last).
+#[tokio::test]
+async fn chat_an_engine_failure_mid_stream_ends_with_the_error_then_done() {
+    let r = rig("chatfail", None, false).await;
+    for opts in [json!(null), json!({"include_usage": true})] {
+        let mut b = json!({"model": "m", "max_tokens": 400, "stream": true, "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "MOCK_FAIL_AFTER 10"}]});
+        if !opts.is_null() {
+            b["stream_options"] = opts.clone();
+        }
+        let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+        assert_eq!(status, 200, "{text}");
+        assert!(!text.contains("event: "), "{text}");
+        let data: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+        assert_eq!(data.last(), Some(&"[DONE]"), "{opts}: {text}");
+        let err: Value = serde_json::from_str(data[data.len() - 2]).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert!(err["error"]["message"].is_string(), "{text}");
+        let content: String = data.iter().filter(|d| **d != "[DONE]").filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_string)).collect();
+        assert!(content.len() >= 5, "the ids before the failure reached the client: {content:?} {text}");
+        if !opts.is_null() {
+            // include_usage: every chunk carries usage, null; no usage came, the reply having failed
+            assert!(data.iter().filter(|d| **d != "[DONE]").filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                .filter(|v| v.get("choices").is_some()).all(|v| v["usage"].is_null()), "{text}");
+        }
+        assert!(!data.iter().any(|d| d.contains("\"finish_reason\":\"")), "no finish before the error: {text}");
+    }
+}
+
+/// Chat's endings, each streamed and whole: the stream's pieces add up to the whole reply (content, reasoning, calls and their
+/// arguments, finish), and the whole set equals its golden.
+#[tokio::test]
+async fn chat_endings_streamed_and_whole() {
+    // the served settings: the loop guard on (main.rs), Loop Repair off (a reply loop in the answer is never repaired)
+    let r = rig_with("chatends", None, false, |c| c.loop_guard = Some(Default::default())).await;
+    let tools = json!([{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}}]);
+    let rows: Vec<(&str, Value)> = vec![
+        ("eos, no thinking", json!({"thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})),
+        ("eos, thinking", json!({"thinking": {"type": "enabled"}, "messages": [{"role": "user", "content": "hello"}]})),
+        ("a call", json!({"thinking": {"type": "disabled"}, "tools": tools, "messages": [{"role": "user", "content": "MOCK_TOOL write {\"path\": \"a.txt\", \"content\": \"hi\"}"}]})),
+        ("a call, thinking", json!({"thinking": {"type": "enabled"}, "tools": tools, "messages": [{"role": "user", "content": "MOCK_TOOL write {\"path\": \"t.txt\"}"}]})),
+        ("two calls", json!({"thinking": {"type": "disabled"}, "tools": tools, "messages": [{"role": "user", "content": "MOCK_TOOL write {\"path\": \"a\"} MOCK_TOOL write {\"path\": \"b\"}"}]})),
+        ("limit in the reasoning", json!({"thinking": {"type": "enabled"}, "max_tokens": 4, "messages": [{"role": "user", "content": "hello"}]})),
+        ("limit in the answer", json!({"thinking": {"type": "disabled"}, "max_tokens": 12, "messages": [{"role": "user", "content": "MOCK_LONG 200"}]})),
+        ("limit in a call", json!({"thinking": {"type": "disabled"}, "max_tokens": 30, "tools": tools, "messages": [{"role": "user", "content": "MOCK_TOOL write {\"path\": \"a.txt\", \"content\": \"one two three four five six seven eight nine ten eleven twelve\"}"}]})),
+        ("stop string", json!({"thinking": {"type": "disabled"}, "stop": ["STOPHERE"], "messages": [{"role": "user", "content": "MOCK_RAW hello world STOPHERE more"}]})),
+        ("loop in the answer", json!({"thinking": {"type": "disabled"}, "max_tokens": 2000, "messages": [{"role": "user", "content": "MOCK_LOOP"}]})),
+        ("a quoted call block", json!({"thinking": {"type": "disabled"}, "tools": tools, "messages": [{"role": "user", "content": "MOCK_SPELLED"}]})),
+    ];
+    let mut got = Vec::new();
+    for (name, body) in &rows {
+        let mut b = body.clone();
+        b["model"] = json!("m");
+        if b.get("max_tokens").is_none() {
+            b["max_tokens"] = json!(400);
+        }
+        let w = whole(r.addr, "/v1/chat/completions", &b).await;
+        let c = &w["choices"][0];
+        let m = &c["message"];
+        let calls: Vec<Value> = m["tool_calls"].as_array().into_iter().flatten().map(|t| json!([t["function"]["name"], t["function"]["arguments"]])).collect();
+        let row = json!({"row": name, "finish": c["finish_reason"], "content": m["content"], "reasoning": m["reasoning_content"], "calls": calls,
+            "completion": w["usage"]["completion_tokens"]});
+        b["stream"] = json!(true);
+        b["stream_options"] = json!({"include_usage": true});
+        let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+        assert_eq!(status, 200, "{name}: {text}");
+        assert_eq!(text.lines().filter_map(|l| l.strip_prefix("data: ")).last(), Some("[DONE]"), "{name}: the stream ends with [DONE]: {text}");
+        let (mut content, mut reasoning, mut finish, mut usage) = (String::new(), String::new(), Value::Null, Value::Null);
+        let mut scalls: Vec<(String, String)> = Vec::new();
+        for d in text.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+            let v: Value = serde_json::from_str(d).unwrap_or_else(|e| panic!("{name}: {e}: {d}"));
+            if v["usage"].is_object() {
+                usage = v["usage"]["completion_tokens"].clone();
+            }
+            for ch in v["choices"].as_array().into_iter().flatten() {
+                let d = &ch["delta"];
+                content += d["content"].as_str().unwrap_or("");
+                reasoning += d["reasoning_content"].as_str().unwrap_or("");
+                for t in d["tool_calls"].as_array().into_iter().flatten() {
+                    let i = t["index"].as_u64().unwrap_or(0) as usize;
+                    if scalls.len() <= i {
+                        scalls.resize(i + 1, (String::new(), String::new()));
+                    }
+                    scalls[i].0 += t["function"]["name"].as_str().unwrap_or("");
+                    scalls[i].1 += t["function"]["arguments"].as_str().unwrap_or("");
+                }
+                if !ch["finish_reason"].is_null() {
+                    finish = ch["finish_reason"].clone();
+                }
+            }
+        }
+        assert_eq!(finish, row["finish"], "{name}: streamed and whole end alike: {text}");
+        assert_eq!(content, row["content"].as_str().unwrap_or(""), "{name}: {text}");
+        assert_eq!(reasoning, row["reasoning"].as_str().unwrap_or(""), "{name}: {text}");
+        assert_eq!(scalls.iter().map(|(n, a)| json!([n, a])).collect::<Vec<_>>(), calls, "{name}: {text}");
+        assert_eq!(usage, row["completion"], "{name}: {text}");
+        got.push(row);
+    }
+    let actual = serde_json::to_string_pretty(&Value::Array(got)).unwrap();
+    let golden = include_str!("server_chat_endings_golden.json");
+    assert_eq!(actual.trim(), golden.trim(), "the answers now:\n{actual}");
+}
+
+/// DeepSeek's prefix continuation with content (its guide's example: the assistant's reply begun with a code fence, a stop at the
+/// closing fence): the reply is the answer from its first id, so the stop string ends it there, no reasoning is counted, and the
+/// loop guard's repair (for reasoning) never runs on it. With thinking on and off, streamed and whole. The reply's start comes from
+/// recipe's parsing stage, never guessed from the prompt's last characters.
+#[tokio::test]
+async fn chat_a_continued_answer_is_the_answer() {
+    let r = rig("chatprefix", None, false).await;
+    for thinking in ["enabled", "disabled"] {
+        let b = json!({"model": "m", "max_tokens": 400, "thinking": {"type": thinking}, "stop": ["```"], "messages": [
+            {"role": "user", "content": "MOCK_RAW def f():\n    pass\n```\nThis explains the code."},
+            {"role": "assistant", "content": "```python\n", "prefix": true}]});
+        let w = whole(r.addr, "/v1/chat/completions", &b).await;
+        let m = &w["choices"][0]["message"];
+        assert_eq!((w["choices"][0]["finish_reason"].as_str(), m["content"].as_str()), (Some("stop"), Some("def f():\n    pass\n")), "{thinking}: {w}");
+        assert!(m["reasoning_content"].as_str().unwrap_or("").is_empty(), "{thinking}: {w}");
+        assert_eq!(w["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0), 0, "{thinking}: {w}");
+        let mut s = b.clone();
+        s["stream"] = json!(true);
+        let (status, text) = post(r.addr, "/v1/chat/completions", &s, &[]).await;
+        assert_eq!(status, 200, "{text}");
+        let content: String = text.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]")
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_string)).collect();
+        assert_eq!(content, "def f():\n    pass\n", "{thinking}: {text}");
+    }
+}
+
+/// The limit fields: OpenAI's max_completion_tokens over the deprecated max_tokens when both come; a limit above the server's cap
+/// is the cap, also given as a float.
+#[tokio::test]
+async fn chat_limits_as_the_chat_route_read_them() {
+    let r = rig("chatlimits", None, false).await;
+    let ask = |extra: Value| {
+        let mut b = json!({"model": "m", "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "MOCK_LONG 300"}]});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let w = whole(r.addr, "/v1/chat/completions", &ask(json!({"max_tokens": 5, "max_completion_tokens": 40}))).await;
+    assert_eq!(w["usage"]["completion_tokens"].as_u64(), Some(40), "{w}");
+    for big in [json!(2_000_000), json!(1e10), json!(4096.0)] {
+        let (status, text) = post(r.addr, "/v1/chat/completions", &ask(json!({"max_tokens": big})), &[]).await;
+        assert_eq!(status, 200, "{big}: {text}");
+    }
+}
+
+/// Sampling fields as the chat route took them: top_p 0 is greedy (OpenAI allows 0), a negative seed is an int64's bits, top_k must
+/// be a number.
+#[tokio::test]
+async fn chat_sampling_fields_as_before() {
+    let r = rig("chatsampling", None, false).await;
+    let ask = |extra: Value| {
+        let mut b = json!({"model": "m", "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    for ok in [json!({"top_p": 0}), json!({"seed": -1}), json!({"top_k": 40}), json!({"top_k": null})] {
+        let (status, text) = post(r.addr, "/v1/chat/completions", &ask(ok.clone()), &[]).await;
+        assert_eq!(status, 200, "{ok}: {text}");
+    }
+    let (status, text) = post(r.addr, "/v1/chat/completions", &ask(json!({"top_k": "40"})), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("top_k must be a number"), "{text}");
+}
+
+/// Legacy `functions` with `function_call: "none"`: the client wants no call, so a reply that would call gives none.
+#[tokio::test]
+async fn chat_legacy_function_call_none_calls_nothing() {
+    let r = rig("chatfncall", None, false).await;
+    let b = json!({"model": "m", "max_tokens": 200, "thinking": {"type": "disabled"},
+        "functions": [{"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}], "function_call": "none",
+        "messages": [{"role": "user", "content": "MOCK_TOOL write {\"path\": \"a\"}"}]});
+    let w = whole(r.addr, "/v1/chat/completions", &b).await;
+    assert!(w["choices"][0]["message"]["tool_calls"].as_array().is_none_or(Vec::is_empty), "{w}");
+    assert_ne!(w["choices"][0]["finish_reason"], "tool_calls", "{w}");
+}
+
+/// close_reasoning with nothing reasoned yet (Loop Repair's probe): the reply is the answer.
+#[tokio::test]
+async fn chat_close_reasoning_with_no_reasoning_yet() {
+    let r = rig("chatclose0", None, false).await;
+    let b = json!({"model": "m", "max_tokens": 200, "thinking": {"type": "enabled"}, "messages": [
+        {"role": "user", "content": "MOCK_RAW Hello there."},
+        {"role": "assistant", "content": "", "reasoning_content": "", "prefix": true, "close_reasoning": true}]});
+    let w = whole(r.addr, "/v1/chat/completions", &b).await;
+    assert_eq!(w["choices"][0]["message"]["content"].as_str(), Some("Hello there."), "{w}");
+}
+
+/// Under a server that does not think by default, an effort inside chat_template_kwargs alone says how much, not whether: the
+/// request is answered without thinking, as the chat route answered it.
+#[tokio::test]
+async fn chat_a_template_effort_alone_does_not_switch_thinking_on() {
+    let r = rig_with("chatnothink", None, false, |c| c.default_thinking = false).await;
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 200, "messages": [{"role": "user", "content": "hello"}],
+        "chat_template_kwargs": {"reasoning_effort": "high"}})).await;
+    assert!(m["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("").is_empty(), "{m}");
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 200, "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "high"})).await;
+    assert!(!m["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("").is_empty(), "a top-level effort switches it on: {m}");
+}
+
+/// The effort a chat request names reaches the prompt as recipe renders it: the low name and a budget near it render low's line,
+/// max and ultra render max's, high, xhigh and a budget near 75 render what a silent request renders (the served default).
+#[tokio::test]
+async fn chat_effort_reaches_the_prompt() {
+    let r = rig("chateffort", None, true).await;
+    let dir = r.dumps.clone().unwrap();
+    // the newest dump is the request just answered (a request sent again whole takes a new number)
+    let line = |_: u64| -> String {
+        let last = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit())))
+            .max().unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(last).unwrap()).unwrap();
+        let p = v["prompt"].as_str().unwrap();
+        p.split("Reasoning Effort: ").nth(1).map_or("(none)".to_string(), |t| t.chars().take_while(char::is_ascii_digit).collect())
+    };
+    let cases = [json!(null), json!("low"), json!(40), json!("max"), json!("ultra"), json!("high"), json!("xhigh"), json!(75), json!("medium")];
+    let mut lines = Vec::new();
+    for (i, e) in cases.iter().enumerate() {
+        let mut b = json!({"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": "hello"}]});
+        if !e.is_null() {
+            b["reasoning_effort"] = e.clone();
+        }
+        whole(r.addr, "/v1/chat/completions", &b).await;
+        lines.push(line(i as u64 + 1));
+    }
+    let (silent, low, n40, max, ultra, high, xhigh, n75, medium) =
+        (&lines[0], &lines[1], &lines[2], &lines[3], &lines[4], &lines[5], &lines[6], &lines[7], &lines[8]);
+    assert_eq!(low, n40, "{lines:?}");
+    assert_eq!(max, ultra, "{lines:?}");
+    assert_ne!(low, max, "{lines:?}");
+    for same in [high, xhigh, n75, medium] {
+        assert_eq!(same, silent, "{lines:?}");
+    }
+    assert_eq!((low.as_str(), silent.as_str(), max.as_str()), ("50", "75", "100"), "{lines:?}");
+}
+
+/// The request shapes OpenAI's and DeepSeek's APIs refuse are a 400 on the chat route too, each with a message that names
+/// its rule (recipe's own words, OpenAI's where recipe copies them).
+#[tokio::test]
+async fn chat_refuses_what_the_official_apis_refuse() {
+    let r = rig("chatrefuse", None, false).await;
+    let tool = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}});
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "write", "arguments": "{}"}});
+    let user = json!({"role": "user", "content": "hello"});
+    let cases: Vec<(&str, &str, Value)> = vec![
+        ("duplicate tool names", "Tool names must be unique", json!({"tools": [tool("write"), tool("write")], "messages": [user]})),
+        ("a tool name outside the pattern", "does not match pattern", json!({"tools": [tool("bad name!")], "messages": [user]})),
+        ("an unknown named tool", "no function named 'nope'", json!({"thinking": {"type": "disabled"}, "tools": [tool("write")],
+            "tool_choice": {"type": "function", "function": {"name": "nope"}}, "messages": [user]})),
+        ("prefix with tools", "should not be used with prefix", json!({"tools": [tool("write")], "messages": [user, {"role": "assistant", "content": "Sure", "prefix": true}]})),
+        ("an orphan tool result", "must be a response to a preceding message with 'tool_calls'", json!({"messages": [user, {"role": "tool", "tool_call_id": "call_x", "content": "done"}]})),
+        ("a call without its result", "must be followed by tool messages", json!({"tools": [tool("write")], "messages": [user,
+            {"role": "assistant", "content": "", "tool_calls": [call("call_1")]}, {"role": "user", "content": "go on"}]})),
+        ("duplicate call ids", "Duplicate value for 'tool_call_id'", json!({"tools": [tool("write")], "messages": [user,
+            {"role": "assistant", "content": "", "tool_calls": [call("call_1"), call("call_1")]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a"}, {"role": "tool", "tool_call_id": "call_1", "content": "b"}]})),
+        ("a non-image file", "unsupported file", json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "read"},
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}]}]})),
+        ("a non-image file, flat", "unsupported file", json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "read"},
+            {"type": "file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}]}]})),
+        ("audio output", "audio output is not supported", json!({"modalities": ["text", "audio"], "audio": {"voice": "alloy", "format": "wav"}, "messages": [user]})),
+    ];
+    let mut wrong = Vec::new();
+    for (name, rule, extra) in cases {
+        let mut b = extra.clone();
+        b["model"] = json!("m");
+        b["max_tokens"] = json!(50);
+        let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+        let msg = serde_json::from_str::<Value>(text.split("\r\n\r\n").last().unwrap_or("")).ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_string)).unwrap_or_default();
+        if status != 400 || !msg.contains(rule) {
+            wrong.push(format!("{name}: {status} {msg:?} (wants {rule:?}) {}", &text[..text.len().min(300)]));
+        }
+    }
+    assert!(wrong.is_empty(), "not refused with the message naming its rule:\n{}", wrong.join("\n"));
+}
+
+/// Structured output as the OpenAI SDKs send it (`.parse()` with a pydantic model: json_schema, strict, an enum, a nullable list, a
+/// nested model by $ref): recipe takes the schema (DeepSeek's JSON handling) and the reply is the JSON the model wrote.
+#[tokio::test]
+async fn chat_json_schema_as_the_sdks_send_it() {
+    let r = rig("chatschema", None, false).await;
+    let schema = json!({"type": "object", "additionalProperties": false, "required": ["colour", "sizes", "owner"], "properties": {
+        "colour": {"type": "string", "enum": ["red", "blue"]},
+        "sizes": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]},
+        "owner": {"$ref": "#/$defs/Owner"}},
+        "$defs": {"Owner": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": {"type": "string"}}}}});
+    let reply = r#"{"colour": "red", "sizes": [1, 2], "owner": {"name": "Ann"}}"#;
+    let b = json!({"model": "m", "max_tokens": 200, "thinking": {"type": "disabled"},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "Thing", "strict": true, "schema": schema}},
+        "messages": [{"role": "user", "content": format!("MOCK_RAW {reply}")}]});
+    let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+    assert_eq!(status, 200, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let content: Value = serde_json::from_str(v["choices"][0]["message"]["content"].as_str().unwrap_or("")).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(content["owner"]["name"], "Ann", "{text}");
+}
+
+/// A required tool choice (thinking off): the prompt opens the tool-call block and the reply starts at its first `<｜DSML｜ invoke`,
+/// which opens the call markup as any `<` + the model's DSML token does, so a stop string inside the call's value does not cut it
+/// (stops act on answer text, recipe's rule).
+#[tokio::test]
+async fn chat_a_forced_call_is_markup_from_its_first_id() {
+    let r = rig("chatforced", None, false).await;
+    let tools = json!([{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]);
+    let body = "\n<\u{ff5c}DSML\u{ff5c} invoke name=\"write\">\n<\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">a STOP b</\u{ff5c}DSML\u{ff5c} parameter>\n</\u{ff5c}DSML\u{ff5c} invoke>\n</\u{ff5c}DSML\u{ff5c} calls>";
+    let b = json!({"model": "m", "max_tokens": 300, "thinking": {"type": "disabled"}, "tools": tools, "tool_choice": "required", "stop": ["STOP"],
+        "messages": [{"role": "user", "content": format!("MOCK_RAW {body}")}]});
+    let w = whole(r.addr, "/v1/chat/completions", &b).await;
+    let c = &w["choices"][0];
+    assert_eq!(c["finish_reason"], "tool_calls", "{w}");
+    assert_eq!(c["message"]["tool_calls"][0]["function"]["arguments"].as_str(), Some("{\"path\": \"a STOP b\"}"), "{w}");
+}
+
+/// top_p 0 is greedy on the OpenAI protocols, chat and Responses (both allow 0), the client's temperature still checked; /v1/messages
+/// keeps recipe's (DeepSeek's) range (Anthropic's reference documents no top_p).
+#[tokio::test]
+async fn top_p_zero_is_greedy_on_the_openai_routes() {
+    let r = rig("chattopp", None, false).await;
+    let (status, text) = post(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 20, "top_p": 0, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "hello"}]}), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "top_p": 0, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "hello"}]}), &[]).await;
+    assert_eq!(status, 200, "{text}");
+    // OpenAI's Responses API allows 0 as its chat API does
+    let (status, text) = post(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 20, "top_p": 0, "input": "hello"}), &[]).await;
+    assert_eq!(status, 200, "{text}");
+    // both sampled greedy: temperature 0, top_p 1, as the engine was sent them
+    let sent: Vec<(u32, u32)> = r.seen.lock().unwrap().iter()
+        .filter_map(|s| if let crate::mock::Seen::Submit { temperature_milli, top_p_milli, .. } = s { Some((*temperature_milli, *top_p_milli)) } else { None }).collect();
+    assert_eq!(sent, vec![(0, 1000), (0, 1000)], "{sent:?}");
+}
+
+/// top_p 0 leaves the client's temperature to its checks (OpenAI: 0 to 2): greedy is the sampler's, not a rewrite of the request.
+#[tokio::test]
+async fn chat_top_p_zero_keeps_the_temperature_check() {
+    let r = rig("chattemp", None, false).await;
+    let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "top_p": 0, "temperature": 3, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "hello"}]}), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("temperature"), "{text}");
+}
+
+/// A history `reasoning` that is not a string is not taken as reasoning_content (the chat route used only a string).
+#[tokio::test]
+async fn chat_a_history_reasoning_that_is_not_text_is_left_out() {
+    let r = rig("chatreasonobj", None, false).await;
+    let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": [
+        {"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok", "reasoning": {"text": "step 1"}}, {"role": "user", "content": "hello"}]}), &[]).await;
+    assert_eq!(status, 200, "{text}");
+}
+
+/// The dump keeps the chat body as the client sent it, the fields the pass takes out included.
+#[tokio::test]
+async fn chat_the_dump_is_the_body_as_received() {
+    let r = rig("chatdump", None, true).await;
+    let b = json!({"model": "m", "max_tokens": 20, "seed": -1, "top_k": 5, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]});
+    let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+    assert_eq!(status, 200, "{text}");
+    let dir = r.dumps.clone().unwrap();
+    let last = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit())))
+        .max().unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(last).unwrap()).unwrap();
+    assert_eq!((v["request"]["seed"].as_i64(), v["request"]["top_k"].as_i64()), (Some(-1), Some(5)), "{}", v["request"]);
+}
+
+/// /v1/responses with top_p 0, as OpenAI's Responses API takes it: the Response object echoes the 0 the client asked for, a key
+/// spelled with a JSON escape is the same key, the stream is served too, the client's temperature is still checked, and the dump
+/// keeps the request as sent.
+#[tokio::test]
+async fn responses_top_p_zero_as_openai_takes_it() {
+    let r = rig("respzero", None, true).await;
+    let v = whole(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 20, "top_p": 0, "input": "hello"})).await;
+    assert_eq!(v["top_p"].as_f64(), Some(0.0), "{v}");
+    let (status, text) = post(r.addr, "/v1/responses", &serde_json::from_str::<Value>(r#"{"model": "m", "max_output_tokens": 20, "top_p": 0, "input": "hello"}"#).unwrap(), &[]).await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = post(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 400, "top_p": 0, "stream": true, "input": "hello"}), &[]).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("response.completed"), "{text}");
+    let (status, text) = post(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 20, "top_p": 0, "temperature": 3, "input": "hello"}), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    let dir = r.dumps.clone().unwrap();
+    let first = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit())))
+        .min().unwrap();
+    let d: Value = serde_json::from_str(&std::fs::read_to_string(first).unwrap()).unwrap();
+    assert_eq!(d["request"]["top_p"].as_i64(), Some(0), "{}", d["request"]);
+}
+
+/// A server started with --top-p 0 samples greedy (temperature 0, top_p 1) on every route when the request names neither, and a
+/// top_p too small for the sampler's f32 is greedy as 0 is.
+#[tokio::test]
+async fn a_zero_top_p_default_and_a_tiny_top_p_are_greedy() {
+    let r = rig_with("defzero", None, false, |c| c.default_top_p = 0.0).await;
+    whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
+    whole(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
+    let r2 = rig("tinytopp", None, false).await;
+    whole(r2.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "top_p": 1e-50, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
+    let sent = |r: &Rig| -> Vec<(u32, u32)> { r.seen.lock().unwrap().iter()
+        .filter_map(|s| if let crate::mock::Seen::Submit { temperature_milli, top_p_milli, .. } = s { Some((*temperature_milli, *top_p_milli)) } else { None }).collect() };
+    assert_eq!(sent(&r), vec![(0, 1000), (0, 1000)]);
+    assert_eq!(sent(&r2), vec![(0, 1000)]);
+}
+
+/// A reply the loop guard ends: the reply's text is exactly the ids the engine ran (its count), for loop texts with multi-byte
+/// characters and a stop string's possible start at different offsets of the guard's cut. The mock's tokens never end
+/// inside a character the way the checkpoint's byte ids can, so the held-bytes case of a guard cut is not shown here.
+#[tokio::test]
+async fn a_reply_the_guard_ends_keeps_its_held_text() {
+    let r = rig_with("guardheld", None, false, |c| c.loop_guard = Some(Default::default())).await;
+    let mut wrong = Vec::new();
+    for (unit, stop) in [("y\u{20ac} ", None), ("\u{42c}y\u{20ac}y ", None), ("and the end EN ", Some("END")), ("one \u{20ac}\u{20ac} two ", None), ("abc EN\u{20ac} ", Some("END"))] {
+        let text: String = unit.repeat(400);
+        let mut b = json!({"model": "m", "max_tokens": 12000, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": format!("MOCK_RAW {text}")}]});
+        if let Some(s) = stop {
+            b["stop"] = json!([s]);
+        }
+        let w = whole(r.addr, "/v1/chat/completions", &b).await;
+        let content = w["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+        let n = w["usage"]["completion_tokens"].as_u64().unwrap() as usize;
+        let ids = r.app.tok.encode(&content).len();
+        // the guard cut the loop (the reply is shorter than what the model would have written)
+        assert!(content.len() < text.len() && w["choices"][0]["finish_reason"] == "stop", "{unit:?}: the guard did not end it: {w}");
+        if ids != n {
+            wrong.push(format!("{unit:?}: content re-encodes to {ids} ids, the engine ran {n}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A tool call whose arguments cannot be read (here a non-string value the model wrote as broken JSON) is an error on /v1/messages
+/// streamed as whole: the stream ends with the error event, no message_delta, no message_stop. Only the last call, when the
+/// engine's limit cut it, stays max_tokens with the call as cut: an unreadable call before a cut one, or a block the model left
+/// open at its end of sequence, is the error too.
+#[tokio::test]
+async fn an_unreadable_call_is_an_error_streamed_and_before_a_cut() {
+    let r = rig("unreadable2", None, false).await;
+    let tools = json!([{"name": "f", "description": "f", "input_schema": {"type": "object", "properties": {}}}]);
+    let broken = "<\u{ff5c}DSML\u{ff5c}invoke name=\"f\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"n\" string=\"false\">[1, 2</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n";
+    let good = "<\u{ff5c}DSML\u{ff5c}invoke name=\"f\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"p\" string=\"true\">a long value that the limit will cut somewhere inside</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n";
+    let ask = |text: String, max: u64, stream: bool| json!({"model": "m", "max_tokens": max, "stream": stream, "tools": tools,
+        "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n<\u{ff5c}DSML\u{ff5c}tool_calls>\n{text}")}]});
+    // streamed, the unreadable call whole
+    let one = format!("{broken}</\u{ff5c}DSML\u{ff5c}tool_calls>");
+    let (status, text) = post(r.addr, "/v1/messages", &ask(one.clone(), 400, true), &[]).await;
+    assert_eq!(status, 200, "{text}");
+    let names: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("event: ")).collect();
+    assert_eq!(names.last(), Some(&"error"), "{text}");
+    assert!(!names.contains(&"message_delta") && !names.contains(&"message_stop"), "{text}");
+    // whole: an unreadable call, then a call the limit cuts
+    let two = format!("{broken}{good}</\u{ff5c}DSML\u{ff5c}tool_calls>");
+    let n = r.app.tok.encode(&format!("Calling.\n\n<\u{ff5c}DSML\u{ff5c}tool_calls>\n{two}")).len() as u64;
+    let (status, text) = post(r.addr, "/v1/messages", &ask(two, n - 12, false), &[]).await;
+    assert_eq!(status, 500, "an unreadable call before the cut one: {text}");
+    // whole: a block the model left open at its end of sequence (not the limit)
+    let open = "<\u{ff5c}DSML\u{ff5c}invoke name=\"f\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"p\" string=\"true\">abc".to_string();
+    let (status, text) = post(r.addr, "/v1/messages", &ask(open, 400, false), &[]).await;
+    assert_eq!(status, 500, "open at end of sequence: {text}");
+}
+
+/// A named legacy function_call under the served thinking default is DeepSeek's refusal of a forced choice in thinking mode, said
+/// in the field the client sent (function_call), not tool_choice which it never sent; with thinking off it is the forced call.
+#[tokio::test]
+async fn chat_a_named_function_call_in_thinking_mode_names_function_call() {
+    let r = rig("chatnamedfc", None, false).await;
+    let b = json!({"model": "m", "max_tokens": 200, "functions": [{"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+        "function_call": {"name": "write"}, "messages": [{"role": "user", "content": "hello"}]});
+    let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("function_call"), "{text}");
+    let mut off = b.clone();
+    off["thinking"] = json!({"type": "disabled"});
+    let (status, text) = post(r.addr, "/v1/chat/completions", &off, &[]).await;
+    assert_eq!(status, 200, "{text}");
+}
+
+/// A forced tool choice with thinking off (/v1/responses, effort none): the reply is the call, none of it counted as reasoning
+/// (the reply's start comes from recipe's parsing stage, which starts in the tool-call block).
+#[tokio::test]
+async fn responses_a_forced_call_without_thinking_counts_no_reasoning() {
+    let r = rig("respforced", None, false).await;
+    let tools = json!([{"type": "function", "name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]);
+    let body = "\n<\u{ff5c}DSML\u{ff5c}invoke name=\"write\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">a.txt</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>";
+    let v = whole(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 300, "reasoning": {"effort": "none"}, "tools": tools,
+        "tool_choice": "required", "input": format!("MOCK_RAW {body}")})).await;
+    assert_eq!(v["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0), 0, "{v}");
+    assert!(v["output"].as_array().unwrap().iter().any(|o| o["type"] == "function_call"), "{v}");
+}
+
+/// An id with text of its own whose bytes end inside a character (the checkpoint's id 663 is `20 E2 80`: a space, then the first
+/// two bytes of "—") waits for the id that completes the character, as recipe's decoder holds it: at a stop string on that
+/// character both go as the tail with the space as its text. Released alone, recipe's decoder held its bytes and wrote " \u{FFFD}"
+/// after the cut. A byte that cannot lead a character (FF) is a boundary, not a character's start.
+#[test]
+fn an_id_ending_inside_a_character_waits_for_the_one_that_completes_it() {
+    let mut r = super::RawOut::default();
+    r.hold(663, 1, &[0x20, 0xE2, 0x80], false); // " " and half of "—"
+    r.pass(" ", false);
+    assert!(r.ids.is_empty(), "the space passed, but the id's bytes end inside a character");
+    r.hold(0x94, 3, &[0x94], false); // "—" completed
+    r.pass("", true); // the stop "—" matched at its start
+    assert_eq!((r.ids.clone(), r.tail.clone()), (vec![], Some((" ".to_string(), 2))));
+    let mut r = super::RawOut::default();
+    r.hold(5, 1, &[0x41, 0xFF], false);
+    r.pass("A", false);
+    assert_eq!(r.ids, vec![5], "FF leads no character: the id goes");
+    assert!(!super::ends_inside_a_character(&[0x41, 0xFF]) && super::ends_inside_a_character(&[0x20, 0xE2, 0x80]));
+}
+
+/// The values the client sent reach the engine's sampler as the client meant them: a negative seed as its int64 bits
+/// (OpenAI's seed is an int64), the temperature and top_p as given (mock's SUBMIT record, in thousandths).
+#[tokio::test]
+async fn chat_sampling_values_reach_the_engine() {
+    let r = rig("chatsampled", None, false).await;
+    whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "seed": -1, "temperature": 0.7, "top_p": 0.9,
+        "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
+    let sent: Vec<(u64, u32, u32)> = r.seen.lock().unwrap().iter()
+        .filter_map(|s| if let crate::mock::Seen::Submit { seed, temperature_milli, top_p_milli, .. } = s { Some((*seed, *temperature_milli, *top_p_milli)) } else { None }).collect();
+    assert_eq!(sent, vec![(u64::MAX, 700, 900)], "{sent:?}");
+}
+
+/// A loop the guard ends in the answer reports the protocol's own "the reply ended here" on every route: chat stop, Anthropic
+/// end_turn, Responses completed; never the length limit's (the engine's reason after the cancel is not the finish).
+#[tokio::test]
+async fn a_guarded_loop_ends_as_a_stop_on_every_route() {
+    let r = rig_with("guardroutes", None, false, |c| c.loop_guard = Some(Default::default())).await;
+    let w = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 2000, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "MOCK_LOOP"}]})).await;
+    assert_eq!(w["choices"][0]["finish_reason"], "stop", "{w}");
+    let m = whole(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 2000, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "MOCK_LOOP"}]})).await;
+    assert_eq!(m["stop_reason"], "end_turn", "{m}");
+    let v = whole(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 2000, "reasoning": {"effort": "none"}, "input": "MOCK_LOOP"})).await;
+    assert_eq!(v["status"], "completed", "{v}");
+}
+
+/// The next turn of a tool conversation finds what the engine computed for this one: the assistant turn sent back with its call
+/// and its reasoning (as reasoning_content, as ai-sdk sends it, or as reasoning, as the Bun client does), then the tool's result,
+/// is read from cache up to the end of the earlier prompt at least (the mock reports the longest common prefix).
+#[tokio::test]
+async fn chat_a_tool_turn_sent_back_is_read_from_cache() {
+    let r = rig("chatreuse", None, false).await;
+    let tools = json!([{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]);
+    for field in ["reasoning_content", "reasoning"] {
+        let user = json!({"role": "user", "content": format!("MOCK_TOOL write {{\"path\": \"{field}.txt\"}}")});
+        let w1 = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "thinking": {"type": "enabled"}, "tools": tools, "messages": [user]})).await;
+        let m = &w1["choices"][0]["message"];
+        let call = m["tool_calls"][0].clone();
+        assert_eq!(w1["choices"][0]["finish_reason"], "tool_calls", "{w1}");
+        let mut back = json!({"role": "assistant", "content": m["content"].clone(), "tool_calls": [call.clone()]});
+        back[field] = m["reasoning_content"].clone();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let w2 = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "thinking": {"type": "enabled"}, "tools": tools, "messages": [
+            user, back, {"role": "tool", "tool_call_id": call["id"], "content": "written"}]})).await;
+        let (p1, c2) = (w1["usage"]["prompt_tokens"].as_u64().unwrap(), w2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap());
+        assert!(c2 >= p1, "{field}: turn 2 read {c2} from cache, turn 1's prompt was {p1}: {w2}");
+    }
+}
+
+/// Two chat streams at once on one engine connection: each gets its own reply whole.
+#[tokio::test]
+async fn chat_two_streams_at_once_each_get_their_reply() {
+    let r = rig("chattwo", None, false).await;
+    let ask = |n: u32| json!({"model": "m", "max_tokens": 4000, "stream": true, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": format!("MOCK_LONG {n}")}]});
+    let (qa, qb) = (ask(45), ask(30));
+    let (a, b) = tokio::join!(post(r.addr, "/v1/chat/completions", &qa, &[]), post(r.addr, "/v1/chat/completions", &qb, &[]));
+    let text = |t: &str| -> String { t.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok()).filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_string)).collect() };
+    let (ta, tb) = (text(&a.1), text(&b.1));
+    assert_eq!((ta.split_whitespace().count(), tb.split_whitespace().count()), (45, 30), "{ta} | {tb}");
+}
+
+/// A turn the engine does not hold any more, streamed: the usage on the last chunk is the engine's (cached 0, all of the prompt a miss),
+/// with include_usage and without it (DeepSeek puts usage on the last chunk either way), as whole replies report it.
+#[tokio::test]
+async fn chat_a_forgotten_turn_streamed_reports_the_engines_usage() {
+    let r = rig("chatforgot", None, false).await;
+    let q1 = "Tell me about the build and the tests of this project, please, in a few words";
+    let m1 = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 200, "messages": [{"role": "user", "content": q1}]})).await;
+    let answer = m1["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    for opts in [json!({"include_usage": true}), Value::Null] {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        engine_forgets(&r);
+        let mut b = json!({"model": "m", "max_tokens": 200, "stream": true, "messages": [
+            {"role": "user", "content": q1}, {"role": "assistant", "content": answer}, {"role": "user", "content": "and the second question"}]});
+        if !opts.is_null() {
+            b["stream_options"] = opts;
+        }
+        let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+        assert_eq!(status, 200, "{text}");
+        let u = text.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .filter_map(|v| v["usage"].as_object().cloned()).last().unwrap_or_else(|| panic!("no usage: {text}"));
+        assert_eq!((u["prompt_cache_hit_tokens"].as_u64(), u["prompt_tokens_details"]["cached_tokens"].as_u64()), (Some(0), Some(0)), "{u:?}");
+        assert_eq!(u["prompt_cache_miss_tokens"].as_u64(), u["prompt_tokens"].as_u64(), "{u:?}");
+    }
+}
+
+/// A history reasoning sent as `reasoning` (the Bun client's name) is the turn's reasoning: with tools the template keeps earlier
+/// reasoning, and it is in the prompt the engine got.
+#[tokio::test]
+async fn chat_a_history_reasoning_by_its_other_name_is_rendered() {
+    let r = rig("chatreasonname", None, true).await;
+    let tools = json!([{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]);
+    let b = json!({"model": "m", "max_tokens": 50, "thinking": {"type": "enabled"}, "tools": tools, "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "reasoning": "THE-EARLIER-REASONING", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "write", "arguments": "{\"path\": \"a\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "done"}]});
+    whole(r.addr, "/v1/chat/completions", &b).await;
+    let dir = r.dumps.clone().unwrap();
+    let last = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit())))
+        .max().unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(last).unwrap()).unwrap();
+    assert!(v["prompt"].as_str().unwrap().contains("THE-EARLIER-REASONING"), "{}", v["prompt"]);
+}
+
+/// response_format json_object as DeepSeek's API handles it: the reply's JSON, written by the model inside a fenced block with
+/// prose around it, is the content (recipe's JSON output parsing).
+#[tokio::test]
+async fn chat_json_object_takes_the_replys_json() {
+    let r = rig("chatjsonout", None, false).await;
+    let reply = "Here it is:\n```json\n{\"city\": \"Paris\"}\n```\nHope that helps.";
+    let w = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 200, "thinking": {"type": "disabled"},
+        "response_format": {"type": "json_object"}, "messages": [{"role": "user", "content": format!("MOCK_RAW {reply}")}, ]})).await;
+    let content = w["choices"][0]["message"]["content"].as_str().unwrap_or("");
+    let v: Value = serde_json::from_str(content.trim()).unwrap_or_else(|e| panic!("{e}: {content:?}"));
+    assert_eq!(v["city"], "Paris", "{w}");
+}
+
+/// A streamed request whose error is known before its first byte (here its prompt is past the engine's window) is answered with
+/// the protocol's HTTP error, as a request that is not streamed is, not a 200 stream carrying an error event: clients retry and
+/// report by status.
+#[tokio::test]
+async fn a_streamed_request_past_the_window_is_an_http_error() {
+    let r = rig_window("streamwin", None, false, |_| {}, 64).await;
+    let long: String = (0..200).map(|i| format!("w{i} ")).collect();
+    let (status, text) = post(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 50, "stream": true, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": long}]}), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("invalid_request_error")), "{v}");
+    // Anthropic's wording, which clients that compact a conversation match
+    assert!(v["error"]["message"].as_str().unwrap_or("").starts_with("prompt is too long"), "{v}");
+    let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 50, "stream": true, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": long}]}), &[]).await;
+    assert_eq!(status, 400, "{text}");
+}
+
+/// A request without the key is answered at its headers (401), before its body is read: a large body never sent is not waited
+/// for, so no one without the key can hold the server's memory or a connection with a body.
+#[tokio::test]
+async fn a_request_without_the_key_is_refused_before_its_body() {
+    let r = rig("keyfirst", Some("sekret"), false).await;
+    for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+        let mut s = TcpStream::connect(r.addr).await.unwrap();
+        let head = format!("POST {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: 33554432\r\n\r\n");
+        s.write_all(head.as_bytes()).await.unwrap();
+        let mut got = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut got)).await.unwrap_or_else(|_| panic!("{path}: no answer without the body")).unwrap();
+        let text = String::from_utf8_lossy(&got[..n]).to_string();
+        assert!(text.starts_with("HTTP/1.1 401"), "{path}: {text}");
+    }
+}
+
+/// Streamed /v1/messages tool calls end as the protocol says, and an unreadable-call check does not touch them: a call with no
+/// arguments (a tool without parameters) ends tool_use with input {} as the whole reply has it; the last call the engine's limit
+/// cut ends max_tokens with the call as cut, never the error event.
+#[tokio::test]
+async fn streamed_calls_with_no_arguments_or_cut_by_the_limit_end_as_the_protocol_says() {
+    let r = rig("streamcalls", None, false).await;
+    let tools = json!([{"name": "ping", "description": "ping", "input_schema": {"type": "object", "properties": {}}},
+                       {"name": "write", "description": "write", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}]);
+    let ask = |content: &str, max: u64| json!({"model": "m", "max_tokens": max, "stream": true, "thinking": {"type": "disabled"}, "tools": tools,
+        "messages": [{"role": "user", "content": content}]});
+    let ends = |ev: &[(String, Value)]| -> (Vec<String>, Option<String>) {
+        let names: Vec<String> = ev.iter().map(|(n, _)| n.clone()).collect();
+        let stop = ev.iter().find(|(n, _)| n == "message_delta").and_then(|(_, d)| d["delta"]["stop_reason"].as_str().map(str::to_string));
+        (names, stop)
+    };
+    let (names, stop) = ends(&events(r.addr, "/v1/messages", &ask("MOCK_TOOL ping {}", 400)).await);
+    assert!(!names.contains(&"error".to_string()) && names.last().map(String::as_str) == Some("message_stop"), "{names:?}");
+    assert_eq!(stop.as_deref(), Some("tool_use"), "{names:?}");
+    let long = "x".repeat(400);
+    let full = whole(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 4000, "thinking": {"type": "disabled"}, "tools": tools,
+        "messages": [{"role": "user", "content": format!("MOCK_TOOL write {{\"path\": \"{long}\"}}")}]})).await["usage"]["output_tokens"].as_u64().unwrap();
+    let (names, stop) = ends(&events(r.addr, "/v1/messages", &ask(&format!("MOCK_TOOL write {{\"path\": \"{long}\"}}"), full / 2)).await);
+    assert!(!names.contains(&"error".to_string()) && names.last().map(String::as_str) == Some("message_stop"), "{names:?}");
+    assert_eq!(stop.as_deref(), Some("max_tokens"), "{names:?}");
 }

@@ -161,11 +161,11 @@ pub(super) enum InvalidTokenKind {
 /// two distinct actions to produce both of its quotes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum ArgumentsLabel {
-    /// `{` before the first argument.
+    /// `{"` before the first argument name.
     ObjectOpen,
-    /// `, ` before each later argument.
+    /// `, "` before each later argument name.
     ArgumentSeparator,
-    /// `: ` between an argument name and its value.
+    /// `": ` between an argument name and its value.
     KeyValueSeparator,
     /// `"` before a string value.
     StringOpen,
@@ -173,22 +173,32 @@ pub(super) enum ArgumentsLabel {
     StringClose,
     /// `""` for a self-closing parameter with a string value.
     EmptyString,
-    /// `null` for a self-closing parameter without a string value.
+    /// `null` for a self-closing or empty parameter without a string value.
     NullValue,
 }
 
 impl ArgumentsLabel {
     pub(super) fn as_str(self) -> &'static str {
         match self {
-            Self::ObjectOpen => "{",
-            Self::ArgumentSeparator => ", ",
-            Self::KeyValueSeparator => ": ",
+            Self::ObjectOpen => "{\"",
+            Self::ArgumentSeparator => ", \"",
+            Self::KeyValueSeparator => "\": ",
             Self::StringOpen | Self::StringClose => "\"",
             Self::EmptyString => "\"\"",
             Self::NullValue => "null",
         }
     }
 }
+
+/// The text that ends the arguments of a tool call whose markup cannot be
+/// read, where a value is due after `"name": `. `!` is no JSON value, and the
+/// object closes in the same piece, so a reader that completes partial JSON
+/// fails on it too instead of dropping the dangling name.
+const UNREADABLE_VALUE: &str = "!}";
+/// The same where an argument name is due, before the first argument.
+const UNREADABLE_FIRST_ARGUMENT: &str = "{\"\": !}";
+/// The same where an argument name is due, after an argument.
+const UNREADABLE_NEXT_ARGUMENT: &str = ", \"\": !}";
 
 /// What the stream processor does with the bytes of one segment.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,10 +263,19 @@ enum Stage {
     /// Inside an `invoke` tag, before a `parameter` tag or the closing tag.
     /// `is_first_argument` holds until the first argument is written.
     ToolCallArguments { is_first_argument: bool },
-    /// The quoted argument name of a `parameter` tag.
+    /// A tag inside an `invoke` tag after its DSML token, before
+    /// `parameter name="`. `is_first_argument` as in `ToolCallArguments`.
+    ToolCallParameterTag { is_first_argument: bool },
+    /// The argument name of a `parameter` tag, up to its closing quote.
     ToolCallArgumentName,
-    /// The `string="true|false">` attribute of a `parameter` tag.
+    /// The `string="true|false"` attribute of a `parameter` tag.
     ToolCallArgumentStringAttribute,
+    /// The end of a `parameter` tag after its `string` attribute: whitespace,
+    /// then `>` or `/>`. `is_self_closing` is set once the `/` is read.
+    ToolCallArgumentTagEnd {
+        is_string_value: bool,
+        is_self_closing: bool,
+    },
     /// The value of a `parameter` tag.
     ToolCallArgumentValue { is_string_value: bool },
     /// Reasoning content. See [`Stage::Content`] for `strips_leading_newlines`.
@@ -509,14 +528,10 @@ impl State {
                 ActionOnUnmatched::ToolName
             }
             Stage::ToolCallArguments { is_first_argument } => {
-                match_branches.add_literal_branch(
-                    "parameter name=",
-                    Stage::ToolCallArgumentName,
-                    if is_first_argument {
-                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::ObjectOpen)
-                    } else {
-                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::ArgumentSeparator)
-                    },
+                match_branches.add_segmented_branch(
+                    &dsml_open_marker,
+                    Stage::ToolCallParameterTag { is_first_argument },
+                    ActionOnMatched::Skip,
                 );
                 match_branches.add_segmented_branch(
                     &dsml_close_marker,
@@ -529,9 +544,37 @@ impl State {
                 );
                 ActionOnUnmatched::Skip
             }
+            Stage::ToolCallParameterTag { is_first_argument } => {
+                match_branches.add_literal_branch(
+                    "parameter name=\"",
+                    Stage::ToolCallArgumentName,
+                    if is_first_argument {
+                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::ObjectOpen)
+                    } else {
+                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::ArgumentSeparator)
+                    },
+                );
+                // A tag that ends, or is followed by another, before
+                // `parameter name="` (a value written as an attribute, an
+                // `invoke` tag before this one's closing tag) cannot be read.
+                // Skipped, its parameter would be missing from arguments that
+                // still parse, so the call ends as arguments that do not.
+                match_branches.add_literal_branches(
+                    &[">", "<"],
+                    Stage::ToolCalls,
+                    ActionOnMatched::ToolCallArgumentsEnd {
+                        closing_text: if is_first_argument {
+                            UNREADABLE_FIRST_ARGUMENT
+                        } else {
+                            UNREADABLE_NEXT_ARGUMENT
+                        },
+                    },
+                );
+                ActionOnUnmatched::Skip
+            }
             Stage::ToolCallArgumentName => {
                 match_branches.add_literal_branch(
-                    " ",
+                    "\"",
                     Stage::ToolCallArgumentStringAttribute,
                     ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::KeyValueSeparator),
                 );
@@ -540,58 +583,95 @@ impl State {
                 }
             }
             Stage::ToolCallArgumentStringAttribute => {
-                match_branches.add_literal_branch(
-                    "true\">",
-                    Stage::ToolCallArgumentValue {
-                        is_string_value: true,
+                for (marker, is_string_value) in [("\"true\"", true), ("\"false\"", false)] {
+                    match_branches.add_literal_branch(
+                        marker,
+                        Stage::ToolCallArgumentTagEnd {
+                            is_string_value,
+                            is_self_closing: false,
+                        },
+                        ActionOnMatched::Skip,
+                    );
+                }
+                // A tag that ends, or is followed by another, before its
+                // `string` attribute cannot be read. Without an exit here the
+                // stage skips on into the next tag and reads that parameter's
+                // value as this one's, or past the closing tags to the end.
+                match_branches.add_literal_branches(
+                    &[">", "<"],
+                    Stage::ToolCalls,
+                    ActionOnMatched::ToolCallArgumentsEnd {
+                        closing_text: UNREADABLE_VALUE,
                     },
-                    ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::StringOpen),
                 );
-                match_branches.add_literal_branch(
-                    "false\">",
-                    Stage::ToolCallArgumentValue {
-                        is_string_value: false,
+                ActionOnUnmatched::Skip
+            }
+            Stage::ToolCallArgumentTagEnd {
+                is_string_value,
+                is_self_closing,
+            } => {
+                // A self-closing parameter carries no content: "" for a string,
+                // null otherwise, because JSON has no empty non-string value.
+                let (next_stage, action) = match (is_self_closing, is_string_value) {
+                    (false, true) => (
+                        Stage::ToolCallArgumentValue {
+                            is_string_value: true,
+                        },
+                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::StringOpen),
+                    ),
+                    (false, false) => (
+                        Stage::ToolCallArgumentValue {
+                            is_string_value: false,
+                        },
+                        ActionOnMatched::Skip,
+                    ),
+                    (true, true) => (
+                        Stage::ToolCallArguments {
+                            is_first_argument: false,
+                        },
+                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::EmptyString),
+                    ),
+                    (true, false) => (
+                        Stage::ToolCallArguments {
+                            is_first_argument: false,
+                        },
+                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::NullValue),
+                    ),
+                };
+                match_branches.add_literal_branch(">", next_stage, action);
+                if !is_self_closing {
+                    match_branches.add_literal_branch(
+                        "/",
+                        Stage::ToolCallArgumentTagEnd {
+                            is_string_value,
+                            is_self_closing: true,
+                        },
+                        ActionOnMatched::Skip,
+                    );
+                }
+                // Whitespace is skipped; any other character means the tag
+                // cannot be read.
+                match_branches.add_branch(
+                    MatchPattern::NonWhitespaceCharacter,
+                    Stage::ToolCalls,
+                    ActionOnMatched::ToolCallArgumentsEnd {
+                        closing_text: UNREADABLE_VALUE,
                     },
-                    ActionOnMatched::Skip,
-                );
-                // A self-closing parameter carries no content. Without these
-                // branches its value is dropped while the arguments keep the
-                // `name": ` prefix, so the tool call ends as `tool_calls` with
-                // arguments that are not JSON.
-                match_branches.add_literal_branch(
-                    "true\"/>",
-                    Stage::ToolCallArguments {
-                        is_first_argument: false,
-                    },
-                    ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::EmptyString),
-                );
-                match_branches.add_literal_branch(
-                    "false\"/>",
-                    Stage::ToolCallArguments {
-                        is_first_argument: false,
-                    },
-                    ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::NullValue),
-                );
-                // The same with a space before `/>`: without these branches the
-                // stage skips on into the next parameter's tag and reads that
-                // parameter's value as this one's.
-                match_branches.add_literal_branch(
-                    "true\" />",
-                    Stage::ToolCallArguments {
-                        is_first_argument: false,
-                    },
-                    ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::EmptyString),
-                );
-                match_branches.add_literal_branch(
-                    "false\" />",
-                    Stage::ToolCallArguments {
-                        is_first_argument: false,
-                    },
-                    ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::NullValue),
                 );
                 ActionOnUnmatched::Skip
             }
             Stage::ToolCallArgumentValue { is_string_value } => {
+                // An empty non-string value is null: without this branch the
+                // arguments keep `"name": ` with no value and are not JSON.
+                if !is_string_value {
+                    match_branches.add_branch(
+                        MatchPattern::LeadingMarker(pattern(&dsml_close_marker)),
+                        Stage::ToolCallArguments {
+                            is_first_argument: false,
+                        },
+                        ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::NullValue),
+                    );
+                }
                 match_branches.add_segmented_branch(
                     &dsml_close_marker,
                     Stage::ToolCallArguments {
@@ -712,6 +792,11 @@ enum MatchPattern {
     NewlinesAndMarker(Pattern),
     /// A newline as the first byte of the stage.
     LeadingNewline,
+    /// A marker as the first bytes of the stage.
+    LeadingMarker(Pattern),
+    /// One character that is not ASCII whitespace, matched whole so that a
+    /// segment never ends inside a character.
+    NonWhitespaceCharacter,
 }
 
 impl MatchPattern {
@@ -737,6 +822,15 @@ impl MatchPattern {
             Self::LeadingNewline => MatchState::LeadingNewline {
                 is_first_byte: true,
                 matched: false,
+            },
+            Self::LeadingMarker(pattern) => MatchState::LeadingMarker {
+                pattern,
+                matched_len: 0,
+                failed: false,
+            },
+            Self::NonWhitespaceCharacter => MatchState::NonWhitespaceCharacter {
+                char_len: 0,
+                matched_len: 0,
             },
         }
     }
@@ -779,6 +873,15 @@ enum MatchState {
     LeadingNewline {
         is_first_byte: bool,
         matched: bool,
+    },
+    LeadingMarker {
+        pattern: Pattern,
+        matched_len: usize,
+        failed: bool,
+    },
+    NonWhitespaceCharacter {
+        char_len: usize,
+        matched_len: usize,
     },
 }
 
@@ -848,6 +951,38 @@ impl MatchState {
                 *is_first_byte = false;
                 *matched
             }
+            MatchState::LeadingMarker {
+                pattern,
+                matched_len,
+                failed,
+            } => {
+                if !*failed {
+                    if pattern
+                        .get(*matched_len)
+                        .is_some_and(|&unit| unit_matches(unit, byte, kind))
+                    {
+                        *matched_len += 1;
+                    } else {
+                        *failed = true;
+                        *matched_len = 0;
+                    }
+                }
+                !*failed && *matched_len == pattern.len()
+            }
+            MatchState::NonWhitespaceCharacter {
+                char_len,
+                matched_len,
+            } => {
+                if *matched_len == 0 {
+                    if byte.is_ascii_whitespace() {
+                        return false;
+                    }
+                    // The length of a UTF-8 character from its first byte.
+                    *char_len = (byte.leading_ones() as usize).max(1);
+                }
+                *matched_len += 1;
+                *matched_len == *char_len
+            }
         }
     }
     fn matching_len(&self) -> usize {
@@ -865,6 +1000,8 @@ impl MatchState {
                     0
                 }
             }
+            MatchState::LeadingMarker { matched_len, .. }
+            | MatchState::NonWhitespaceCharacter { matched_len, .. } => *matched_len,
         }
     }
 }

@@ -41,6 +41,13 @@ pub trait ProtocolResponse:
     fn unreadable_tool_input(&self) -> bool {
         false
     }
+
+    /// Return whether a tool call other than the response's last block could
+    /// not be read: a call the length limit cut can only be the last one. The
+    /// default implementation returns `false`.
+    fn unreadable_tool_input_before_last(&self) -> bool {
+        false
+    }
 }
 
 /// Accumulate an incremental update into an existing value.
