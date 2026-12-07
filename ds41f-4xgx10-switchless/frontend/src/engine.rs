@@ -155,8 +155,14 @@ impl EngineClient {
     }
 
     /// Interleaved prefill's settings to rank 0, applied at once (the dashboard's live settings).
-    pub fn configure(&self, c: crate::protocol::ConfigFrame) {
-        self.send(Frame::Config(c));
+    /// Settings to rank 0; false when no engine is connected (the frame went nowhere).
+    pub fn configure(&self, c: crate::protocol::ConfigFrame) -> bool {
+        self.send(Frame::Config(c))
+    }
+
+    /// A connection to the engine is up now (frames sent now reach it).
+    pub fn connected(&self) -> bool {
+        self.inner.conn.lock().unwrap().tx.is_some()
     }
 
     pub fn cancel(&self, req_id: u64) {
@@ -167,9 +173,11 @@ impl EngineClient {
         self.send(Frame::Release { session_id });
     }
 
-    fn send(&self, f: Frame) {
-        if let Some(tx) = &self.inner.conn.lock().unwrap().tx {
-            let _ = tx.send(f.encode());
+    /// True when a connection took the frame.
+    fn send(&self, f: Frame) -> bool {
+        match &self.inner.conn.lock().unwrap().tx {
+            Some(tx) => tx.send(f.encode()).is_ok(),
+            None => false,
         }
     }
 }

@@ -8,7 +8,7 @@
 # the copy learner and the step graphs fill), then is measured: three times for the tests with several users, once for the
 # others. Every test sends the same seeded prompts as the README's run (its seed comes from its name), so another engine
 # decodes the same texts. At the end tools/bench/summary.py prints the README's table. About 2 hours.
-# The lossy MoE re-route's column: turn on LOSSY MoE RE-ROUTE on the dashboard, then run the 16- and 32-user tests into
+# The lossy MoE re-route's column: turn on SPEED PROFILE on the dashboard, then run the 16- and 32-user tests into
 # another folder with TESTS="chat16 distinct16 copies16 chat32 distinct32 copies32".
 # Settings: PICO_URL (http://127.0.0.1:8000/v1), PICO_KEY_FILE (~/dsgb10/api-key), PICO_MODEL (deepseek-v4.1-flash-1017), TESTS.
 # tools/bench/readme-run/ holds the README's own run, made this way.

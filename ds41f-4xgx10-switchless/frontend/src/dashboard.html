@@ -117,6 +117,8 @@ main#view:focus { outline: none; }
 .bsub, .bright { font-family: var(--mono); font-size: 10px; color: var(--t5); white-space: nowrap; }
 .bright.warn, .bright.warn .bsub { color: var(--warn); }
 main#view.stale .box { opacity: .6; }
+/* the fans box when the fan tool stopped answering: the last good answer, dimmed */
+.box.old .settings { opacity: .6; }
 /* ONE gap between boxes and around them, horizontal and vertical: 6 px */
 main#view { max-width: 1900px; padding: 6px; gap: 6px; }
 
@@ -928,7 +930,9 @@ function nodeRow(rank) {
         for (const k of FAN_KEYS) td[k].classList.toggle('old', !!fan.stale);
         const fanNote = (fan.profile_error ? `\nThe profile file is bad (${fan.profile_error}): the daemon runs Performance.` : '') +
           (fan.guard ? `\nA fan read 0 RPM while the box was warm: the daemon holds the maximum floor.` : '') +
-          (fan.stale ? `\nThis reading is ${none(fan.age_s) ? 'not from the daemon' : Math.round(fan.age_s) + ' s old'}: the daemon is not answering.` : '');
+          (fan.reading ? `\nThis reading is ${Math.round(Number(fan.age_s) || 0)} s old: a new one is being read.` :
+            fan.tool_old ? `\nThe fan tool is not answering; the last reading is ${Math.round(Number(fan.age_s) || 0)} s old.` :
+            fan.stale ? `\nThis reading is ${none(fan.age_s) ? 'not from the daemon' : Math.round(fan.age_s) + ' s old'}: the daemon is not answering.` : '');
         setTip(td['fan-1'], `The first fan's speed in RPM (it tops out at 9,000), read by the fan daemon from the driver.${fanNote}`);
         setTip(td['fan-2'], `The second fan's speed in RPM (it tops out at 13,500), read by the fan daemon from the driver.${fanNote}`);
       } else for (const k of FAN_KEYS) setText(td[k], '-');
@@ -1359,7 +1363,7 @@ function settingsBox() {
     sels[key] = sel;
     return h('label', { class: check ? 'field check' : 'field', title: tip }, h('span', { class: 'k', text: label }), sel);
   }), note);
-  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, and the size of the Engram cache (the lossy MoE re-route and the context past 1M are switches in the header). Changes apply at once and last until the engine restarts; its start flags set them again.', grid);
+  const b = box('reading', 'ENGINE SETTINGS', 'How the engine processes long prompts while others decode (interleaved prefill), how much SSD its kept conversations may use and for how long, and the size of the Engram cache (the speed profile and the context past 1M are switches in the header). Changes apply at once and last until the engine restarts; its start flags set them again.', grid);
   function update(st) {
     const il = st && st.interleave;
     for (const [key, sel] of Object.entries(sels)) {
@@ -1410,7 +1414,7 @@ function fansBox() {
     setText(note, !r.ok ? ((r.body && r.body.error && r.body.error.message) || 'not set: HTTP ' + r.status)
       : failed.length ? `set on ${r.body.nodes.length - failed.length} of ${r.body.nodes.length} Sparks; Spark ${failed.map((n) => n.rank + 1).join(', ')} did not take it (${failed[0].error || 'no answer'}); choose it again when it is back`
       : what + ' set on all four; each Spark shows it within a few seconds');
-    if (r.ok) { const f = await api('fans'); if (f.ok) S.fans = f.body; }
+    if (r.ok) { const f = await api('fans'); fansRead(f); }
   };
   const sel = h('select', { 'aria-label': 'Fan profile', disabled: true, onchange: () => apply(sel, { profile: sel.value }, profileLabel(sel.value)) });
   const clk = h('select', { 'aria-label': 'GPU clock limit', disabled: true, onchange: () => apply(clk, { gpu_clock: clk.value }, 'GPU clock limit ' + clk.value + ' MHz') });
@@ -1429,10 +1433,11 @@ function fansBox() {
     note);
   const b = box('fans', 'COOLING AND CLOCK', 'The fan profile and the GPU clock limit of the four Sparks. A profile applies within seconds on every Spark and lasts until the next change (a reboot keeps it); the page only writes a profile name, each Spark\'s daemon sets the fans. The clock limit lasts until the next engine start. The fan tool can pin both; then this box shows why and refuses changes.', grid);
   b.el.hidden = true;
-  function update(f) {
+  function update(f, old) {
     const there = !!(f && f.tool);
     b.el.hidden = !there;
     if (!there) return;
+    b.el.classList.toggle('old', !!old);
     if (!sel.options.length) {
       for (const g of [...new Set(f.profiles.map((p) => p.group))]) {
         sel.append(h('optgroup', { label: g }, f.profiles.filter((p) => p.group === g).map((p) => { PROFILE_LABELS.set(p.id, p.label); return h('option', { value: p.id, text: p.label }); })));
@@ -1460,7 +1465,7 @@ function fansBox() {
     setText(clockShown, f.clock_mixed ? 'mixed: ' + limits.join(', ') + ' MHz' : limits.length ? limits[0] + ' MHz' : '-');
     clockShown.classList.toggle('warn', !!f.clock_mixed);
     clockField.hidden = !clockOdd(f);
-    setText(b.right, f.pinned ? 'pinned: ' + f.pinned : f.mixed ? 'mixed: choose a profile again' : f.clock_mixed ? 'clock differs: choose a limit again' : down.length ? `${down.length} not answering` : '');
+    setText(b.right, old ? `${fansWaiting() ? 'reading' : 'not answering'}: last answer ${Math.round((Date.now() - S.fansAt) / 1000)} s ago` : f.pinned ? 'pinned: ' + f.pinned : f.mixed ? 'mixed: choose a profile again' : f.clock_mixed ? 'clock differs: choose a limit again' : down.length ? `${down.length} not answering` : '');
     if (f.pinned && !note.classList.contains('bad')) setText(note, 'Pinned: only the command line changes it (dgx-fan-fleet unpin).');
   }
   return { el: b.el, update };
@@ -1515,8 +1520,14 @@ function overview() {
   refs.pull = async (tick) => {
     const names = ROUTE_NAMES();
     if (names.has('requests')) { const r = await api('requests'); if (alive && r.ok) track(r.body, Date.now()); }
-    // the fans every five seconds (the tool asks each Spark); a failed read leaves the box as it was
-    if (names.has('fans') && (tick % 5 === 1 || !S.fans)) { const f = await api('fans'); if (alive && f.ok) S.fans = f.body; }
+    // the fans every five seconds (the tool asks each Spark), and at once when the tab is shown again (S.fansDue: a hidden tab
+    // reads nothing, so its last answer is as old as the time hidden); a failed read keeps the last answer, marked old (fansOld).
+    // Not awaited: the tool can take seconds (a clock change holds it up to a minute), and the status poll must not wait for it;
+    // one read at a time.
+    if (names.has('fans') && fansReadDue(tick)) {
+      fansReadStarts();
+      api('fans').then((f) => { if (alive) fansRead(f); }).catch(() => { S.fansFailed = true; }).finally(() => { S.fansReading = false; });
+    }
     if (!names.has('series') || (tick % 5 !== 1 && S.chartsDrawn)) return;
     const [d, p, c] = await Promise.all(['decode_tps', 'prefill_tps', 'cache'].map((n) => api('series', `name=${n}&seconds=${SERIES_S[n]}&step=10`)));
     if (!alive) return;
@@ -1546,8 +1557,8 @@ function overview() {
     refs.main.classList.toggle('stale', stale);
     const st = S.status; if (!st) return;
     lines.update(st, inflight, seen);
-    health.update(st, ledger, S.fans);
-    fans.update(S.fans);
+    health.update(st, ledger, fansForHealth());
+    fans.update(S.fans, fansOld());
     kv.update(st, inflight);
     cachehits.update(st);
     tier.update(st);
@@ -1600,7 +1611,23 @@ function showSignIn(msg) {
 }
 const ROUTE_NAMES = () => new Set(['status', 'requests', 'series', 'ledger', 'fans']);
 const STALE_MS = 5000;
-const S = { tick: 0, fans: null, status: null, statusAt: 0, fails: 0, chartsDrawn: false };
+// the fan tool's answer is old when its last read failed, or when no read succeeded for longer than a clock change may hold
+// the tool (CLOCK_TIMEOUT 130 s in fans.rs) plus a read that can wait for the status run's own 20 s (STATUS_TIMEOUT)
+const FANS_OLD_MS = 160000;
+function fansRead(f) { if (f.ok) { S.fans = f.body; S.fansAt = Date.now(); S.fansFailed = false; } else S.fansFailed = true; }
+// whether this tick starts a fans read: every fifth tick, the first one, or the tab shown again (S.fansDue); one read at a time
+const fansReadDue = (tick) => (tick % 5 === 1 || !S.fans || S.fansDue) && !S.fansReading;
+function fansReadStarts() { S.fansReading = true; S.fansDue = false; }
+// a read is under way and the last one did not fail: an old answer (a tab shown again after minutes) is being read again, so the
+// words say that, not that the tool is not answering
+const fansWaiting = () => S.fansReading && !S.fansFailed;
+// the health table's fan cells read each node's own stale flag: when the tool itself stopped answering, every node's last reading
+// is shown as old, its age counted from that reading, and marked tool_old so the cell's tip names the tool, not the Spark's daemon
+// (reading: it is being read again)
+const fansForHealth = () => (!fansOld() ? S.fans : { ...S.fans, nodes: S.fans.nodes.map((n) => ({ ...n, stale: true, tool_old: !fansWaiting(), reading: fansWaiting(),
+  age_s: (Number(n.age_s) || 0) + (Date.now() - S.fansAt) / 1000 })) });
+const fansOld = () => !!S.fans && (S.fansFailed || Date.now() - S.fansAt > FANS_OLD_MS);
+const S = { tick: 0, fans: null, fansAt: 0, fansFailed: false, fansReading: false, fansDue: false, status: null, statusAt: 0, fails: 0, chartsDrawn: false };
 let refs = {};
 async function api(name, query, init) {
   const headers = Object.assign({}, (init && init.headers) || {}, KEY ? { Authorization: 'Bearer ' + KEY } : {});
@@ -1624,6 +1651,7 @@ function reserve(el, texts) {
 // status (settings_json). note(il) gives the line under it and whether it is a warning.
 function headSwitch(key, label, tip, note, notes) {
   const t = strip(label, tip);
+  t.el.dataset.tile = key;  // its style goes by its setting, not by its label's first word: a label can be renamed
   const box = h('input', { type: 'checkbox', 'aria-label': label, disabled: true });
   const word = h('span', { class: 'sw', text: '-' });
   t.v.append(h('label', { class: 'swl' }, box, word));
@@ -1655,9 +1683,9 @@ function headSwitch(key, label, tip, note, notes) {
 // the window the engine was started with (the switch past 1M opens it), else the window in use
 const startWindow = (st) => { const en = st.engine || {}; return Number(en.max_context) || Number((st.sessions || {}).usable_window) || 0; };
 function headerTiles() {
-  const lossy = headSwitch('lossy', 'LOSSY MoE RE-ROUTE', 'Not recommended. Faster with several users at once: in a step shared by two or more users each keeps its own top 4 experts and takes its other 2 from those the step already reads, so a reply then depends on who else is being served (no longer the same bits alone and beside others). One user is never re-routed. Applied after the step that is running; a reply in flight then goes on in the new mode.',
-    (il) => il.lossy_pending ? ['Applying', true] : il.lossy ? ['Faster, not bit-exact', false] : ['Bit-exact output', false],
-    ['Applying', 'Faster, not bit-exact', 'Bit-exact output']);
+  const lossy = headSwitch('lossy', 'SPEED PROFILE *', '* Lossy output, not recommended. Faster with several users at once: in a step shared by two or more users each keeps its own top 4 experts and takes its other 2 from those the step already reads, so a reply then depends on who else is being served (no longer the same bits alone and beside others). One user is never re-routed. Applied after the step that is running; a reply in flight then goes on in the new mode.',
+    (il) => il.lossy_pending ? ['Applying', true] : il.lossy ? ['* Lossy output', false] : ['Bit-exact output', false],
+    ['Applying', '* Lossy output', 'Bit-exact output']);
   // the context past 1M (CONFIG extend), labelled by the window the engine was started with; sent at once, what the engine runs comes back in its status
   const ext = headSwitch('extend', 'Allow 4M context', 'Lets a conversation grow past 1,048,576 tokens, up to the window the engine was started with; at 1M and again at 2M the whole conversation is processed again, once each. Off: a 1M window; a longer prompt is refused and an output ends at 1M. Applied at once.',
     (il, st) => [il.extend ? `Up to ${posFmt(startWindow(st))} tokens` : 'Up to 1M tokens', false],
@@ -1732,7 +1760,7 @@ async function poll() {
   onStatus();
   pollTimer = setTimeout(poll, S.fails ? Math.min(15000, 1000 * 2 ** (S.fails - 1)) : 1000);
 }
-addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+addEventListener('visibilitychange', () => { if (!document.hidden) { S.fansDue = true; poll(); } });
 const app = document.getElementById('app');
 refs.blind = h('div', { class: 'bar blind', role: 'alert', hidden: true });
 refs.links = h('div', { class: 'bar linkbad', role: 'alert', 'data-alarm': 'pcie', hidden: true });

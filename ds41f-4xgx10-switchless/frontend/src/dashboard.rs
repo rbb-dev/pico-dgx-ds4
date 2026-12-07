@@ -1123,30 +1123,48 @@ async fn settings_post(State(app): State<Arc<App>>, headers: HeaderMap, body: By
         Ok(v) => v,
         Err(e) => return failure(StatusCode::BAD_REQUEST, &format!("settings: {e}")),
     };
-    // Loop Repair is the front-end's own setting (repair.rs): set and kept here, the rest goes to the engine
-    let mut v = v;
-    let mut repair_set = None;
-    if let Some(o) = v.as_object_mut() {
-        if let Some(x) = o.remove("loop_repair") {
-            let Some(on) = x.as_bool() else { return failure(StatusCode::BAD_REQUEST, "loop_repair: true or false") };
-            if let Err(e) = app.repair.set(on) {
-                return failure(StatusCode::INTERNAL_SERVER_ERROR, &format!("loop_repair: {e}"));
-            }
-            eprintln!("dashboard: loop repair {}", if on { "on" } else { "off" });
-            repair_set = Some(on);
+    // the whole request is checked before any of it is applied: a request refused for one field changes nothing
+    let (repair_set, config, v) = match split_settings(v, max_ctx) {
+        Ok(x) => x,
+        Err(e) => return failure(StatusCode::BAD_REQUEST, &e),
+    };
+    // the engine's settings need the engine: with no connection nothing is applied and the answer says so
+    if config.is_some() && !app.engine.connected() {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "the engine is not connected: nothing was changed");
+    }
+    if let Some(on) = repair_set {
+        if let Err(e) = app.repair.set(on) {
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, &format!("loop_repair: {e}"));
         }
+        eprintln!("dashboard: loop repair {}", if on { "on" } else { "off" });
     }
-    if repair_set.is_some() && v.as_object().is_some_and(|o| o.is_empty()) {
-        return json_response(StatusCode::OK, json!({"sent": {"loop_repair": repair_set}}));
-    }
-    match parse_settings(&v, max_ctx) {
-        Ok(c) => {
-            app.engine.configure(c);
+    match config {
+        None => json_response(StatusCode::OK, json!({"sent": {"loop_repair": repair_set}})),
+        Some(c) => {
+            if !app.engine.configure(c) {
+                return failure(StatusCode::SERVICE_UNAVAILABLE, "the engine's connection closed: the engine's settings were not sent");
+            }
             app.engine.request_stats();
             json_response(StatusCode::OK, json!({"sent": v}))
         }
-        Err(e) => failure(StatusCode::BAD_REQUEST, &e),
     }
+}
+
+/// A settings request split into Loop Repair's switch (the front-end's own setting, repair.rs) and the engine's settings, both
+/// checked: Err when any field is wrong, so nothing is applied. The engine's part is None when the request names only Loop Repair;
+/// the value returned is the request without `loop_repair` (what goes to the engine, and the answer's `sent`).
+fn split_settings(mut v: Value, max_ctx: i64) -> Result<(Option<bool>, Option<crate::protocol::ConfigFrame>, Value), String> {
+    let mut repair_set = None;
+    if let Some(o) = v.as_object_mut() {
+        if let Some(x) = o.remove("loop_repair") {
+            repair_set = Some(x.as_bool().ok_or("loop_repair: true or false")?);
+        }
+    }
+    if repair_set.is_some() && v.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok((repair_set, None, v));
+    }
+    let c = parse_settings(&v, max_ctx)?;
+    Ok((repair_set, Some(c), v))
 }
 
 /// The fans of the Sparks (src/fans.rs): without `--fan-tool` the box is absent and the answer says so.
@@ -1484,6 +1502,19 @@ mod settings_tests {
     use super::*;
 
     #[test]
+    fn a_settings_request_refused_for_one_field_applies_none_of_them() {
+        // a request with one bad field is refused before any field, Loop Repair's switch included, is applied
+        assert!(split_settings(json!({"loop_repair": false, "share": 5}), 1 << 20).is_err(), "share 5 is out of bounds");
+        assert!(split_settings(json!({"loop_repair": "off"}), 1 << 20).is_err());
+        let (r, c, rest) = split_settings(json!({"loop_repair": false}), 1 << 20).unwrap();
+        assert_eq!((r, c.is_none(), rest), (Some(false), true, json!({})), "Loop Repair alone: nothing goes to the engine");
+        let (r, c, rest) = split_settings(json!({"loop_repair": true, "share": 40}), 1 << 20).unwrap();
+        assert_eq!((r, c.unwrap().share, rest), (Some(true), 40, json!({"share": 40})));
+        let (r, c, _) = split_settings(json!({"share": 40}), 1 << 20).unwrap();
+        assert_eq!((r, c.unwrap().share), (None, 40));
+    }
+
+    #[test]
     fn settings_are_checked_against_the_engine_flags() {
         let c = parse_settings(&json!({"share": 40, "gap_ms": 600}), 1 << 20).unwrap();
         assert_eq!((c.share, c.gap_ms, c.on, c.whole_rows), (40, 600, -1, -1), "only the given fields change");
@@ -1573,7 +1604,7 @@ mod tests {
         has("--bg: #f2eee6;"); has("--ink: #161514;"); has("--bg: #0b0d0e;");
         has("--serif: 'Newsreader', Georgia, 'Times New Roman', serif;");
         has("--mono: 'IBM Plex Mono',");
-        // the longer context is a switch in the header beside the lossy MoE re-route, not a box in the MAX CONTEXT tile
+        // the longer context is a switch in the header beside the speed profile, not a box in the MAX CONTEXT tile
         has("const ext = headSwitch('extend', 'Allow 4M context',");
         has("const rep = headSwitch('loop_repair', 'LOOP REPAIR',"); has("rep.update(st.loop_repair || null, st);");  // Loop Repair's switch (repair.rs)
         has("h('div', { class: 'tiles' }, lossy.el, ext.el, rep.el, eng.el, names.el)");  // LOOP REPAIR after Allow 4M context
@@ -2019,6 +2050,50 @@ mod tests {
         assert_eq!(out, r#"["2,190","-",false,true,false,false]"#);
     }
 
+    /// When the fan tool stops answering, the health table's fan cells are marked old by the tool (`tool_old`), and their tip says
+    /// the tool is not answering, not each Spark's daemon; the box is old only after 160 s without a good read (a clock change's
+    /// 130 s plus a status run's 20 s and a read), and a tab shown again reads the fans at once instead of at its next fifth tick.
+    #[test]
+    fn a_fan_tool_that_stops_answering_is_named_in_the_fan_cells_and_a_shown_tab_reads_at_once() {
+        let page = include_str!("dashboard.html");
+        let (a, b) = (page.find("const FANS_OLD_MS").expect("FANS_OLD_MS"), page.find("const S = {").expect("the page's state"));
+        let block = &page[a..b + page[b..].find('\n').unwrap()];
+        let src = format!(
+            "{block}\nS.fans = {{tool: true, nodes: [{{rank: 0, ok: true, stale: false, age_s: 2}}]}}; S.fansAt = Date.now() - 10000; S.fansFailed = true;\n\
+             const n = fansForHealth().nodes[0];\nS.fansFailed = false; S.fansAt = Date.now() - 155000; const at155 = fansOld();\n\
+             S.fansAt = Date.now() - 161000;\nconsole.log(JSON.stringify([FANS_OLD_MS, n.stale, n.tool_old === true, Math.round(n.age_s), at155, fansOld()]));"
+        );
+        let Some(out) = node(&src) else { eprintln!("no node here"); return };
+        assert_eq!(out, "[160000,true,true,12,false,true]", "FANS_OLD_MS, stale, tool_old, age, old at 155 s, old at 161 s");
+        assert!(page.contains("fan.tool_old ? `\\nThe fan tool is not answering; the last reading is ${"), "the tip names the tool");
+        assert!(page.contains("addEventListener('visibilitychange', () => { if (!document.hidden) { S.fansDue = true; poll(); } });"), "a shown tab asks for the fans");
+        assert!(page.contains("(tick % 5 === 1 || !S.fans || S.fansDue) && !S.fansReading"), "the next pull reads them at once");
+    }
+
+    /// A tab shown again after minutes starts one fans read, not one a tick (the flag is cleared when the read starts), and while
+    /// that read is under way the last answer is said to be read again, not that the tool is not answering; a read that failed
+    /// says it.
+    #[test]
+    fn a_tab_shown_again_reads_the_fans_once_and_says_it_is_reading() {
+        let page = include_str!("dashboard.html");
+        let (a, b) = (page.find("const FANS_OLD_MS").expect("FANS_OLD_MS"), page.find("const S = {").expect("the page's state"));
+        let block = &page[a..b + page[b..].find('\n').unwrap()];
+        let src = format!(
+            "{block}\nif (typeof fansReadDue !== 'function' || typeof fansWaiting !== 'function') {{ console.log('the page cannot say when a read is due or under way'); process.exit(0); }}\n\
+             S.fans = {{tool: true, nodes: [{{rank: 0, ok: true, stale: false, age_s: 2}}]}}; S.fansAt = Date.now() - 300000; S.fansDue = true;\n\
+             const shown = fansReadDue(2); fansReadStarts(); const during = fansReadDue(6); const n = fansForHealth().nodes[0];\n\
+             const words = [fansOld(), fansWaiting(), n.stale, n.reading, n.tool_old];\nS.fansReading = false; const after = [fansReadDue(3), fansReadDue(6)];\n\
+             S.fansFailed = true; S.fansReading = true; const f = fansForHealth().nodes[0];\n\
+             console.log(JSON.stringify([shown, during, words, after, [fansWaiting(), f.reading, f.tool_old]]));"
+        );
+        let Some(out) = node(&src) else { eprintln!("no node here"); return };
+        assert_eq!(out, "[true,false,[true,true,true,true,false],[false,true],[false,false,true]]",
+            "due once shown; not while it reads; old, waiting, stale, reading, not the tool's fault; then at the fifth tick only; after a failure the tool is named");
+        assert!(page.contains("if (names.has('fans') && fansReadDue(tick)) {\n      fansReadStarts();"), "the pull goes by them");
+        assert!(page.contains("`${fansWaiting() ? 'reading' : 'not answering'}: last answer"), "the box's words");
+        assert!(page.contains("(fan.reading ? `\\nThis reading is ${"), "the cells' words");
+    }
+
     #[test]
     fn in_force_names_the_nodes_that_differ_and_what_they_run() {
         let page = include_str!("dashboard.html");
@@ -2063,7 +2138,9 @@ mod tests {
         has("function narrowLink(rl)"); has("Number(rl.pcie_width) < Number(rl.pcie_max_width)"); has("Number(rl.pcie_gts) < Number(rl.pcie_max_gts)");
         has("PCIe link degraded (${linkFault(rl)}). Reboot Spark ${Number(r.rank) + 1}."); has("function linkFault(rl)"); has("PCIe link degraded (${linkFault(rl)}). Reboot this Spark."); has("refs.links.replaceChildren(...bad.map((t) => h('div', { text: t })))");
         has("refs.blind, refs.links, refs.main"); has("@keyframes linkflash"); has(".ntab td.linkbad"); has("td[k].classList.toggle('linkbad', narrowLink(rl))");
-        has("'LOSSY MoE RE-ROUTE'"); has("'Not recommended. "); has("il.lossy_pending ? ['Applying', true]"); gone("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the re-route's checkbox and its pending note
+        has("headSwitch('lossy', 'SPEED PROFILE *', '* Lossy output, not recommended. Faster"); has("il.lossy ? ['* Lossy output', false] : ['Bit-exact output', false]"); gone("LOSSY MoE RE-ROUTE"); gone("Faster, not bit-exact"); has("il.lossy_pending ? ['Applying', true]"); gone("Applies when engine is idle"); has("Bit-exact output"); has("il.lossy_pending");  // the speed profile's checkbox (the lossy MoE re-route) and its notes
+        // a switch's tile is named by its setting: named by the label's first word, the renamed switch lost its style
+        has(".htile[data-tile=\"lossy\"] .v {"); has("t.el.dataset.tile = key;");
         has("en.max_context"); has("Allow ${posFmt(win)} context"); gone("'EXTEND CONTEXT'");  // extend: the header's switch, labelled by the start window
         has("long ${il.reading === 1 ? 'prompt' : 'prompts'} · "); gone("being processed ·");
         has("'CONVERSATIONS'"); has("saved to SSD"); gone("on SSD only");

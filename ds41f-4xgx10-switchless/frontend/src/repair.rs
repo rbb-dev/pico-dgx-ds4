@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub struct LoopRepair {
     on: AtomicBool,
     file: Option<PathBuf>,
+    /// one change at a time: the file and the switch change together
+    set_lock: std::sync::Mutex<()>,
     /// replies whose reasoning was ended at a loop and answered
     pub repaired: AtomicU64,
     /// repaired replies whose answer looped too (ended as without Loop Repair)
@@ -33,6 +35,7 @@ impl LoopRepair {
         LoopRepair {
             on: AtomicBool::new(saved.unwrap_or(default_on)),
             file,
+            set_lock: std::sync::Mutex::new(()),
             repaired: AtomicU64::new(0),
             still_looped: AtomicU64::new(0),
             cleaned: AtomicU64::new(0),
@@ -43,14 +46,16 @@ impl LoopRepair {
         self.on.load(Ordering::Relaxed)
     }
 
-    /// Set the switch and keep the choice in the file (written whole beside, then renamed over it).
+    /// Keep the choice in the file (written whole beside, then renamed over it), then set the switch: a choice that could not be
+    /// kept is not in force either. One change at a time.
     pub fn set(&self, on: bool) -> Result<(), String> {
-        self.on.store(on, Ordering::Relaxed);
+        let _one = self.set_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = &self.file {
             let tmp = f.with_extension("json.new");
             std::fs::write(&tmp, json!({"loop_repair": on}).to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
             std::fs::rename(&tmp, f).map_err(|e| format!("{}: {e}", f.display()))?;
         }
+        self.on.store(on, Ordering::Relaxed);
         Ok(())
     }
 
@@ -194,6 +199,18 @@ pub fn clean_history(body: &mut Value) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// A choice the file cannot keep is not put in force: the switch stays as it was and the error says why.
+    #[test]
+    fn a_choice_that_cannot_be_kept_is_not_in_force() {
+        let dir = std::env::temp_dir().join(format!("dsfront-repair-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repair.json.new")).unwrap(); // the write beside cannot happen: a directory is there
+        let r = super::LoopRepair::new(false, Some(dir.join("repair.json")));
+        assert!(r.set(true).is_err());
+        assert!(!r.on(), "the switch changed although the choice was not kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn looped() -> String {

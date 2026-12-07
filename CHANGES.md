@@ -586,7 +586,7 @@ never unlocked. Needs the external tool `dgx-fan-fleet` (`--fan-tool`).
 **Two looks.** LIGHT, paper and ink (the default: serif headings and large figures, monospace for the rest, thin rules, colour only where it means
 something), and DARK, the earlier board; the switch sits beside SIGN OUT and the browser keeps the choice. LIGHT's fonts (Newsreader, by The Newsreader Project Authors,
 and IBM Plex Mono, by IBM Corp.; SIL Open Font License 1.1) are served by dsfront itself, so the page asks no other site for anything. The switch past
-1M sits in the header beside LOSSY MoE RE-ROUTE.
+1M sits in the header beside SPEED PROFILE.
 
 **Counts keep their width.** A count of things (tokens generated, Engram rows looked up, conversations saved to the SSD) shows
 0 to 99 as it is, then two decimals with K, M, B or T in thousands, never three digits before the point (100 is 0.10 K), so a
@@ -687,7 +687,7 @@ each row keeps its top 4 experts and takes its other 2 from those the step alrea
 steps) was read once at start and recorded into the step graphs. Its setting now lives in device memory and the kernels read it
 when a step runs (`moe_routed` for 9 to 16 rows, `router_topk_oea` for the wide steps, which both wide bodies now launch: off, it
 computes `router_topk`'s selection row by row with the same `router_row`), so one set of graphs serves both. The dashboard's
-LOSSY MoE RE-ROUTE switch in the header asks for it; the engine applies it after the step that is running (the run pauses for it as for any
+SPEED PROFILE switch in the header asks for it; the engine applies it after the step that is running (the run pauses for it as for any
 setting, one command goes to every rank, and the run's requests go on in the new mode) and shows "Applying" until then. The context past 1M became the MAX CONTEXT tile's "Allow 4M context" box (since moved to the header as ALLOW 4M CONTEXT). Off as
 served.
 [`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route)

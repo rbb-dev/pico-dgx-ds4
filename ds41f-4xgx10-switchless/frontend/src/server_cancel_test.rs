@@ -212,3 +212,58 @@ async fn the_governor_runs_when_front_mib_is_set() {
     assert!(!off.image_rows.refusing(), "without the flag the governor never runs");
     server.abort();
 }
+
+/// With no engine connected, a settings change is refused (503) and nothing changes, so the page never shows a change that went
+/// nowhere as applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_with_no_engine_are_refused_not_sent() {
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let path = std::env::temp_dir().join(format!("dsfront-noengine-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut cfg = super::tests::cfg();
+    cfg.dashboard_hosts = vec!["localhost".into()];
+    let app = App::new(cfg, tok, EngineClient::start(path));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let body = json!({"share": 40}).to_string();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST /dashboard/api/v1/settings HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await.expect("an answer").unwrap();
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.starts_with("HTTP/1.1 503"), "{text}");
+    server.abort();
+}
+
+/// A settings request refused for one field changes none of them: `{"loop_repair": false, "share": 5}` answers 400 and leaves
+/// Loop Repair on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_request_refused_for_one_field_changes_nothing() {
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let path = std::env::temp_dir().join(format!("dsfront-refused-settings-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut cfg = super::tests::cfg();
+    cfg.loop_repair = true;
+    let app = App::new(cfg, tok, EngineClient::start(path));
+    assert!(app.repair.on(), "Loop Repair starts on");
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let routes = router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+    let body = json!({"loop_repair": false, "share": 5}).to_string();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST /dashboard/api/v1/settings HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await.expect("an answer").unwrap();
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.starts_with("HTTP/1.1 400"), "share 5 is out of bounds: {text}");
+    assert!(app.repair.on(), "the refused request left Loop Repair as it was");
+    server.abort();
+}
+

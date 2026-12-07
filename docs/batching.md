@@ -413,7 +413,7 @@ already reads (the union of every row's top K0) among its own top KP: the step r
 and a row's reply then depends on which other requests share its steps. A step of one session's rows is never re-routed while
 any exact setting is on (one user is unchanged), and a step of fewer than MINROWS rows never is.
 
-It is set at start by those variables, or switched while the engine serves by the dashboard's LOSSY MoE RE-ROUTE (`CONFIG` `lossy`,
+It is set at start by those variables, or switched while the engine serves by the dashboard's SPEED PROFILE (`CONFIG` `lossy`,
 [protocol.md](protocol.md)): a decoding run pauses after the step it is on, as it does for any waiting setting, one command switches
 every rank together (`kStLossy`) and the run's requests go on in the next run, so no step mixes the two and no restart is needed;
 a reply in flight then has its tokens before the switch in the old mode and those after it in the new one. The kernels read the setting

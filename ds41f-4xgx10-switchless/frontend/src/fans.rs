@@ -25,8 +25,9 @@ pub const STALE_S: f64 = 10.0;
 const CACHE: Duration = Duration::from_secs(4);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 const SET_TIMEOUT: Duration = Duration::from_secs(25);
-/// The clock is applied by nvidia-smi on each Spark, one that does not answer is asked again for up to 20 s.
-const CLOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// The clock is applied by nvidia-smi on each Spark; the fleet tool asks a Spark that does not answer again, inside its own bound
+/// (`timeout -k 5 120` around the clock tool): this waits past that bound, so a change still within it is not reported failed.
+const CLOCK_TIMEOUT: Duration = Duration::from_secs(130);
 /// The tool's answer is one JSON object; a longer one is refused.
 const MAX_OUT: usize = 1 << 20;
 
@@ -230,6 +231,13 @@ async fn run(tool: &PathBuf, args: &[&str], limit: Duration) -> Result<(Option<i
 
 #[cfg(test)]
 mod tests {
+    /// A clock change is waited for past the fleet tool's own bound (120 s, plus its 5 s kill), so a change the tool is still
+    /// making is not answered "did not answer in time" while it goes on applying.
+    #[test]
+    fn a_clock_change_is_waited_for_past_the_fleet_tools_bound() {
+        assert!(super::CLOCK_TIMEOUT > std::time::Duration::from_secs(125));
+    }
+
     use super::*;
 
     #[test]

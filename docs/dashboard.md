@@ -6,7 +6,7 @@ CACHE, LENT OUT, SSD CACHE and CACHE HITS ([below](#the-tiles-and-the-cache-char
 in flight) sits beside the DECODE and PREFILL charts of the last 15 minutes and the CACHE chart; NODE HEALTH is a table, one row a Spark;
 ENGINE SETTINGS (interleaved prefill's settings, [interleave.md](interleave.md), and the SSD tier's size and
 expiry, which it can change) sits beside COOLING AND CLOCK, there with `--fan-tool`: the fan profile and GPU clock limit of the Sparks, which it
-can change ([below](#the-fans)). The header shows the decode and prefill rates, the LOSSY MoE RE-ROUTE switch (the lossy MoE re-route,
+can change ([below](#the-fans)). The header shows the decode and prefill rates, the SPEED PROFILE * switch (* lossy output: the lossy MoE re-route,
 not recommended: faster with several users, a reply then depends on who shares its steps; it applies after the step that is running, a reply in
 flight going on in the new mode, and "Applying" shows under it until then, [batching.md](batching.md#the-lossy-moe-re-route)), beside it the
 ALLOW 4M CONTEXT switch (its label names the window the engine started with, so it may read ALLOW 2M CONTEXT; `status.engine.max_context`: whether a conversation may

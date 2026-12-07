@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The lossy MoE re-route switched while requests run (the dashboard's LOSSY MoE RE-ROUTE), checked through the front-end's own API.
+"""The lossy MoE re-route switched while requests run (the dashboard's SPEED PROFILE), checked through the front-end's own API.
 
 Run it with nothing else on the engine (no users), the key on stdin:
   python3 -I lossy_live_check.py http://HOST:8000 [--streams 8] [--tokens 1200] [--limit-s 5] < KEY_FILE
