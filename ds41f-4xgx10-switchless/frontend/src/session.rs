@@ -130,6 +130,9 @@ struct Session {
     /// then (0: no finished turn).
     epoch: u64,
     n_hist: u32,
+    /// A fork: the bytes it shared with its base, at least, when it was made (0: no fork, or not known: a saved table does not hold it).
+    /// The engine keeps a restart point of a fork there (engine/server/win_snaps.h).
+    born: usize,
 }
 
 impl Session {
@@ -145,7 +148,7 @@ impl Session {
 
     /// A record with no history, for a session that starts (a new conversation or a fork).
     fn empty(ablit: bool, factor: u32, clock: u64) -> Session {
-        Session { cuts: Vec::new(), prompt_len: 0, busy: false, last_used: clock, t_used: 0, ablit, factor, images: Vec::new(), keys: Vec::new(), epoch: 0, n_hist: 0 }
+        Session { cuts: Vec::new(), prompt_len: 0, busy: false, last_used: clock, t_used: 0, ablit, factor, images: Vec::new(), keys: Vec::new(), epoch: 0, n_hist: 0, born: 0 }
     }
 
     /// Whether a request can continue it: its last turn finished and the engine reported its history.
@@ -549,7 +552,7 @@ fn read_session(r: &mut Bytes, now: u64, max_age_s: u64) -> Result<Option<(u64, 
         return Ok(None);
     }
     let ablit = flags & TABLE_FLAG_ABLIT != 0;
-    Ok(Some((id, Session { cuts, prompt_len, busy: false, last_used, t_used, ablit, factor: factor as u32, images, keys, epoch, n_hist: n_hist as u32 })))
+    Ok(Some((id, Session { cuts, prompt_len, busy: false, last_used, t_used, ablit, factor: factor as u32, images, keys, epoch, n_hist: n_hist as u32, born: 0 })))
 }
 
 /// The 56 bytes that open a saved table.
@@ -997,7 +1000,8 @@ impl SessionTable {
     /// deepest index level the prompt shares with some session: the sessions of that bucket are compared by their cuts, never by reading
     /// text. What a session shares is at least the length of the deepest level its prefix hash agrees at, and at least its latest cut
     /// shared with the prompt; a session that shares a long text with no special token in it is still worth naming as a base (the engine
-    /// finds the ids it has in common itself), though no cut of it can be named.
+    /// finds the ids it has in common itself), though no cut of it can be named. Of sessions that share as much, one that was itself forked
+    /// there (it has a restart point there, `Session::born`; another may have none so far back), then the most recently used.
     fn pick(&self, p: &Prompt, only: Option<u32>) -> Found {
         // (session, its latest shared cut or `Cut::START`, the bytes it shares at least)
         let mut top: Option<(u64, Cut, usize)> = None;
@@ -1011,7 +1015,11 @@ impl SessionTable {
                 let by_level = if images_agree(&s.images, p.images, level_len(level)) { level_len(level) } else { 0 };
                 let shared = by_level.max(cut.map_or(0, |c| c.bytes));
                 let cut_bytes = cut.map_or(0, |c| c.bytes);
-                if shared > 0 && top.is_none_or(|(_, c, sh)| (shared, cut_bytes) > (sh, c.bytes)) {
+                let better = top.is_none_or(|(t, c, sh)| {
+                    let t = &self.sessions[&t];
+                    (shared, cut_bytes, s.born == shared, s.last_used) > (sh, c.bytes, t.born == sh, t.last_used)
+                });
+                if shared > 0 && better {
                     top = Some((id, cut.unwrap_or(Cut::START), shared));
                 }
             }
@@ -1048,7 +1056,8 @@ impl SessionTable {
             let cuts: Vec<Cut> = src.cuts.iter().copied().filter(|c| c.bytes <= from.bytes).collect();
             let levels = (0..).take_while(|&l| level_len(l) <= from.bytes).count();
             let keys = src.keys[..levels.min(src.keys.len())].to_vec();
-            self.sessions.insert(session_id, Session { cuts, keys, ..Session::empty(ablit, factor, clock) });
+            let born = found.best.map_or(0, |b| b.shared);
+            self.sessions.insert(session_id, Session { cuts, keys, born, ..Session::empty(ablit, factor, clock) });
         }
         let s = self.sessions.entry(session_id).or_insert_with(|| Session::empty(ablit, factor, clock));
         s.busy = true;
@@ -2354,6 +2363,65 @@ mod tests {
             t.remove(id);
         }
         assert!(t.index.is_empty() && t.sessions.is_empty());
+    }
+
+    /// Conversations that begin alike (one system prompt) share as much with the next one that does: it forks the last used of those
+    /// that were forked there, not a long one that never was, however late that was used; and sharing more beats both.
+    #[test]
+    fn of_sessions_that_share_as_much_the_last_used_that_was_forked_there_is_the_base() {
+        let tok = syn();
+        let mut t = SessionTable::new(16, 1 << 20);
+        let p1 = turn(SYS, "a first question");
+        let a = serve(&mut t, &tok, &p1, &reply(&tok, "One."), false);
+        let b = serve(&mut t, &tok, &turn(SYS, "why is it so"), &reply(&tok, "Two."), false);
+        assert_eq!(b.base_session_id, a.session_id, "the only one there is");
+        let c = serve(&mut t, &tok, &turn(SYS, "list the files"), &reply(&tok, "Three."), false);
+        assert_eq!(c.base_session_id, b.session_id, "the later of two that share as much");
+        assert_eq!(c.from, b.from, "it shares no more than the first did");
+        // the first conversation goes on (in place: it shares more than the later ones) and is then the one used last
+        let next = serve(&mut t, &tok, &turn(&format!("{p1}One.<｜end▁of▁sentence｜>"), "more"), &reply(&tok, "Four."), false);
+        assert_eq!((next.session_id, next.base_session_id), (a.session_id, 0), "sharing more beats being used later");
+        let d = serve(&mut t, &tok, &turn(SYS, "build it"), &reply(&tok, "Five."), false);
+        assert_eq!(d.base_session_id, c.session_id, "the first was used last, but it is no fork");
+        // a session was used when its last request started, not when that ended
+        let (e, _) = t.plan_text(&turn(SYS, "every test"), &tok, 1, false);
+        assert_eq!(e.base_session_id, d.session_id);
+        let f = serve(&mut t, &tok, &turn(SYS, "get the logs"), &reply(&tok, "Six."), false);
+        finish_plan(&mut t, &tok, &e, &turn(SYS, "every test"), &reply(&tok, "Seven."), &[]);
+        assert_eq!(best_of(&t, &tok, &turn(SYS, "hello"), false, None, &[]), Some(f.session_id));
+    }
+
+    /// Two classes of conversations with one system prompt: those of the second share a long text after it as well. A fork of the first
+    /// class takes its base from the first class: the second's, forked further on, share as much with it, but their points lie past that.
+    #[test]
+    fn a_base_forked_further_on_than_the_prompt_shares_loses_to_one_forked_there() {
+        let tok = syn();
+        let mut t = SessionTable::new(16, 1 << 20);
+        let long = "look at the build again ".repeat(6);
+        let root = serve(&mut t, &tok, &turn(SYS, &format!("{long}one")), &reply(&tok, "One."), false);
+        let first = serve(&mut t, &tok, &turn(SYS, "alpha"), &reply(&tok, "Two."), false);
+        let second = serve(&mut t, &tok, &turn(SYS, &format!("{long}two")), &reply(&tok, "Three."), false);
+        assert_eq!((first.base_session_id, second.base_session_id), (root.session_id, root.session_id));
+        assert!(first.shared < second.shared, "the second class shares more with its own: {} and {}", first.shared, second.shared);
+        let (p, _) = t.plan_text(&turn(SYS, "beta"), &tok, 1, false);
+        assert_eq!((p.base_session_id, p.shared), (first.session_id, first.shared), "not the later one, of the second class");
+        let (q, _) = t.plan_text(&turn(SYS, &format!("{long}three")), &tok, 1, false);
+        assert_eq!((q.base_session_id, q.shared), (second.session_id, second.shared), "the second class's own");
+    }
+
+    /// The base is chosen among the sessions of the request's own weights path and factor only.
+    #[test]
+    fn a_later_session_of_the_other_weights_path_or_factor_is_never_the_base() {
+        let tok = syn();
+        let mut t = SessionTable::new(16, 1 << 20);
+        let plain = serve(&mut t, &tok, &turn(SYS, "a first question"), &reply(&tok, "One."), false);
+        let abl = serve(&mut t, &tok, &turn(SYS, "why is it so"), &reply(&tok, "Two."), true);
+        let big = serve(&mut t, &tok, &turn(SYS, "list the files"), &reply(&tok, "Three."), false);
+        t.sessions.get_mut(&big.session_id).unwrap().factor = 32;
+        let (p, _) = t.plan_text(&turn(SYS, "hello"), &tok, 1, false);
+        assert_eq!(p.base_session_id, plain.session_id, "not the later one of factor 32, nor the ablit one");
+        let (q, _) = t.plan_text(&turn(SYS, "hello"), &tok, 1, true);
+        assert_eq!(q.base_session_id, abl.session_id);
     }
 
     #[test]

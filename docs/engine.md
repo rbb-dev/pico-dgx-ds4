@@ -108,6 +108,11 @@ with `DSGB10_VMM_POISON=1`).
 - **Bookmarks.** A window bookmark takes 2 chunks and the end bookmark 3, used as raw bytes in their KV slices. A bookmark
   takes only chunks that leave every line's reservation covered, counting what is free and what evicting can give back
   (`take_extra`); with none to spare it is not taken, and a later restart starts at an earlier one.
+- **The fork point.** Bookmarks are thinned with the distance from a conversation's end, so a long one has none near its
+  beginning. A conversation that began as a fork also keeps the one at the last multiple of `--snap-every` it has in common with
+  its base: the next conversation that begins the same way restarts there. It is a bookmark like any other when memory is short
+  (a turn that reads its rows again takes it again), goes when the history is changed below it, and is thinned like the others after
+  a restart of the engine.
 - **Forks by reference.** Every chunk has a count of the lists and bookmarks naming it (`refs`). A fork takes its base's
   chunks wholly below its restart point by count and copies only the entries below the restart point of the one chunk holding
   it (kilobytes to 2.8 MiB); window bookmarks at or below it are shared the same way. Nothing writes a chunk another list

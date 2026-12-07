@@ -235,6 +235,17 @@ take the prefill path. Based on pico-dgx-ds4's a40eeb8 by Pico.
   with it 0); its first token 10 to 20 ms later (median at 2K tokens 51 against 72 ms, 8K 47 against 57 ms, 32K 56 against 73 ms);
   first sends unchanged.
 
+**A new conversation that begins like an earlier one starts where they part.** Restart points are thinned with the distance from
+a conversation's end, so a long conversation has none near its beginning. A conversation that began as a fork of another keeps a
+restart point where the two part, so a new one with the same beginning (a sub-agent: the same system prompt and tools) restarts
+there instead of reading that beginning again; of the conversations that share as much, the front end names one that parted
+there, then the one used last.
+[`docs/engine.md`](docs/engine.md)
+- Measured: a 40,000-token prompt with 13,500 tokens in common with an earlier one, beside 4 decoding users: first token after 2.6 s
+  instead of 9.3. What is left to read is then under `--interleave-whole-rows` and is read whole: the decoding users' longest wait is
+  2.4 s instead of 0.6.
+- Test: `win_snaps_test` (host; built with `-DPICO_OLD_RULES` it fails), `fork_point_test.py` (four Sparks), the front end's session tests.
+
 ## Prompts
 
 **Interleaved prefill.** A long prompt is processed in pieces between the decoding users' steps, so they keep receiving tokens;

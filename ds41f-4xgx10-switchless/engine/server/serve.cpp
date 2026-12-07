@@ -20,7 +20,7 @@
 // one session, live there. Every other kept session lives in the store (state.cu): its compressed
 // caches by pages, an end snapshot (the whole ring and the carries at its last position) and window
 // snapshots (the ring's last 128 positions) at the end of its last prompt and every snap_every positions,
-// thinned further back (keep_snap). A request continues from the longest common prefix p of the session's history and its prompt
+// thinned further back (win_snaps.h). A request continues from the longest common prefix p of the session's history and its prompt
 // (at most n - 1: the last prompt position runs again for its logits), restarting at the largest
 // position q <= p from which the state can be rebuilt exactly:
 //   - live: the working ring still holds q - 127 .. q - 1 when q >= E - 128 (E: the history's end),
@@ -59,6 +59,7 @@
 #include "server/ctl_word.h"
 #include "server/turns.h"
 #include "server/wait_note.h"
+#include "server/win_snaps.h"
 #include "server/vit_sched.h"
 
 #include <poll.h>
@@ -534,6 +535,7 @@ struct Session {
   bool file_ok = false;
   uint64_t used = 0;           // LRU clock
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
+  int fork_snap = winsnaps::kNone;  // its fork point (win_snaps.h), whether or not the store still holds the snapshot; not kept over a restart
   int lo = 0, clo = 0, w = 0;  // the live state's exact ranges (the comment at the top)
   int end_lo = 0, end_clo = 0, end_w = 0;  // the end snapshot's
   // CED: the decoder layers' rings hold valid positions from dec_lo on (kNever: none), the end
@@ -560,20 +562,6 @@ struct SrvHeader {
 
 constexpr int kReplay = 128;          // CED's decoder replay
 constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid nowhere
-
-// The window snapshots a session keeps, by their distance d from its history's end E: every one (each
-// `every` positions) while d < 8 * every; further back those at multiples of every * 2^k, k = 1, 2, ...
-// as d passes 8, 16, 32, ... times every. That is four per doubling of d: a restart d positions before
-// the end re-prefills at most d / 3 positions from the snapshot below it (at most a third of what the
-// client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
-// the multiples coarsen, so a snapshot dropped once is never wanted again.
-bool keep_snap(int s, int E, int every) {
-  const int64_t d = (int64_t)E - s, dense = 8ll * every;
-  if (d < dense) return true;
-  int64_t g = 2ll * every;
-  for (int64_t lim = 2 * dense; d >= lim; lim *= 2) g *= 2;
-  return s % g == 0;
-}
 
 enum { kCold, kLive, kEnd, kSnap };
 const char* const kHow[] = {"cold", "live", "end", "snapshot"};
@@ -1246,11 +1234,11 @@ class Server {
     }
   }
   // Session s's window snapshots that keep_snap no longer keeps at its history's end, dropped (not the
-  // one at its last prompt's end).
+  // one at its last prompt's end, nor its fork point).
   void thin(Session& s) {
     if (!o_.snap_thin) return;
     const int E = (int)s.hist.size();
-    auto gone = [&](int sn) { return sn != s.pe_snap && !keep_snap(sn, E, o_.snap_every); };
+    auto gone = [&](int sn) { return sn != s.pe_snap && !winsnaps::wanted(sn, E, o_.snap_every, s.fork_snap); };
     std::vector<StateOp> v;
     for (const int sn : m_.state_info(s.h).snaps)
       if (gone(sn)) v.push_back({kStDropSnap, s.h, sn, 0});
@@ -2366,6 +2354,7 @@ class Server {
     if (!room_for(s, need, keep, sid, base, pref)) return begin_waits(f, "no room", s, need, keep, sid, base, pref);
     wait_logged_ = 0;
     int p = src ? std::min(lcp_img(*src, prompt, f.rq.spans), n - 1) : 0;
+    const int parted = p;  // where the prompt leaves src's history, however much of src's state is there to restart from
     if (src && join_incomplete_) {  // the join stopped for want of a number: the restart is planned from what is whole, never past the first slot the store's guard would cut at
       p = model::rules::whole_below(p, [&](int u) { return lists_split(src->h, u); });
     }
@@ -2459,6 +2448,7 @@ class Server {
     S->hist.assign(prompt.begin(), prompt.begin() + q);
     S->img = f.rq.spans;  // the request's images: those below q are the base's too (lcp_img), the rest are written by this prefill
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
+    S->fork_snap = src && src != S ? winsnaps::fork_point(parted, o_.snap_every) : winsnaps::fork_after(S->fork_snap, parted);
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
     S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(), [q](int x) { return x > q; }),
@@ -2661,7 +2651,7 @@ class Server {
     c.sp = f.sp;
     c.handle = S->h;
     for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
-      if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
+      if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || winsnaps::wanted(sn, n, o_.snap_every, S->fork_snap)))
         c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
     room_for_bookmarks(c.n_snaps, {}, h.session_id, bk(h, f.fac));
     wd_.started = now_s();
