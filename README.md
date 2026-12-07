@@ -136,14 +136,14 @@ The run behind every number is in [`tools/bench/readme-run/`](tools/bench/readme
   The engine's cabled-ring mode is pico-dgx-ds4's; leave `DSGB10_RING_DIRECT=2` out on a ring.
 - **The checkpoint:** [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) at
   revision `1bae0e1088993b9b82de08f59de5be5a34e42170`, cut into per-rank files (version 3) with `dsw_convert`; the front-end
-  needs `--encoding 1017` and the checkpoint's `tokenizer.json`. For images, each rank's `vision.rank{rank}.dsw`; for the
+  needs the checkpoint's `tokenizer.json`. For images, each rank's `vision.rank{rank}.dsw`; for the
   `-ablit` name, the abliteration file in this repository (`ds41f-4xgx10-switchless/tools/ablit/ablit.bin`).
 - **Software:** DGX OS or Ubuntu 24.04 with NVIDIA driver 580 and CUDA 13.0, a C++20 compiler (g++ 13.3), CMake 3.28 or later,
   a Rust toolchain, Python 3.12 and, for the media worker, Docker. The measured Sparks run DGX OS 7.6 with kernel 7.0 and
   driver 580.178.04 ([`NETWORK.md`](NETWORK.md#3-the-mikrotik-crs812-measured-here-from-its-factory-state)). The full list is in
   [setup, section 1](docs/setup.md).
 - **The settings that matter first:** `--max-ctx`, `--slots`, `--pool-free-gib` with `--front-mib` on both the engine and the
-  front-end, and the front-end's `--encoding 1017` with `--tokenizer` ([Running it](#running-it)).
+  front end, and the front end's `--tokenizer` ([Running it](#running-it)).
 
 ## Install
 
@@ -326,10 +326,10 @@ dsfront serve --listen 127.0.0.1:18890 --api-key-file KEYFILE --engine-socket /p
   --node-stats RANK0:9760,RANK1:9760,RANK2:9760,RANK3:9760 --dashboard-host NAME --fan-tool PATH
 ```
 
-The served settings are the front-end's defaults, so the line above names only what describes one machine: `--encoding 1017`
-(DeepSeek-V4.1-Flash-1017's chat format; `v4.1` is DeepSeek-V4.1-Flash's), `--model-name deepseek-v4.1-flash-1017` (the name
+The served settings are the front end's defaults, so the line above names only what describes one machine. The chat format is
+DeepSeek-V4.1-Flash-1017's, rendered and read by DeepSeek's deepseek-recipe on every route; `--model-name deepseek-v4.1-flash-1017` (the name
 `/v1/models` lists; the same name with `-ablit` is served beside it), thinking on when a request does not say (`--no-thinking`
-turns it off; `--effort 75` is its default effort), `--temperature 1.0`, `--top-p 0.95`, `--max-tokens 1048576` and
+turns it off; a request that names no effort gets deepseek-recipe's default, `high`), `--temperature 1.0`, `--top-p 0.95`, `--max-tokens 1048576` and
 `--front-mib 840` are each the default, and the measurements of this README are of them. `--tokenizer` is the checkpoint's
 `tokenizer.json` (its default path exists only on the machine the front-end was written on, so a start without it fails).
 `--api-key-file` makes `/v1` and the dashboard require the key (without it requests are not authenticated), `--listen` is the
@@ -358,6 +358,11 @@ equal. What a request does not name follows the served settings, as on the chat 
 `--top-p`), thinking (`--no-thinking`), the output cap (`--max-tokens`). Any `model` value runs the served model, and `NAME-ablit`
 the abliterated one. A web-search server tool in a request is dropped, not run. `count_tokens` counts the prompt the request would
 render (system, tools, messages); an image counts as one token there, though once the media worker has read it it takes many rows.
+
+Log-probabilities: on `/v1/chat/completions` `logprobs: true`, with `top_logprobs` 0 to 20, gives each answer token's in
+`choices[].logprobs.content` and each reasoning token's in `logprobs.reasoning_content` (DeepSeek's name), whole or streamed; on
+`/v1/responses` `include: ["message.output_text.logprobs"]` or a `top_logprobs` over 0 gives the answer's on the output text. They are the
+engine's, after the temperature and before top-k and top-p. A tool call's tokens have none, nor does `</think>`.
 
 ### Loop Repair
 
@@ -421,8 +426,8 @@ repository changed in the engine is [`docs/engine.md`](docs/engine.md).
 | `--kv-join-pieces N` (64), `--kv-join-whole-ms N` (250) | the size of one return command, and the estimated time under which a return goes back to back |
 | `--copy-mib N` (512) | copy drafting's memory on every Spark |
 | `--engram-vram-card PATH` (`/dev/dri/card0`), `--engram-vram-mib N` (2,032) | the DRM device the Engram cache's reservation is made on, and the most it asks for |
-| `--listen ADDR:PORT` (127.0.0.1:18890), `--api-key-file PATH`, `--engine-socket PATH`, `--top-p P` (0.95), `--temperature T` (1.0), `--effort N` (75) (front-end; the engine's own `--top-p` is a different option, default 1.0) | where the front-end listens (repeat for more), the bearer key it requires, rank 0's socket, and the sampling and effort defaults for a request that names none |
-| `--tokenizer PATH` (no usable default), `--encoding v4.1\|1017` (1017), `--model-name NAME` (`deepseek-v4.1-flash-1017`), `--thinking` / `--no-thinking` (thinking on) (front-end) | the checkpoint's `tokenizer.json`; the chat encoding (the 1017 checkpoint needs `1017`); the served name, with `NAME-ablit` beside it; whether thinking is on when a request does not say |
+| `--listen ADDR:PORT` (127.0.0.1:18890), `--api-key-file PATH`, `--engine-socket PATH`, `--top-p P` (0.95), `--temperature T` (1.0) (front end; the engine's own `--top-p` is a different option, default 1.0) | where the front-end listens (repeat for more), the bearer key it requires, rank 0's socket, and the sampling defaults for a request that names none |
+| `--tokenizer PATH` (no usable default), `--model-name NAME` (`deepseek-v4.1-flash-1017`), `--thinking` / `--no-thinking` (thinking on) (front end) | the checkpoint's `tokenizer.json`; the served name, with `NAME-ablit` beside it; whether thinking is on when a request does not say |
 | `--hold-s N` (600), `--no-loop-guard`, `--tokenize-threads N` (8), `--dump-dir DIR`, `--admin-socket PATH` (front-end) | how long a request waits while the engine restarts, then is answered 503 with `Retry-After: 60`; the repetition guard off; tokenizer threads; request dumps for debugging; the supervisor's socket (`service.sh` uses it) |
 | `--max-image-rows N` (40,000), `--max-image-rows-in-flight N` (80,000), `--front-image-mib N` (400), `--max-body-mb N` (front-end) | the image limits |
 | `--no-prefix` (front-end) | every request sends its whole prompt (token ids kept once, off) |

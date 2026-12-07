@@ -8,9 +8,9 @@
 use super::*;
 use deepseek_recipe_core::conversation::ReasoningEffort;
 
-/// The served front-end's settings: 1017 encoding, thinking off unless a request asks.
+/// The served front-end's settings (recipe renders the served 1017 format), thinking off unless a request asks.
 fn cfg() -> ServerConfig {
-    ServerConfig { encoding: Encoding::V41_1017, ..super::super::tests::cfg() }
+    super::super::tests::cfg()
 }
 
 /// A server started with --thinking.
@@ -294,7 +294,7 @@ fn main_rule(cfg: &ServerConfig, req: &Value) -> (bool, i64) {
         .filter(|v| !v.is_null())
         .or(top_effort)
         .or_else(|| reasoning.and_then(|x| x.get("effort").or_else(|| x.get("reasoning_effort"))).filter(|v| !v.is_null()));
-    (thinking, effort_budget(effort_src, cfg.default_effort))
+    (thinking, effort_budget(effort_src, 75))
 }
 
 /// Every combination of the fields that say whether and how much to think, each with the values main took, under each server
@@ -323,7 +323,7 @@ fn chat_thinking_and_effort_as_on_main_for_every_combination() {
     let (mut cases, mut same_as_main, mut off_won, mut field_on, mut main_chat, mut silent) = (0, 0, 0, 0, 0, 0);
     // chat_prepass reads every budget against 75, recipe's default effort (high); --effort is not one of its inputs
     for default_thinking in [false, true] {
-        let cfg = ServerConfig { default_thinking, default_effort: 75, ..cfg() };
+        let cfg = ServerConfig { default_thinking, ..cfg() };
         for f in &field {
             for t in flags {
                 for e in flags {
@@ -534,7 +534,9 @@ fn chat_prefix_continues_the_reasoning() {
 }
 
 /// A prefix continuation by recipe's rules (DeepSeek's API's): tools in the request are refused with it; content continues the
-/// answer; a continuation in chat mode, or with nothing before it, is taken.
+/// answer; a continuation in chat mode is taken. A continued reasoning with nothing before it is refused (400): recipe renders the
+/// first message without its reasoning, closed (`<｜Assistant｜></think>`), while its parser starts in the reasoning, so the client's
+/// reasoning would be dropped and the model's answer read back as reasoning_content.
 #[test]
 fn chat_prefix_as_recipe_takes_it() {
     let cfg = cfg();
@@ -549,8 +551,98 @@ fn chat_prefix_as_recipe_takes_it() {
     assert!(a.prompt.ends_with("Restarting.") && matches!(a.cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ContentContinuation)), "{}", a.prompt);
     let a = answer(&cfg, &json!({"model": "m", "messages": [user, cont], "thinking": {"type": "disabled"}})).unwrap();
     assert!(!a.thinks && a.cr.parsing_options.thinking_initial_stage.is_none(), "chat mode: {}", a.prompt);
-    // nothing before it: taken (recipe renders the single turn closed, its reasoning left out)
-    assert!(answer(&cfg, &json!({"model": "m", "messages": [cont], "thinking": {"type": "enabled"}})).is_ok(), "nothing before it");
+    // nothing before it: refused, with or without close_reasoning, the reasoning under either name
+    let mut closing = cont.clone();
+    closing["close_reasoning"] = json!(true);
+    let mut other_name = cont.clone();
+    other_name.as_object_mut().unwrap().remove("reasoning_content");
+    other_name["reasoning"] = json!("The worker stopped.");
+    for lone in [cont.clone(), closing, other_name] {
+        let e = answer(&cfg, &json!({"model": "m", "messages": [lone], "thinking": {"type": "enabled"}})).err();
+        assert_eq!(e.as_deref(), Some("a prefix that continues a reasoning needs a message before it: the template renders no reasoning for the first message"), "{lone}");
+    }
+    // the valid shapes stay taken: a message before it (a system one too), where the reasoning is rendered and continued
+    for before in [user.clone(), json!({"role": "system", "content": "Be brief."})] {
+        let a = answer(&cfg, &json!({"model": "m", "messages": [before, cont], "thinking": {"type": "enabled"}})).unwrap();
+        assert!(a.prompt.ends_with("<｜Assistant｜><think>The worker stopped."), "{}", a.prompt);
+        assert!(matches!(a.cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ReasoningContinuation)));
+    }
+    // nothing before it in chat mode: no reasoning to continue, taken
+    assert!(answer(&cfg, &json!({"model": "m", "messages": [cont], "thinking": {"type": "disabled"}})).is_ok());
+}
+
+/// The refusal of a reasoning prefix as the only message, word for word.
+const LONE_PREFIX: Option<&str> = Some("a prefix that continues a reasoning needs a message before it: the template renders no reasoning for the first message");
+
+/// A reasoning prefix as the only message, with a json_schema response format, is taken: recipe's template inserts a system
+/// message first for it (deepseek-recipe-encoding 0.2.0 dsv41.rs `render_conversation`), so the prefix is rendered second and its
+/// reasoning continued, as recipe's parser expects.
+#[test]
+fn a_lone_reasoning_prefix_with_a_json_schema_is_continued() {
+    let cont = json!({"role": "assistant", "content": "", "reasoning_content": "The worker stopped.", "prefix": true});
+    let schema = json!({"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}});
+    let a = answer(&cfg(), &json!({"model": "m", "messages": [cont], "thinking": {"type": "enabled"}, "response_format": schema})).unwrap();
+    assert!(a.prompt.ends_with("<｜Assistant｜><think>The worker stopped."), "the reasoning continued: {}", a.prompt);
+    assert!(matches!(a.cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ReasoningContinuation)));
+}
+
+/// Content recipe reads as empty leaves the reasoning of a prefix that is the only message not rendered: one empty text part, or a
+/// refusal part only (the chat route takes refusal parts out), is recipe's empty content (its text parts joined with "\n\n"), so
+/// its parser starts in the reasoning that its template dropped: refused (400). Two empty text parts join to a blank line, which is
+/// content: the answer is continued, taken.
+#[test]
+fn a_lone_reasoning_prefix_with_empty_parts_is_refused() {
+    let cont = json!({"role": "assistant", "content": "", "reasoning_content": "The worker stopped.", "prefix": true});
+    let mut wrong = Vec::new();
+    for content in [json!([{"type": "text", "text": ""}]), json!([{"type": "refusal", "refusal": "x"}])] {
+        let mut lone = cont.clone();
+        lone["content"] = content.clone();
+        match answer(&cfg(), &json!({"model": "m", "messages": [lone], "thinking": {"type": "enabled"}})) {
+            Err(e) if Some(e.as_str()) == LONE_PREFIX => {}
+            Err(e) => wrong.push(format!("{content} was refused for another reason: {e}")),
+            Ok(a) => wrong.push(format!("{content} was taken: {}", a.prompt)),
+        }
+    }
+    assert!(wrong.is_empty(), "each is refused as a lone prefix: {wrong:#?}");
+    let mut two = cont.clone();
+    two["content"] = json!([{"type": "text", "text": ""}, {"type": "text", "text": ""}]);
+    let a = answer(&cfg(), &json!({"model": "m", "messages": [two], "thinking": {"type": "enabled"}})).unwrap();
+    assert!(matches!(a.cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ContentContinuation)), "{}", a.prompt);
+}
+
+/// A prefix as the only message in which recipe reads no reasoning still starts in the reasoning (ReasoningStart) that its template
+/// closes at once, so it is refused too: no reasoning at all, or an empty one. `reasoning_content` "" beside a `reasoning` counts as
+/// absent, so that reasoning is kept, and continued where a message comes before it. The stage is also every one-message thinking
+/// request's: a single user message, and a single assistant message that is no prefix, are taken.
+#[test]
+fn a_lone_prefix_with_no_reasoning_is_refused() {
+    let both = json!({"role": "assistant", "content": "", "reasoning_content": "", "reasoning": "The worker stopped.", "prefix": true});
+    let ask = |msgs: Value| answer(&cfg(), &json!({"model": "m", "messages": msgs, "thinking": {"type": "enabled"}}));
+    let mut wrong = Vec::new();
+    for lone in [both.clone(), json!({"role": "assistant", "content": "", "prefix": true}), json!({"role": "assistant", "content": "", "reasoning_content": "", "prefix": true})] {
+        match ask(json!([lone])) {
+            Err(e) if Some(e.as_str()) == LONE_PREFIX => {}
+            Err(e) => wrong.push(format!("{lone} was refused for another reason: {e}")),
+            Ok(a) => wrong.push(format!("{lone} was taken: {}", a.prompt)),
+        }
+    }
+    match ask(json!([{"role": "user", "content": "Check the worker."}, both])) {
+        Ok(a) if a.prompt.ends_with("<｜Assistant｜><think>The worker stopped.") => {}
+        other => wrong.push(format!("after a user message the reasoning is continued: {:?}", other.map(|a| a.prompt))),
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(ask(json!([{"role": "user", "content": "hi"}])).is_ok(), "a lone user message");
+    assert!(ask(json!([{"role": "assistant", "content": "hi"}])).is_ok(), "a lone assistant message that is no prefix");
+}
+
+/// An empty system message before a reasoning prefix is dropped by recipe (convert.rs keeps a system message only when its content
+/// is not empty), so the prefix is rendered first and its reasoning not at all: refused (400), as a prefix that is the only
+/// message is.
+#[test]
+fn a_reasoning_prefix_after_an_empty_system_message_is_refused() {
+    let cont = json!({"role": "assistant", "content": "", "reasoning_content": "The worker stopped.", "prefix": true});
+    let e = answer(&cfg(), &json!({"model": "m", "messages": [{"role": "system", "content": ""}, cont], "thinking": {"type": "enabled"}})).err();
+    assert_eq!(e.as_deref(), LONE_PREFIX);
 }
 
 #[test]
@@ -564,9 +656,11 @@ fn chat_image_count_boundary() {
 }
 
 /// A request as the kit's clients send it (a developer message, a tool with a field the schema does not have, the effort through
-/// chat_template_kwargs, a limit over the cap, a stop string): rendered as the kit's SGLang renders it.
+/// chat_template_kwargs, a limit over the cap, a stop string): rendered as deepseek-recipe 0.2.0 renders it, the standard for the
+/// served prompt. This pins recipe's rendering, not the kit's SGLang's nor DeepSeek's reference encoding.py's: recipe writes
+/// a tool's schema fields only, with an empty description where the tool has none, where encoding.py writes the tool as given.
 #[test]
-fn chat_renders_like_the_kit() {
+fn chat_renders_as_deepseek_recipe_does() {
     let req: Value = serde_json::from_str(
         r#"{"model": "m", "messages": [{"role": "developer", "content": "be brief"}, {"role": "user", "content": [{"type": "text", "text": "hi"}]}],
             "tools": [{"type": "function", "function": {"parameters": {"type": "object"}, "name": "f", "extra": 1}}],

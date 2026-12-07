@@ -34,20 +34,6 @@ pub trait ProtocolResponse:
     fn sse_done_data() -> Option<String> {
         None
     }
-
-    /// Return whether a tool call's accumulated arguments could not be read
-    /// (the response then carries a substitute). The default implementation
-    /// returns `false`, for protocols that pass the arguments on as text.
-    fn unreadable_tool_input(&self) -> bool {
-        false
-    }
-
-    /// Return whether a tool call other than the response's last block could
-    /// not be read: a call the length limit cut can only be the last one. The
-    /// default implementation returns `false`.
-    fn unreadable_tool_input_before_last(&self) -> bool {
-        false
-    }
 }
 
 /// Accumulate an incremental update into an existing value.

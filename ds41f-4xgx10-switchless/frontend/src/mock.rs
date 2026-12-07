@@ -59,6 +59,8 @@ pub enum Seen {
     Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, ids: Vec<u32>, images: bool, flags: u32, seed: u64, top_p_milli: u32, temperature_milli: u32 },
     /// the image part of a SUBMIT that had one, byte for byte, and whether it was pixels (FLAG_PIXELS) or rows
     Images { pixels: bool, part: Vec<u8> },
+    /// a CANCEL, and the request it named
+    Cancel(u64),
 }
 
 fn note(cfg: &MockConfig, what: Seen) {
@@ -190,6 +192,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
                 });
             }
             Frame::Cancel { req_id } => {
+                note(&cfg, Seen::Cancel(req_id));
                 if let Some(f) = cancels.lock().unwrap().get(&req_id) {
                     f.store(true, Ordering::Relaxed);
                 }
@@ -501,8 +504,21 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
         let id = if i < pre.len() { pre[i] } else { body[(i - pre.len()) % body.len()] };
         i += 1;
         generated.push(id);
-        let logprobs = (s.flags & FLAG_LOGPROBS != 0).then(|| vec![0.0f32]);
-        let _ = tx.send(Frame::Tokens(Tokens { req_id: s.req_id, ids: vec![id], logprobs, top: None }).encode());
+        // LOGPROBS: -0.5 for every id; its alternatives the id itself, then the ids of the alphabet, each 1 less likely. From 4 on the last
+        // place is empty, as the engine leaves one it has no candidate for (id -1 at -infinity: sample.cu)
+        let logprobs = (s.flags & FLAG_LOGPROBS != 0).then(|| vec![-0.5f32]);
+        let n_top = if logprobs.is_some() { s.n_top_logprobs as usize } else { 0 };
+        let alt = if n_top > 1 { cfg.tok.encode("abcdefghijklmnopqrstuvwxyz") } else { Vec::new() };
+        let top = (n_top > 0).then(|| {
+            (0..n_top)
+                .map(|k| match k {
+                    0 => (id, -0.5),
+                    k if k + 1 == n_top && n_top >= 4 => (u32::MAX, f32::NEG_INFINITY),
+                    k => alt.get(k - 1).map_or((u32::MAX, f32::NEG_INFINITY), |&a| (a, -0.5 - k as f32)),
+                })
+                .collect()
+        });
+        let _ = tx.send(Frame::Tokens(Tokens { req_id: s.req_id, ids: vec![id], logprobs, top }).encode());
         if s.stop_ids.contains(&id) {
             break DoneReason::Stop;
         }

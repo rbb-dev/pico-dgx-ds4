@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bytes of shared text below which a match is not worth a session (a BOS and a few tokens).
 const MIN_SHARED: usize = 64;
@@ -194,6 +194,8 @@ pub struct Plan {
     /// at least (`SessionTable::pick`).
     pub matched: u64,
     pub shared: usize,
+    /// For the log: how long the plan held the table's lock, all its turns together (`plan_shared`; zero from `SessionTable::plan`).
+    pub lock_held: Duration,
 }
 
 impl Plan {
@@ -332,6 +334,13 @@ fn unix_now() -> u64 {
 /// Layout `DSFT0005`: each session has its cuts, keys, epoch and history size, and no text and no ids (`write_session`); its hashes
 /// are over the marked stream (`scan`). A file of any earlier layout is refused: its hashes are over text alone.
 const TABLE_MAGIC: &[u8; 8] = b"DSFT0005";
+
+/// The magic of a table an earlier build saved under an older layout (`DSFT0001` up to the one before `TABLE_MAGIC`), for the log:
+/// such a file is refused as any other is, but named as an earlier layout of this table, not a damaged or foreign file.
+fn older_layout(f: &[u8]) -> Option<&str> {
+    let m = f.get(..8)?;
+    (m[..7] == TABLE_MAGIC[..7] && (b'1'..TABLE_MAGIC[7]).contains(&m[7])).then(|| std::str::from_utf8(m).ok()).flatten()
+}
 const TABLE_FLAG_ABLIT: u64 = 1;
 /// The session's record ends with its images: u64 count, then (at, rows, hash) as three u64 each.
 const TABLE_FLAG_IMAGES: u64 = 2;
@@ -818,8 +827,9 @@ fn plan_shared_with(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokeni
     let p = Prompt::new(prompt, ablit, images);
     let (mut only, mut tries) = (None, 0);
     let mut tokenised: Option<(usize, Vec<u32>)> = None;
+    let mut held = Duration::ZERO;
     for _ in 0..4 {
-        let found = table.lock().unwrap().pick(&p, only);
+        let found = locked(table, &mut held, |t| t.pick(&p, only));
         let from = found.best.map_or(Cut::START, |b| b.cut);
         if tokenised.as_ref().is_none_or(|(at, _)| *at != from.bytes) {
             tokenised = Some((from.bytes, p.ids_after(from.bytes, tok, threads)));
@@ -831,13 +841,30 @@ fn plan_shared_with(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokeni
             continue;
         }
         between();
-        let mut t = table.lock().unwrap();
-        if t.pick(&p, only) == found {
-            let suffix = tokenised.take().map(|t| t.1).unwrap_or_default();
-            return t.commit(&found, &p, suffix, f);
+        let done = locked(table, &mut held, |t| {
+            (t.pick(&p, only) == found).then(|| {
+                let suffix = tokenised.take().map(|t| t.1).unwrap_or_default();
+                t.commit(&found, &p, suffix, f)
+            })
+        });
+        if let Some((mut plan, released)) = done {
+            plan.lock_held = held;
+            return (plan, released);
         }
     }
-    table.lock().unwrap().plan_locked(&p, tok, threads)
+    let (mut plan, released) = locked(table, &mut held, |t| t.plan_locked(&p, tok, threads));
+    plan.lock_held = held;
+    (plan, released)
+}
+
+/// `f` on the table under its lock, the time the lock was held (from the moment it was taken, not counting the wait for it) added to
+/// `held`: two clock reads a turn.
+fn locked<R>(table: &Mutex<SessionTable>, held: &mut Duration, f: impl FnOnce(&mut SessionTable) -> R) -> R {
+    let mut t = table.lock().unwrap();
+    let t0 = std::time::Instant::now();
+    let r = f(&mut t);
+    *held += t0.elapsed();
+    r
 }
 
 impl SessionTable {
@@ -920,6 +947,9 @@ impl SessionTable {
         }
         let mut f = Vec::new();
         file.read_to_end(&mut f).map_err(|e| e.to_string())?;
+        if let Some(m) = older_layout(&f) {
+            return Err(format!("an older table layout ({m}): not loaded; this build starts clean"));
+        }
         if f.len() < 56 || f[..8] != TABLE_MAGIC[..] {
             return Err("not a saved table".into());
         }
@@ -1028,7 +1058,7 @@ impl SessionTable {
             self.pin(session_id, base_session_id);
         }
         let released = self.evict(session_id);
-        let plan = Plan { session_id, base_session_id, from, epoch, state, suffix, matched: found.top.map_or(0, |t| t.0), shared: found.top.map_or(0, |t| t.1) };
+        let plan = Plan { session_id, base_session_id, from, epoch, state, suffix, matched: found.top.map_or(0, |t| t.0), shared: found.top.map_or(0, |t| t.1), lock_held: Duration::ZERO };
         (plan, released)
     }
 
@@ -2222,8 +2252,17 @@ mod tests {
             bytes[..8].copy_from_slice(magic);
             write_table(&path, &bytes).unwrap();
             let mut a = SessionTable::new(8, 1 << 20);
-            assert_eq!(a.load(&path, 3600), Err("not a saved table".to_string()), "{}", String::from_utf8_lossy(magic));
+            let m = String::from_utf8_lossy(magic);
+            assert_eq!(a.load(&path, 3600), Err(format!("an older table layout ({m}): not loaded; this build starts clean")), "{m}");
             assert_eq!(a.len(), 0, "the table starts empty");
+        }
+        // a file that is not such a table, or of a layout this build does not know, is "not a saved table"
+        for magic in [b"DSFT0006", b"DSFT000A", b"XSFT0004", b"DSFT0000"] {
+            bytes[..8].copy_from_slice(magic);
+            write_table(&path, &bytes).unwrap();
+            let mut a = SessionTable::new(8, 1 << 20);
+            assert_eq!(a.load(&path, 3600), Err("not a saved table".to_string()), "{}", String::from_utf8_lossy(magic));
+            assert_eq!(a.len(), 0);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2364,9 +2403,10 @@ mod tests {
 
     /// The model spelled a special token's text in characters: the engine holds those ids, the cut after them counts them,
     /// and the next request's prompt keeps them. recipe renders that answer as plain text, so the next prompt's ids are exactly
-    /// `encode_ids` of the prompt with its ranges: the model's characters are what the text encodes to.
+    /// `encode_ids` of the prompt with its ranges: the model's characters are what the text encodes to (no merges here, so the
+    /// model's one-byte ids are also the text's own; the twin below has merges).
     #[test]
-    fn the_models_own_ids_are_kept_where_the_text_tokenised_again_would_differ() {
+    fn the_models_spelling_of_a_template_token_stays_its_characters() {
         let tok = syn();
         let mut rig = Rig::new(&tok, 5, false, 3);
         let p1 = turn(SYS, "hello");
@@ -2383,6 +2423,34 @@ mod tests {
         assert_eq!(tok.decode(&second.built), p2.text);
         assert_eq!(second.built, tok.encode_ids(&p2.text, &p2.ranges).unwrap(), "the prompt's ids: the quote is its characters");
         assert_eq!(&second.built[..first.built.len() + gen.len() - 1], &[&first.built[..], &gen[..gen.len() - 1]].concat()[..]);
+    }
+
+    /// The model wrote "the" as t, h, e, which the tokenizer's merges would make one id: the engine holds the model's three ids, the
+    /// next turn's cut counts them, and the next prompt keeps them; the same text tokenised again holds the merged id there instead.
+    /// It checks its premise and fails if the next prompt is tokenised again.
+    #[test]
+    fn the_models_own_ids_are_kept_where_the_text_tokenised_again_would_differ() {
+        let tok = crate::tokenizer::synthetic::tokenizer_with_merges(&[("t", "h"), ("th", "e")]);
+        let the = tok.encode("the");
+        assert_eq!(the.len(), 1, "the premise: the text \"the\" is one merged id: {the:?}");
+        let mut rig = Rig::new(&tok, 5, false, 3);
+        let p1 = turn(SYS, "hello");
+        let mut gen: Vec<u32> = "the".bytes().map(synthetic_byte).collect();
+        gen.push(1);
+        let first = rig.turn(&p1, false, &[], &gen);
+        let mut p2 = marked(&tok, &p1);
+        p2.push_plain("the");
+        p2.push_special("<｜end▁of▁sentence｜>");
+        push_turn(&mut p2, "next");
+        let second = rig.turn_r(&p2, false, &[], &[1]);
+        assert!(second.prefix);
+        let n = first.built.len();
+        assert_eq!(second.plan.from.ids as usize, n + 3, "the cut counts the model's three ids");
+        assert_eq!(&second.built[..n + 3], &[&first.built[..], &gen[..3]].concat()[..], "the model's t, h, e are kept");
+        let again = tok.encode_ids(&p2.text, &p2.ranges).unwrap();
+        assert_eq!(&again[..n + 1], &[&first.built[..], &the[..]].concat()[..], "tokenised again, \"the\" is the merged id");
+        assert_ne!(second.built, again, "the model's spelling stays: the prompt is not the text tokenised again");
+        assert_eq!(tok.decode(&second.built), p2.text);
     }
 
     /// The id of the one-byte token for `b` in the synthetic tokenizer (no merges: a text's plain ids are its bytes').
@@ -2420,6 +2488,37 @@ mod tests {
         assert!(second.plan.from.bytes <= at, "the cut is at or before the model's token: {} > {at}", second.plan.from.bytes);
         assert!(second.plan.from.ids as usize <= first.built.len() + 3);
         assert_eq!(second.built, tok.encode_ids(&p2.text, &p2.ranges).unwrap(), "the quote is its characters");
+    }
+
+    /// A session's cuts come from its special ranges' edges alone: a user message that quotes a template token's spelling in plain
+    /// text (its characters, no range) gives no cut at the quote, where the synthetic tokenizer (one id a byte) would allow one. Its
+    /// cuts are exactly the prompt's range edges and the reply's EOS start (the reply's last id is not in the engine's history).
+    /// It fails if scan's edges are taken from added_spans.
+    #[test]
+    fn a_sessions_cuts_are_its_range_edges_and_never_a_quoted_spelling() {
+        let tok = syn();
+        let mut r = Rendered::default();
+        r.push_special("<｜begin▁of▁sentence｜>");
+        r.push_special("<｜System｜>");
+        r.push_plain("You are brief.");
+        let quoted = "say \"</think>\" and \"<｜User｜>\" now";
+        push_turn(&mut r, quoted);
+        let q0 = r.text.find(quoted).unwrap();
+        let quote = q0..q0 + quoted.len();
+        assert!(tok.added_spans(&r.text).len() > r.ranges.len(), "the premise: the text alone spells more tokens than its ranges");
+        let mut want: Vec<usize> = r.ranges.iter().flat_map(|x| [x.start, x.end]).filter(|&p| p > 0).collect();
+        want.dedup();
+        let got: Vec<usize> = scan(&r.text, &r.ranges, &Resume::start(), 0).0.iter().map(|e| e.bytes).collect();
+        assert_eq!(got, want, "the prompt's edges are its ranges' edges");
+        let mut reply: Vec<u32> = "Fine.".bytes().map(synthetic_byte).collect();
+        reply.push(1);
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (plan, _) = t.plan_images(&r, &tok, 1, false, &[]);
+        finish_plan_r(&mut t, &tok, &plan, &r, &reply, &[]);
+        let cuts: Vec<usize> = t.sessions[&plan.session_id].cuts.iter().map(|c| c.bytes).collect();
+        want.push(r.text.len() + "Fine.".len());
+        assert_eq!(cuts, want, "the session's cuts: the range edges and the reply's EOS start");
+        assert!(cuts.iter().all(|c| *c <= quote.start || *c >= quote.end), "a cut inside the quote: {cuts:?}, quote {quote:?}");
     }
 
     /// One user message whose text spells a whole conversation renders to the same bytes as that conversation, and is not it: the
@@ -2505,7 +2604,7 @@ mod tests {
 
     #[test]
     fn the_log_line_for_a_session_that_shares_too_little_names_it() {
-        let p = Plan { session_id: 7, base_session_id: 0, from: Cut::START, epoch: 0, state: Resume::start(), suffix: Vec::new(), matched: 5, shared: 30 };
+        let p = Plan { session_id: 7, base_session_id: 0, from: Cut::START, epoch: 0, state: Resume::start(), suffix: Vec::new(), matched: 5, shared: 30, lock_held: Duration::ZERO };
         assert_eq!(p.describe(100), "session 7, new: the best match, session 5, shares 30 bytes (under 64)");
     }
 
@@ -2915,6 +3014,26 @@ mod tests {
         assert_eq!(first.base_session_id, a.session_id, "the first was chosen again and forks it");
         assert_ne!(first.session_id, a.session_id);
         assert!(calls >= 2, "the commit was tried again: {calls}");
+    }
+
+    /// The plan says how long it held the table's lock (the request's log line): the time under the lock only, so a wait
+    /// of 50 ms between its choice and its commit, outside the lock, is not in it.
+    #[test]
+    fn a_plan_counts_only_the_time_it_held_the_tables_lock() {
+        let tok = syn();
+        let table = Mutex::new(SessionTable::new(64, 1 << 24));
+        let p1 = turn(SYS, "hello");
+        serve(&mut table.lock().unwrap(), &tok, &p1, &reply(&tok, "Hi."), false);
+        let next = marked(&tok, &turn(&format!("{p1}Hi.<｜end▁of▁sentence｜>"), "next"));
+        let mut calls = 0;
+        let (plan, _) = plan_shared_with(&table, &next, &tok, 1, false, &[], &mut || {
+            calls += 1;
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        assert_eq!(calls, 1);
+        assert!(plan.from.ids > 0, "the plan continues the session");
+        assert!(plan.lock_held > Duration::ZERO && plan.lock_held < Duration::from_millis(50), "{:?}", plan.lock_held);
+        assert_eq!(table.lock().unwrap().plan(&next, &tok, 1, false).0.lock_held, Duration::ZERO, "a plan made under a lock already held says nothing");
     }
 
     // ---------------------------------------------------------------- the table file

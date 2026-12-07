@@ -180,7 +180,8 @@ impl ChunkGenerator for MessagesChunkGenerator {
                     &mut events,
                 );
             }
-            OutputChunk::ToolCallArgumentsDelta { arguments } => {
+            OutputChunk::ToolCallArgumentsDelta { arguments }
+            | OutputChunk::ToolCallArgumentsEnd { arguments } => {
                 if self.active == Some(MessagesContentBlockKind::ToolUse) {
                     events.push(self.delta(MessagesContentBlockDelta::InputJsonDelta {
                         partial_json: arguments,

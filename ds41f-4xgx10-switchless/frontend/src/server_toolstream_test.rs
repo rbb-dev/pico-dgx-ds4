@@ -22,12 +22,12 @@ impl Drop for Rig {
     }
 }
 
-async fn rig(tag: &str, encoding: Encoding) -> Rig {
-    rig_with(tag, encoding, false).await
+async fn rig(tag: &str) -> Rig {
+    rig_with(tag, false).await
 }
 
 /// `guard`: the repetition guard is on, as in a served front-end.
-async fn rig_with(tag: &str, encoding: Encoding, guard: bool) -> Rig {
+async fn rig_with(tag: &str, guard: bool) -> Rig {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
     let path = std::env::temp_dir().join(format!("dsfront-toolstream-{}-{tag}.sock", std::process::id()));
     let cfg = MockConfig {
@@ -43,7 +43,6 @@ async fn rig_with(tag: &str, encoding: Encoding, guard: bool) -> Rig {
     let engine = EngineClient::start_with(path.clone(), true);
     assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some(), "the front-end did not connect to the mock engine");
     let mut c = super::tests::cfg();
-    c.encoding = encoding;
     if guard {
         c.loop_guard = Some(Default::default());
     }
@@ -157,7 +156,7 @@ fn assemble(entries: &[Value]) -> Vec<(String, String, Option<String>, String, u
 /// answer carries, the finish is tool_calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_call_is_named_first_and_its_fragments_join() {
-    let r = rig("one", Encoding::V41).await;
+    let r = rig("one").await;
     let user = user_for(&[("write", json!({"path": "/tmp/a", "content": long_value()}))]);
     let chunks = streamed(r.addr, &user, false, None).await;
     let (entries, finish) = tool_entries(&chunks);
@@ -178,7 +177,7 @@ async fn one_call_is_named_first_and_its_fragments_join() {
 /// T5 on the wire: two calls, indexes 0 and 1, two ids, each id on its call's first entry only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_calls_have_distinct_stable_ids() {
-    let r = rig("two", Encoding::V41).await;
+    let r = rig("two").await;
     let user = user_for(&[("write", json!({"path": "a", "content": long_value()})), ("write", json!({"path": "b", "n": 2}))]);
     let (entries, finish) = tool_entries(&streamed(r.addr, &user, false, None).await);
     assert_eq!(finish.as_deref(), Some("tool_calls"));
@@ -196,7 +195,7 @@ async fn two_calls_have_distinct_stable_ids() {
 /// T6 on the wire: under 1017 the name and namespace of a streamed call are those of the whole call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_namespaced_name_comes_as_the_model_wrote_it() {
-    let r = rig("ns", Encoding::V41_1017).await;
+    let r = rig("ns").await;
     let user = user_for(&[("web::search", json!({"q": "streams"}))]);
     let (entries, _) = tool_entries(&streamed(r.addr, &user, true, None).await);
     let calls = assemble(&entries);
@@ -214,7 +213,7 @@ async fn a_namespaced_name_comes_as_the_model_wrote_it() {
 /// arguments as cut (not closed into JSON), and the finish reason is length, as OpenAI and Anthropic answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_cut_by_the_length_limit_ends_with_length() {
-    let r = rig("cut", Encoding::V41).await;
+    let r = rig("cut").await;
     let user = user_for(&[("write", json!({"path": "/tmp/a", "content": long_value()}))]);
     let full = whole(r.addr, &user, false, None).await["usage"]["completion_tokens"].as_u64().unwrap() as u32;
     let chunks = streamed(r.addr, &user, false, Some(full / 2)).await;
@@ -231,7 +230,7 @@ async fn a_call_cut_by_the_length_limit_ends_with_length() {
 /// golden of whole replies (ids replaced; the answers' own ids and times are random). Each call carries recipe's `index`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whole_replies_are_unchanged() {
-    let r = rig("golden", Encoding::V41).await;
+    let r = rig("golden").await;
     let cases: Vec<Vec<(&str, Value)>> = vec![
         vec![("write", json!({"path": "a.txt", "n": 3}))],
         vec![("write", json!({}))],
@@ -299,7 +298,7 @@ fn incomplete_call(chunks: &[Value]) {
 async fn a_call_naming_a_parameter_twice_comes_as_written() {
     // OpenAI's chat API gives a call's arguments as the model wrote them, for the client to validate; this route's own
     // grammar (which ended such a call with length) is gone with its parser
-    let r = rig("bad", Encoding::V41).await;
+    let r = rig("bad").await;
     let (entries, finish) = tool_entries(&streamed(r.addr, &raw_call("path", "second"), false, None).await);
     assert_eq!(finish.as_deref(), Some("tool_calls"));
     assert_eq!(assemble(&entries)[0].3, "{\"path\": \"a.txt\", \"path\": \"second\"}");
@@ -309,7 +308,7 @@ async fn a_call_naming_a_parameter_twice_comes_as_written() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_string_inside_a_call_leaves_the_call() {
     // stop strings apply to the answer's text only, as deepseek-recipe matches them: a call's value is not cut by one
-    let r = rig("stop", Encoding::V41).await;
+    let r = rig("stop").await;
     let chunks = streamed_extra(r.addr, &raw_call("content", "first half STOPHERE second half"), json!({"stop": ["STOPHERE"]})).await;
     let (entries, finish) = tool_entries(&chunks);
     assert_eq!(finish.as_deref(), Some("tool_calls"));
@@ -319,7 +318,7 @@ async fn a_stop_string_inside_a_call_leaves_the_call() {
 /// (c) The repetition guard firing inside a call's value (eight identical lines).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_loop_guard_inside_a_call_ends_with_length() {
-    let r = rig_with("loop", Encoding::V41, true).await;
+    let r = rig_with("loop", true).await;
     let value = "this line repeats itself\n".repeat(60);
     incomplete_call(&streamed(r.addr, &raw_call("content", &value), false, None).await);
 }
@@ -327,7 +326,7 @@ async fn the_loop_guard_inside_a_call_ends_with_length() {
 /// (d) A complete call followed by EOS is still "tool_calls", by the mock's own script and by hand.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_complete_call_still_ends_with_tool_calls() {
-    let r = rig("done", Encoding::V41).await;
+    let r = rig("done").await;
     for user in [raw_call("content", "all of it"), user_for(&[("write", json!({"path": "a", "content": "all of it"}))])] {
         let (entries, finish) = tool_entries(&streamed(r.addr, &user, false, None).await);
         assert_eq!(finish.as_deref(), Some("tool_calls"));

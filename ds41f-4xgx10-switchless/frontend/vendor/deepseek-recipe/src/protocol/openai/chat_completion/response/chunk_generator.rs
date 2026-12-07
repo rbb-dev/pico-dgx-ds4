@@ -178,7 +178,8 @@ impl ChunkGenerator for ChatCompletionChunkGenerator {
                 };
                 self.new_chunk(delta, None, None, None)
             }
-            OutputChunk::ToolCallArgumentsDelta { arguments } => {
+            OutputChunk::ToolCallArgumentsDelta { arguments }
+            | OutputChunk::ToolCallArgumentsEnd { arguments } => {
                 // Arguments without a preceding tool call have no index.
                 let Some(index) = self.next_tool_call_index.checked_sub(1) else {
                     return Vec::new();

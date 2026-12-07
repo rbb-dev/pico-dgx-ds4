@@ -173,8 +173,7 @@ mod tests {
         // a third clip does not fit while the two are in flight: 429 with the frames named
         let mut c = prepared(images.len());
         let refusal = hold_image_rows(&cfg, &budget, &mut c).unwrap_err();
-        assert_eq!(refusal.status(), 429);
-        assert_eq!(refusal.headers()["retry-after"], "5");
+        assert!(refusal.contains("9 images and video frames may take up to 9900"), "{refusal}");
         drop(a);
         assert!(hold_image_rows(&cfg, &budget, &mut c).is_ok());
     }

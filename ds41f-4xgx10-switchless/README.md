@@ -18,8 +18,8 @@ Production served that variant until 2026-10-18, and its served model name, `dee
 reflects it. Since 2026-10-18 11:56 production serves
 [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) at `1bae0e10`, deepseek-ai's
 update with the same architecture, config, tokenizer and tensors and new values in every shard, the Engram tables
-included. Its rank files and Engram shards are cut with the same tools, and dsfront follows its chat encoding with
-`--encoding 1017` ([engine § The front-end against its references](docs/engine.md#the-front-end-against-its-references-2026-10-11)).
+included. Its rank files and Engram shards are cut with the same tools, and dsfront renders its chat format through DeepSeek's
+deepseek-recipe on every route, with no option.
 The served name is unchanged.
 Since 2026-10-13 the figures to publish are measured on deepseek-ai's official checkpoint,
 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) at `fb2764a5`: "Where it stands"
@@ -235,40 +235,32 @@ stop keeps the sessions on each box's disk for the next start of the same build 
 them). A job through ring.sh or run4.sh borrows the ring once the service has had no request for
 `DSGB10_YIELD_IDLE_S` (600 s); a request stops it (exit 76) unless it has `PREEMPT=0` ([operations.md](docs/operations.md)).
 
-**7. Use it.** dsfront serves OpenAI's chat completions (`POST /v1/chat/completions`, streamed with
-`"stream": true`, `tools` answered by `tool_calls`), `GET /v1/models` and `GET /health`, under the name
-`--model-name` gives (`deepseek-v4.1-flash-uncensored` by default) and under that name with `-ablit` added, which runs the
-request on the abliterated weights path (`--no-ablit-alias` serves the plain name only); any other `model` runs on the plain
-weights path. The response's `model` is the served name the request asked for.
-A streamed tool call is named in its first chunk and its arguments follow in fragments as they are written; a call cut
-off before its end marker (by the length limit, a stop string, the repetition guard or a malformed call) comes with its
-arguments closed as JSON, and the reply ends with `finish_reason` `length`, never `tool_calls`.
-Thinking is off unless asked for: by a request (a top-level `"reasoning_effort"`, `"reasoning":
-{"effort": ...}` or `{"enabled": true}`, `"chat_template_kwargs": {"thinking": true}`, or the request's
-own switch `"thinking": {"type": "enabled"}` / `true`), or for every request that does not say by
-starting dsfront with `--thinking` (`--no-thinking` spells out the default). Every explicit off-switch
-wins over everything else in the request: `"thinking": {"type": "disabled"}` or `false`,
-`chat_template_kwargs` `{"thinking": false}` or `{"enable_thinking": false}`, `"reasoning": {"enabled":
-false}`, or the effort `none` in any effort field. `"thinking": {"type": "auto"}` leaves it to the other
-fields and the server default. Allowed effort names are
-`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, and `max` (case does not matter), or a
-number: an integer from 1 to 100 as it is, a fraction in [0, 1] times 100, also as a string (`"40"`).
-Anything else returns HTTP 400 with that list. The names stand for the model's numeric effort hints:
-`minimal` 1, `low` 50, `medium` the server's default effort (`--effort`, 75), `high` and `xhigh` 75,
-`ultra` 95, `max` 100. The names this server took before the validation (`low`, `medium`, `high`,
-`xhigh`, `max`) keep the values they had, so existing clients get the same prompt. The hints guide how
-thoroughly the model reasons, rather than imposing a reasoning-token limit. Reasoning comes back in
-`reasoning_content`. How much is taken from `chat_template_kwargs`' `reasoning_effort` when it is
-there, else the top-level one, else `reasoning`'s; an effort inside `chat_template_kwargs` alone does
-not switch thinking on. A request that sends only fields and values the server took before these
-changes is answered as before (same mode, same effort), with one exception: a request that carried both
-an on-switch and an off-switch now always gets the off-switch. Sampling defaults to
-temperature 1.0 and top-p 0.95 (0 is greedy; `top_k` and `seed` are taken), `max_tokens` to its cap,
-32,768. With no session id, a request that extends an earlier one's messages resumes from its state;
-`usage.prompt_tokens_details.cached_tokens` counts the prompt tokens reused. For pi (0.84.3 here), put
+**7. Use it.** dsfront serves OpenAI's chat completions (`POST /v1/chat/completions`) and Responses
+(`POST /v1/responses`), Anthropic's Messages (`POST /v1/messages`, with `/v1/messages/count_tokens`), `GET /v1/models` and
+`GET /health`, under the name `--model-name` gives (`deepseek-v4.1-flash-1017` by default) and under that name with `-ablit`
+added, which runs the request on the abliterated weights path (`--no-ablit-alias` serves the plain name only). All three
+routes render the prompt and read the reply with DeepSeek's own
+[deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0, vendored with the fixes listed in
+`frontend/vendor/deepseek-recipe/PATCHES.md`; so a request means what it means on DeepSeek's API, and text a client sends
+that spells a template token (`</think>`, `<｜User｜>`) stays text.
+Thinking is on when a request does not say (`--no-thinking` turns that default off). Every explicit off-switch wins:
+`"thinking": {"type": "disabled"}` or `false`, `chat_template_kwargs` `{"thinking": false}` or `{"enable_thinking": false}`,
+`"reasoning": {"enabled": false}`, or the effort `none` in any effort field. Effort is DeepSeek's three levels: `low`
+(also `minimal` and the numbers 1 to 62), `high` (also `medium`, `xhigh` and 63 to 87) and `max` (also `ultra` and 88 to 100); a number
+may be an integer from 1 to 100 or a fraction in [0, 1]; anything else is a 400 naming the allowed values. A request that names
+no effort gets deepseek-recipe's default (`high`). Reasoning comes back in `reasoning_content` (chat), as thinking blocks
+(Messages) or as reasoning items (Responses).
+Tool calls stream as they are written. A call the length limit cuts is sent as it was cut, its arguments incomplete, and the
+reply ends `length` / `max_tokens` / incomplete, as OpenAI's and Anthropic's APIs do. A call the model writes so that it
+cannot be read is an error on Messages and Responses (500 whole, an error event streamed), never input `{}`; chat completions
+send its arguments as written, which do not parse. A prompt longer than the window is a 400 that says, in Anthropic's words,
+"prompt is too long: N tokens > M maximum" (Claude Code compacts on it). Sampling defaults to temperature 1.0 and top-p 0.95
+(`--temperature`, `--top-p`; top-p 0 is greedy on the OpenAI routes), `max_tokens` to its cap, `--max-tokens` (1,048,576).
+With no session id, a request that extends an earlier one's messages resumes from its state;
+`usage.prompt_tokens_details.cached_tokens` (`cache_read_input_tokens` on Messages) counts the prompt tokens reused. For pi (0.84.3 here), put
 [bench/piturn/models.json](bench/piturn/models.json)'s `dsgb10` provider in `~/.pi/agent/models.json`
 with the service's `baseUrl` and the served name as its model's `id`, then run
-`DSGB10_DEV_KEY=$(cat ~/api-key) pi --provider dsgb10 --model deepseek-v4.1-flash`.
+`DSGB10_DEV_KEY=$(cat ~/api-key) pi --provider dsgb10 --model deepseek-v4.1-flash-1017`.
 
 **8. Check a build:**
 

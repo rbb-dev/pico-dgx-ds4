@@ -92,7 +92,8 @@ struct DoneHeader {              // 56 bytes
   reproducible on its own (one RNG stream per request). Greedy (`temperature == 0`) ignores the rest.
 - With `LOGPROBS`, `TOKENS` carries the log-probability of each sampled id under the distribution it
   was sampled from (after temperature, before top-k/top-p), and, if `n_top_logprobs > 0`, the top
-  ids of that distribution. The mock engine sends zeros.
+  ids of that distribution (a place with no candidate is id -1 at -infinity). The mock engine sends -0.5 for
+  every id, and made-up alternatives.
 
 ## Sessions and exact prefix reuse
 

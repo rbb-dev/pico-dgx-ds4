@@ -17,10 +17,6 @@ fn usage() -> ! {
                                 the plain path)
       --no-ablit-alias          serve NAME only
       --max-tokens N            default and cap for max_tokens: 1048576
-      --effort N                reasoning effort budget when a request names none: 75
-      --encoding E              the chat encoding: 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the
-                                reasoning kept across a turn's tool calls; the default) or v4.1
-                                (DeepSeek-V4.1-Flash's encoding.py)
       --thinking                thinking on when a request does not say (the default)
       --no-thinking             thinking off when a request does not say (the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -109,7 +105,7 @@ fn parse_opt<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T
     }
 }
 
-/// The `--encoding` option, else `default` (serve: the served one; enccheck: v4.1, the encoding its case files without a flag are made with).
+/// enccheck's `--encoding` option, else `default` (v4.1, the encoding its case files without a flag are made with).
 fn encoding_opt(args: &[String], default: dsfront::encoding::Encoding) -> dsfront::encoding::Encoding {
     opt(args, "--encoding").map_or(default, |v| {
         dsfront::encoding::Encoding::parse(&v).unwrap_or_else(|e| {
@@ -123,8 +119,24 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime")
 }
 
+/// Options `serve` took once and reads no more: every route renders through deepseek-recipe, which applies its own effort rules
+/// and renders the served checkpoint's format. Given, the option and its value are left unread, with one warning line at the start,
+/// so a pico.env that still passes them starts the front end.
+const RETIRED_SERVE_OPTIONS: [(&str, &str); 2] = [
+    ("--effort", "--effort is no longer used: a request with no effort gets deepseek-recipe's default (75)"),
+    ("--encoding", "--encoding is no longer used: deepseek-recipe renders V4.1-1017"),
+];
+
+/// The warning line of each retired option `args` gives, in the table's order.
+fn retired_option_warnings(args: &[String]) -> Vec<&'static str> {
+    RETIRED_SERVE_OPTIONS.iter().filter(|(o, _)| args.iter().any(|a| a == o)).map(|(_, w)| *w).collect()
+}
+
 fn serve(args: &[String]) {
     use dsfront::server::{router, App, ServerConfig};
+    for w in retired_option_warnings(args) {
+        eprintln!("warning: {w}");
+    }
     let mut listen: Vec<std::net::SocketAddr> = opts(args, "--listen")
         .iter()
         .map(|v| {
@@ -171,8 +183,6 @@ fn serve(args: &[String]) {
         ablit_alias: !args.iter().any(|a| a == "--no-ablit-alias"),
         api_key,
         max_tokens_cap: parse_opt(args, "--max-tokens", dsfront::served::MAX_TOKENS),
-        default_effort: parse_opt(args, "--effort", dsfront::served::EFFORT).clamp(1, 100),
-        encoding: encoding_opt(args, dsfront::served::ENCODING),
         default_thinking: dsfront::served::default_thinking(args),
         default_temperature: parse_opt(args, "--temperature", dsfront::served::TEMPERATURE),
         default_top_p: parse_opt(args, "--top-p", dsfront::served::TOP_P),
@@ -669,7 +679,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{encoding_opt, opt, parse_opt};
+    use super::{encoding_opt, opt, opts, parse_opt, retired_option_warnings};
     use dsfront::served;
 
     fn args(s: &str) -> Vec<String> {
@@ -683,17 +693,35 @@ mod tests {
         let a = args("dsfront serve");
         assert_eq!(opt(&a, "--model-name").unwrap_or_else(|| served::MODEL_NAME.into()), "deepseek-v4.1-flash-1017");
         assert_eq!(parse_opt(&a, "--max-tokens", served::MAX_TOKENS), 1_048_576u32);
-        assert_eq!(parse_opt(&a, "--effort", served::EFFORT), 75i64);
         assert_eq!(parse_opt(&a, "--temperature", served::TEMPERATURE), 1.0f32);
         assert_eq!(parse_opt(&a, "--top-p", served::TOP_P), 0.95f32);
         assert_eq!(parse_opt(&a, "--front-mib", served::FRONT_MIB), 840usize);
-        assert_eq!(encoding_opt(&a, served::ENCODING), dsfront::encoding::Encoding::parse("1017").unwrap());
         assert!(served::default_thinking(&a));
-        let b = args("dsfront serve --max-tokens 32768 --effort 50 --encoding v4.1 --no-thinking");
+        let b = args("dsfront serve --max-tokens 32768 --no-thinking");
         assert_eq!(parse_opt(&b, "--max-tokens", served::MAX_TOKENS), 32768u32);
-        assert_eq!(parse_opt(&b, "--effort", served::EFFORT), 50i64);
-        assert_eq!(encoding_opt(&b, served::ENCODING), dsfront::encoding::Encoding::V41);
         assert!(!served::default_thinking(&b));
+        assert!(retired_option_warnings(&a).is_empty() && retired_option_warnings(&b).is_empty());
+    }
+
+    /// `--effort` and `--encoding` are read by no route (every route renders through deepseek-recipe): `serve` leaves each and its
+    /// value unread and says so in one warning line at its start, so a pico.env that still passes them starts the front end. The
+    /// options after them are read as usual (`opt` and `opts` find an option by its name anywhere).
+    #[test]
+    fn serve_takes_and_ignores_the_options_no_route_reads() {
+        let a = args("dsfront serve --effort 50 --encoding 1017 --listen 127.0.0.1:18891 --max-tokens 4096");
+        assert_eq!(
+            retired_option_warnings(&a),
+            [
+                "--effort is no longer used: a request with no effort gets deepseek-recipe's default (75)",
+                "--encoding is no longer used: deepseek-recipe renders V4.1-1017",
+            ]
+        );
+        assert_eq!(opts(&a, "--listen"), vec!["127.0.0.1:18891".to_string()], "a guard: the options after them are read");
+        assert_eq!(parse_opt(&a, "--max-tokens", served::MAX_TOKENS), 4096u32);
+        let b = args("dsfront serve --effort 50 --listen 127.0.0.1:18892");
+        assert_eq!(retired_option_warnings(&b).len(), 1);
+        assert_eq!(opt(&b, "--listen").as_deref(), Some("127.0.0.1:18892"));
+        assert!(retired_option_warnings(&args("dsfront serve --model-name effort")).is_empty(), "a value is no option");
     }
 
     /// enccheck keeps v4.1 as its default: its case files without a flag are made with that encoding.

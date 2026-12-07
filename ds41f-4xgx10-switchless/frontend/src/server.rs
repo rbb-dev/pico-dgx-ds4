@@ -4,12 +4,13 @@
 //! A request is rendered by recipe, matched to a session for prefix reuse, sent to rank 0, and the streamed ids are checked for
 //! stop strings and loops here and handed to recipe as ids, which parses them into reasoning, content and tool calls.
 
-use crate::encoding::{Delta, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{Delta, StreamParser, ThinkingMode};
 use crate::dashboard::ReqMeta;
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_ABLIT, FLAG_KEEP, FLAG_SEED};
+use crate::protocol::{DoneReason, Submit, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
+use deepseek_recipe::stream::InferenceTokenLogprob;
 use crate::pyjson::truthy;
 use crate::session::{Cut, ImageKey, Resume, SessionTable, Turn};
 use crate::tokenizer::{Rendered, StreamDecoder, Tokenizer};
@@ -45,10 +46,6 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
     pub max_tokens_cap: u32,
-    /// Reasoning effort budget when the request names none.
-    pub default_effort: i64,
-    /// The chat encoding: the weights' own encoding.py (V4.1, or 1017's).
-    pub encoding: Encoding,
     pub default_thinking: bool,
     pub default_temperature: f32,
     pub default_top_p: f32,
@@ -425,17 +422,15 @@ const IMAGE_RETRY_AFTER_S: u64 = 5;
 /// waiting request is its body held in memory (megabytes of inline images each) for as long as the
 /// ones ahead of it take, and that queue would need a bound and a time limit of its own; the clients'
 /// SDKs retry a 429 after Retry-After by themselves. A text request has no images and is never
-/// counted, delayed or refused here.
-pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), Response> {
+/// counted, delayed or refused here. The refusal is its message: the route answers it as a 429
+/// `rate_limit_error` in its own protocol's error shape, with Retry-After (recipe_routes.rs `serve`).
+pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), String> {
     if p.images.is_empty() {
         return Ok(());
     }
     if budget.refusing() {
         eprintln!("front-end memory is over its limit (--front-mib): a request with {} images and video frames is answered 429", p.images.len());
-        let msg = "the front-end is over its memory limit (--front-mib) and takes no image requests until it is under; try again in a few seconds";
-        let mut resp = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg);
-        resp.headers_mut().insert("retry-after", IMAGE_RETRY_AFTER_S.into());
-        return Err(resp);
+        return Err("the front-end is over its memory limit (--front-mib) and takes no image requests until it is under; try again in a few seconds".into());
     }
     let rows = crate::vision::rows_estimate(p.images.len(), cfg.max_image_rows);
     match budget.reserve(rows) {
@@ -445,14 +440,11 @@ pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::Ro
         }
         Err(in_flight) => {
             eprintln!("image rows in flight: {in_flight} of {}; a request with {} images and video frames (up to {rows} rows) is answered 429", budget.max(), p.images.len());
-            let msg = format!(
+            Err(format!(
                 "too much image work in flight: the image requests being answered hold {in_flight} of {} image tokens (--max-image-rows-in-flight) and this request's {} images and video frames may take up to {rows}; try again in a few seconds",
                 budget.max(),
                 p.images.len()
-            );
-            let mut resp = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg);
-            resp.headers_mut().insert("retry-after", IMAGE_RETRY_AFTER_S.into());
-            Err(resp)
+            ))
         }
     }
 }
@@ -504,6 +496,20 @@ fn models_body(names: &[String], max_len: Option<u32>) -> Value {
 const NO_BUDGET: &str = "the request's max_tokens is used up";
 /// Loop Repair's follow-up has no room in the context window: like NO_BUDGET, the reply ends at its length.
 const NO_ROOM: &str = "no room left in the window for an answer";
+
+/// How a reply ends when Loop Repair's follow-up cannot go (`submit_follow_up`'s error `e`), on both paths that send one: the first
+/// follow-up (`resend` false) and the one sent whole after the engine lost the conversation (`PrefixGone`, `resend` true). Out of
+/// max_tokens or of the window, the reply ends at its length. Any other failure: the first follow-up was never sent, so the reply
+/// ends as without Loop Repair (a stop); a whole re-send that fails is the protocol's error, never a stop with an empty answer.
+fn repair_not_sent(e: &str, resend: bool) -> Result<Finish, GenError> {
+    if e == NO_BUDGET || e == NO_ROOM {
+        Ok(Finish::Length)
+    } else if resend {
+        Err(GenError::server(e.to_string()))
+    } else {
+        Ok(Finish::Stop)
+    }
+}
 
 /// A request refused before its SUBMIT reached the engine: the engine's copy of the conversation is as it was, so the session is
 /// given up (out of the request, kept if it has finished a turn), never abandoned (abandoning forgets a conversation the engine still
@@ -583,6 +589,8 @@ pub struct Prepared {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: u32,
+    /// The reply's log-probabilities, with this many alternatives a token (0 to 20); None: not asked for.
+    pub logprobs: Option<u32>,
     pub seed: Option<u64>,
     pub stops: Vec<String>,
     /// besides EOS, unless ignore_eos
@@ -640,7 +648,7 @@ fn num_i64(v: &Value) -> Option<i64> {
 }
 
 /// API effort names mapped to the publisher's 1-100 prompt hint. Zero selects chat mode; None is the
-/// server's default effort (--effort, 75). These hints guide reasoning; they do not impose a
+/// server's default effort. These hints guide reasoning; they do not impose a
 /// reasoning-token limit.
 ///
 /// A name this server already took keeps the value it had, so a client that sends it gets the same
@@ -810,6 +818,8 @@ struct Gen {
     cached_before: Option<u32>,
     held: Vec<u32>,
     repair_images: Option<Vec<u8>>,
+    /// For the log line: how long this request held the session table's lock, its plan's turns and its finish.
+    lock_held: Duration,
     /// With `Prepared::raw`: the reply's text as the stop matcher passed it, not yet taken, and how many output ids it
     /// stands for (every id `kept` counts, a stop id included, so the counts add up to the usage's completion tokens).
     raw: Option<RawOut>,
@@ -852,9 +862,53 @@ struct RawOut {
     passed: String,
     /// At a stop string: the text passed of the id it ends inside and the count of the ids it ends (`Gen::take_raw_tail`)
     tail: Option<(String, usize)>,
+    /// With log-probabilities asked for: one entry for each id of `ids` and then of `held`, None for an id the engine did not
+    /// sample (Loop Repair's `</think>`)
+    logprobs: Option<std::collections::VecDeque<Option<InferenceTokenLogprob>>>,
+}
+
+/// Ids for recipe's decoder, with their log-probabilities (one each) or none.
+type RawRun = (Vec<u32>, Option<Vec<InferenceTokenLogprob>>);
+
+/// The log-probabilities of the `k`th id of a TOKENS frame; None when it carries none. The engine fills the places of alternatives it
+/// does not have with id -1 at -infinity: they are left out. -9999 is OpenAI's value for a token too unlikely to have one.
+fn engine_logprob(t: &crate::protocol::Tokens, k: usize, tok: &crate::tokenizer::Tokenizer) -> Option<InferenceTokenLogprob> {
+    let logprob = *t.logprobs.as_ref()?.get(k)?;
+    let top: &[(u32, f32)] = t.top.as_deref().unwrap_or(&[]);
+    let per = top.len() / t.ids.len().max(1);
+    Some(InferenceTokenLogprob {
+        logprob: if logprob.is_finite() { logprob } else { -9999.0 },
+        top_logprobs: top[k * per..(k + 1) * per].iter().copied().filter(|&(id, l)| l.is_finite() && !tok.token_bytes(id).is_empty()).collect(),
+    })
 }
 
 impl RawOut {
+    fn new(logprobs: bool) -> Self {
+        RawOut { logprobs: logprobs.then(Default::default), ..Default::default() }
+    }
+
+    /// The ids not taken yet, in runs that all have log-probabilities or all have none (one run without any when they were not asked
+    /// for).
+    fn take(&mut self) -> Vec<RawRun> {
+        let ids = std::mem::take(&mut self.ids);
+        let Some(queue) = self.logprobs.as_mut() else {
+            return if ids.is_empty() { Vec::new() } else { vec![(ids, None)] };
+        };
+        let mut runs: Vec<RawRun> = Vec::new();
+        for id in ids {
+            let lp = queue.pop_front().flatten();
+            if !runs.last().is_some_and(|(_, l)| l.is_some() == lp.is_some()) {
+                runs.push((Vec::new(), lp.is_some().then(Vec::new)));
+            }
+            let (ids, lps) = runs.last_mut().expect("a run");
+            ids.push(id);
+            if let (Some(lps), Some(lp)) = (lps.as_mut(), lp) {
+                lps.push(lp);
+            }
+        }
+        runs
+    }
+
     /// An id whose text (`n` bytes) went into the stop matcher; `bytes` its token's bytes, `added` whether it is an added token.
     fn hold(&mut self, id: u32, n: usize, bytes: &[u8], added: bool) {
         self.open_bytes.extend_from_slice(bytes);
@@ -886,6 +940,9 @@ impl RawOut {
             self.tail = Some((std::mem::take(&mut self.passed), self.held.len()));
             self.held.clear();
             self.open_bytes.clear();
+            if let Some(q) = self.logprobs.as_mut() {
+                q.truncate(self.ids.len());
+            }
         }
     }
 
@@ -935,7 +992,7 @@ impl Gen {
             match ev {
                 EngineEvent::Tokens(t) => {
                     self.first_token.get_or_insert_with(Instant::now);
-                    for &id in &t.ids {
+                    for (k, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
                         // after a stop, or after the guard's cancel: in the session's history, not output
                         if self.stopped.is_some() || self.repairing {
@@ -955,6 +1012,9 @@ impl Gen {
                         self.dec.push(&self.app.tok, id, &mut text);
                         if let Some(r) = self.raw.as_mut() {
                             r.hold(id, text.len(), self.app.tok.token_bytes(id), self.app.tok.is_added(id));
+                            if let Some(q) = r.logprobs.as_mut() {
+                                q.push_back(engine_logprob(&t, k, &self.app.tok));
+                            }
                         }
                         // on the recipe routes stop strings apply to the answer only, as recipe matches them: the reasoning, the
                         // model's own tokens and a tool-call block (recipe reads nothing of the answer after one) pass the matcher by
@@ -1029,7 +1089,7 @@ impl Gen {
                             // nothing was sent again: the reply ends as without Loop Repair (at its length when max_tokens was used up)
                             Err(e) => {
                                 eprintln!("req {} session {}: loop repair not started ({e}); the reply ends here", self.req_id, self.session_id);
-                                self.stopped = Some(if e == NO_BUDGET || e == NO_ROOM { Finish::Length } else { Finish::Stop });
+                                self.stopped = Some(repair_not_sent(&e, false).unwrap_or(Finish::Stop)); // always Ok here
                             }
                         }
                     }
@@ -1043,7 +1103,14 @@ impl Gen {
                                 }
                                 Err(e) => {
                                     eprintln!("req {} session {}: loop repair: the engine does not hold the conversation ({}) and it cannot go whole ({e}); the reply ends here", d.req_id, self.session_id, d.error);
-                                    self.stopped = Some(Finish::Stop);
+                                    match repair_not_sent(&e, true) {
+                                        Ok(f) => self.stopped = Some(f),
+                                        Err(err) => {
+                                            self.done = true;
+                                            self.give_up();
+                                            return Some(Err(err));
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -1120,7 +1187,12 @@ impl Gen {
                         let generated: Vec<u32> = if self.repaired { self.held.iter().chain(&self.ids).copied().collect() } else { Vec::new() };
                         let generated = if self.repaired { &generated } else { &self.ids };
                         let turn = Turn { prompt: &self.prompt, from: self.from, state: &self.state, suffix: &self.suffix, images: &self.images };
-                        self.app.sessions.lock().unwrap().finish(self.session_id, &turn, generated, d.tail, &self.app.tok);
+                        let mut t = self.app.sessions.lock().unwrap();
+                        let t0 = Instant::now();
+                        t.finish(self.session_id, &turn, generated, d.tail, &self.app.tok);
+                        let held = t0.elapsed();
+                        drop(t);
+                        self.lock_held += held;
                     }
                     let cached = self.cached_before.unwrap_or(d.cached_tokens);
                     let usage = Usage { prompt: self.n_prompt, cached, completion: self.completion_before + self.kept, reasoning: self.completion_before + reasoning };
@@ -1135,7 +1207,7 @@ impl Gen {
                         }
                     }
                     eprintln!(
-                        "req {} session {}: prompt {} (cached {}), completion {}, {}; ttft {:.3} s, {:.1} tok/s",
+                        "req {} session {}: prompt {} (cached {}), completion {}, {}; ttft {:.3} s, {:.1} tok/s; table lock {:.3} ms",
                         self.req_id,
                         self.session_id,
                         usage.prompt,
@@ -1143,7 +1215,8 @@ impl Gen {
                         usage.completion,
                         finish.as_str(),
                         ttft,
-                        if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 }
+                        if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 },
+                        self.lock_held.as_secs_f64() * 1e3
                     );
                     return Some(Ok((finish, usage)));
                 }
@@ -1191,9 +1264,9 @@ impl Gen {
         self.parser.push(text, out);
     }
 
-    /// The reply's ids since the last call (`RawOut`); None without `Prepared::raw`.
-    fn take_raw_ids(&mut self) -> Option<Vec<u32>> {
-        self.raw.as_mut().map(|r| std::mem::take(&mut r.ids))
+    /// The reply's ids since the last call (`RawOut::take`); None without `Prepared::raw`.
+    fn take_raw_ids(&mut self) -> Option<Vec<RawRun>> {
+        self.raw.as_mut().map(RawOut::take)
     }
 
     /// After a stop string: the text that passed of the id it ended inside and the count of the ids it ended.
@@ -1261,7 +1334,11 @@ impl Gen {
         self.feed(crate::encoding::THINK_END, out);
         // the reasoning's end as the model's token when the reply goes out as ids; what the stop matcher held goes with its text
         if let Some(r) = self.raw.as_mut() {
-            r.ids.extend(self.app.think_end_id);
+            if let Some(q) = r.logprobs.as_mut() {
+                q.truncate(r.ids.len());
+                q.push_back(None); // the `</think>` written in here
+            }
+            r.ids.push(te);
             r.held.clear();
             r.passed.clear();
         }
@@ -1406,6 +1483,10 @@ impl Drop for Gen {
     }
 }
 
+/// How the error of a prompt past the window begins, Anthropic's wording: clients that compact a conversation (Claude Code) match it,
+/// and /v1/responses gives it OpenAI's code (recipe_routes.rs `responses_code`).
+const TOO_LONG: &str = "prompt is too long:";
+
 async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(info) = app.engine.info() else {
@@ -1421,6 +1502,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         t.set_image_bytes(app.image_rows.image_bytes());
     }
     let (plan, planned) = plan_owned(app, p.prompt.clone(), ablit, Vec::new()).await?;
+    let lock_held = plan.lock_held;
     let ctx = info.max_context as usize;
     let describe = plan.describe(p.prompt.text.len());
     let (session_id, base_session_id, epoch, hint) = (plan.session_id, plan.base_session_id, plan.epoch, plan.from.ids);
@@ -1432,8 +1514,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
-            // Anthropic's wording for a prompt past the window: clients that compact a conversation (Claude Code) match it
-            format!("prompt is too long: {n_prompt} tokens > {ctx} maximum"),
+            format!("{TOO_LONG} {n_prompt} tokens > {ctx} maximum"),
         ));
     };
     let mut stop_ids = p.stop_ids.clone();
@@ -1452,8 +1533,9 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         max_new_tokens: max_new,
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
+            | if p.logprobs.is_some() { FLAG_LOGPROBS } else { 0 }
             | if ablit { FLAG_ABLIT } else { 0 },
-        n_top_logprobs: 0,
+        n_top_logprobs: p.logprobs.unwrap_or(0),
         prefix_hint: hint,
         stop_ids: stop_ids.clone(),
         prompt: Vec::new(),
@@ -1499,6 +1581,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         cached_before: None,
         held: Vec::new(),
         repair_images: None,
+        lock_held,
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1513,7 +1596,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         done: false,
         t0: Instant::now(),
         first_token: None,
-        raw: p.raw.then(RawOut::default),
+        raw: p.raw.then(|| RawOut::new(p.logprobs.is_some())),
     })
 }
 
@@ -1574,11 +1657,11 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     }
     let ctx = info.max_context as usize;
     let describe = plan.describe(text.text.len());
-    let (session_id, base_session_id, hint) = (plan.session_id, plan.base_session_id, plan.from.ids);
+    let (session_id, base_session_id, hint, plan_lock) = (plan.session_id, plan.base_session_id, plan.from.ids, plan.lock_held);
     // The image spans are positions in the whole prompt, so a request with images carries its whole prompt.
     let ids = if plan.from == Cut::START { plan.suffix } else { whole_ids(app, &text).await? };
     let Some(max_new) = reply_room(ctx, ids.len(), p.max_tokens) else {
-        return Err(bad(format!("prompt is too long: {} tokens > {ctx} maximum (with its images)", ids.len())));
+        return Err(bad(format!("{TOO_LONG} {} tokens > {ctx} maximum (with its images)", ids.len())));
     };
     let starts = crate::vision::span_starts(&ids, &enc.rows).map_err(bad)?;
     let mut stop_ids = p.stop_ids.clone();
@@ -1599,8 +1682,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         flags: FLAG_KEEP
             | if enc.pixels { crate::protocol::FLAG_PIXELS } else { crate::protocol::FLAG_IMAGES }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
+            | if p.logprobs.is_some() { FLAG_LOGPROBS } else { 0 }
             | if ablit { FLAG_ABLIT } else { 0 },
-        n_top_logprobs: 0,
+        n_top_logprobs: p.logprobs.unwrap_or(0),
         prefix_hint: hint,
         stop_ids: stop_ids.clone(),
         prompt: Vec::new(),
@@ -1648,6 +1732,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         cached_before: None,
         held: Vec::new(),
         repair_images,
+        lock_held: plan_lock,
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1662,7 +1747,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         done: false,
         t0: Instant::now(),
         first_token: None,
-        raw: p.raw.then(RawOut::default),
+        raw: p.raw.then(|| RawOut::new(p.logprobs.is_some())),
     })
 }
 
@@ -1688,6 +1773,35 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
 pub(crate) mod tests {
     use super::*;
 
+    /// Loop Repair's follow-up sent whole after the engine lost the conversation (`PrefixGone`) that has no room in the window
+    /// or no max_tokens left ends the reply at its length, as the first follow-up's refusal does; any other failure of the
+    /// re-send is the protocol's error, never a stop with reasoning and an empty answer. This test pins the shared decision (`repair_not_sent`) only, not its use at the PrefixGone branch: no
+    /// end-to-end mock path reaches that branch's failure (it needs the whole prompt tokenised again to be longer than the ids the
+    /// request continued plus its suffix, the session table cuts only at template-token boundaries while the mock's ids are the
+    /// text's own encoding, and no ids come with a PrefixGone, so max_tokens left cannot differ). The first follow-up's use of the same
+    /// decision is covered end to end by server_repair_test's `a_loop_at_the_end_of_max_tokens_never_goes_over_it` (no max_tokens
+    /// left: length) and `a_reasoning_loop_that_fills_the_window_ends_at_its_length` (no room: length).
+    #[test]
+    fn a_follow_up_that_cannot_go_whole_ends_at_its_length_or_as_an_error() {
+        // the PrefixGone re-send: every wrong answer listed
+        let mut wrong = Vec::new();
+        for (e, name) in [(NO_ROOM, "NO_ROOM"), (NO_BUDGET, "NO_BUDGET")] {
+            match repair_not_sent(e, true) {
+                Ok(Finish::Length) => {}
+                other => wrong.push(format!("{name} gave {:?}, not Length", other.map_err(|e| e.msg))),
+            }
+        }
+        match repair_not_sent("engine not connected", true) {
+            Err(e) if (e.status, e.kind, e.msg.as_str()) == (StatusCode::INTERNAL_SERVER_ERROR, "server_error", "engine not connected") => {}
+            other => wrong.push(format!("another error gave {:?}, not an error", other.map_err(|e| e.msg))),
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // the first follow-up
+        assert_eq!(repair_not_sent(NO_ROOM, false).ok(), Some(Finish::Length));
+        assert_eq!(repair_not_sent(NO_BUDGET, false).ok(), Some(Finish::Length));
+        assert_eq!(repair_not_sent("engine not connected", false).ok(), Some(Finish::Stop));
+    }
+
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {
             model_name: "m".into(),
@@ -1695,8 +1809,6 @@ pub(crate) mod tests {
             dashboard_hosts: vec!["localhost".into(), "127.0.0.1".into()],
             api_key: None,
             max_tokens_cap: 32768,
-            default_effort: 75,
-            encoding: Encoding::V41,
             default_thinking: false,
             default_temperature: 1.0,
             default_top_p: 0.95,
@@ -1811,6 +1923,7 @@ pub(crate) mod tests {
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            logprobs: None,
             seed: None,
             stops: Vec::new(),
             stop_ids: Vec::new(),
@@ -1839,8 +1952,7 @@ pub(crate) mod tests {
         budget.set_refusing(true);
         let mut img = prepared(1);
         let refusal = hold_image_rows(&cfg, &budget, &mut img).unwrap_err();
-        assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(refusal.headers()["retry-after"], "5");
+        assert!(refusal.starts_with("the front-end is over its memory limit (--front-mib)"), "{refusal}");
         assert_eq!(budget.in_flight(), 0, "it holds nothing");
         let mut text = prepared(0);
         assert!(hold_image_rows(&cfg, &budget, &mut text).is_ok(), "text is never refused here");
@@ -1863,15 +1975,14 @@ pub(crate) mod tests {
         hold_image_rows(&cfg, &budget, &mut a).map_err(|_| ()).unwrap();
         assert_eq!(budget.in_flight(), MAX_IMAGE_ROWS + 40_000);
         drop(one);
-        // two full requests fit; the third is refused at once: 429, Retry-After, and it holds nothing
+        // two full requests fit; the third is refused at once (the route's 429 with Retry-After), and it holds nothing
         let mut b = prepared(40);
         hold_image_rows(&cfg, &budget, &mut b).map_err(|_| ()).unwrap();
         assert_eq!(budget.in_flight(), 80_000);
         for n in [1, 40, 100] {
             let mut c = prepared(n);
             let refusal = hold_image_rows(&cfg, &budget, &mut c).unwrap_err();
-            assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(refusal.headers()["retry-after"], "5");
+            assert!(refusal.starts_with("too much image work in flight"), "{refusal}");
             assert!(c.rows_held.is_none());
         }
         assert_eq!(budget.in_flight(), 80_000);
@@ -1892,20 +2003,17 @@ pub(crate) mod tests {
         assert_eq!(budget.in_flight(), 0);
     }
 
-    #[tokio::test]
-    async fn the_refusal_for_rows_in_flight_reads_as_an_api_error() {
+    /// The refusal names what holds the rows and what this request may take; its 429 shape per route is server_recipe_test's
+    /// `an_image_request_refused_for_rows_in_flight_answers_in_its_routes_error_shape`.
+    #[test]
+    fn the_refusal_for_rows_in_flight_names_what_holds_them() {
         let mut cfg = cfg();
         cfg.vision_addr = Some("127.0.0.1:18950".into());
         let budget = crate::vision::RowsInFlight::new(40_000);
         let mut a = prepared(40);
         hold_image_rows(&cfg, &budget, &mut a).map_err(|_| ()).unwrap();
         let mut b = prepared(3);
-        let refusal = hold_image_rows(&cfg, &budget, &mut b).unwrap_err();
-        let body = axum::body::to_bytes(refusal.into_body(), 1 << 20).await.unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["error"]["code"], 429);
-        assert_eq!(v["error"]["type"], "rate_limit_error");
-        let msg = v["error"]["message"].as_str().unwrap();
+        let msg = hold_image_rows(&cfg, &budget, &mut b).unwrap_err();
         assert!(msg.contains("hold 40000 of 40000 image tokens (--max-image-rows-in-flight)") && msg.contains("3 images and video frames may take up to 3300"), "{msg}");
     }
 

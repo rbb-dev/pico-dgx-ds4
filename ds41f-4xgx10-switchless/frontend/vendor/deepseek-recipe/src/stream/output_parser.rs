@@ -199,6 +199,8 @@ const UNREADABLE_VALUE: &str = "!}";
 const UNREADABLE_FIRST_ARGUMENT: &str = "{\"\": !}";
 /// The same where an argument name is due, after an argument.
 const UNREADABLE_NEXT_ARGUMENT: &str = ", \"\": !}";
+/// The same inside an argument name: the name's string closes, then `!`.
+const UNREADABLE_NAME: &str = "\": !}";
 
 /// What the stream processor does with the bytes of one segment.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -263,12 +265,16 @@ enum Stage {
     /// Inside an `invoke` tag, before a `parameter` tag or the closing tag.
     /// `is_first_argument` holds until the first argument is written.
     ToolCallArguments { is_first_argument: bool },
+    /// A closing tag inside an `invoke` tag after its DSML token, before
+    /// `invoke>`. `is_first_argument` as in `ToolCallArguments`.
+    ToolCallInvokeEnd { is_first_argument: bool },
     /// A tag inside an `invoke` tag after its DSML token, before
     /// `parameter name="`. `is_first_argument` as in `ToolCallArguments`.
     ToolCallParameterTag { is_first_argument: bool },
-    /// The argument name of a `parameter` tag, up to its closing quote.
+    /// The argument name of a `parameter` tag, up to `" string="`.
     ToolCallArgumentName,
-    /// The `string="true|false"` attribute of a `parameter` tag.
+    /// The `true"` or `false"` that ends the `string` attribute of a
+    /// `parameter` tag.
     ToolCallArgumentStringAttribute,
     /// The end of a `parameter` tag after its `string` attribute: whitespace,
     /// then `>` or `/>`. `is_self_closing` is set once the `/` is read.
@@ -535,11 +541,36 @@ impl State {
                 );
                 match_branches.add_segmented_branch(
                     &dsml_close_marker,
+                    Stage::ToolCallInvokeEnd { is_first_argument },
+                    ActionOnMatched::Skip,
+                );
+                ActionOnUnmatched::Skip
+            }
+            Stage::ToolCallInvokeEnd { is_first_argument } => {
+                match_branches.add_literal_branch(
+                    "invoke>",
                     Stage::ToolCalls,
-                    if is_first_argument {
-                        ActionOnMatched::ToolCallArgumentsEnd { closing_text: "{}" }
-                    } else {
-                        ActionOnMatched::ToolCallArgumentsEnd { closing_text: "}" }
+                    ActionOnMatched::ToolCallArgumentsEnd {
+                        closing_text: if is_first_argument { "{}" } else { "}" },
+                    },
+                );
+                // Any other closing tag here (a `parameter` closer with no
+                // parameter open) cannot be read. Taken as the invoke's end,
+                // it dropped the parameters after it from arguments that
+                // still parse; DeepSeek's reference raises "Parameter format
+                // error" on it.
+                match_branches.add_branch(
+                    MatchPattern::LeadingOtherThan {
+                        patterns: vec![plain_pattern("invoke>")],
+                        skips_whitespace: true,
+                    },
+                    Stage::ToolCalls,
+                    ActionOnMatched::ToolCallArgumentsEnd {
+                        closing_text: if is_first_argument {
+                            UNREADABLE_FIRST_ARGUMENT
+                        } else {
+                            UNREADABLE_NEXT_ARGUMENT
+                        },
                     },
                 );
                 ActionOnUnmatched::Skip
@@ -573,17 +604,33 @@ impl State {
                 ActionOnUnmatched::Skip
             }
             Stage::ToolCallArgumentName => {
+                // The name runs up to the literal `" string="`, as DeepSeek's
+                // reference reads it (`name="(.*?)" string="(true|false)">`),
+                // so a quote in a name is part of it; the name is written as
+                // JSON string content, as the reference writes `to_json(key)`.
                 match_branches.add_literal_branch(
-                    "\"",
+                    "\" string=\"",
                     Stage::ToolCallArgumentStringAttribute,
                     ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::KeyValueSeparator),
                 );
+                // A tag that meets another before `" string="` cannot be read.
+                // Without an exit here the name runs on through the next tags.
+                for marker in [&dsml_open_marker[..], &dsml_close_marker[..]] {
+                    match_branches.add_segmented_branch(
+                        marker,
+                        Stage::ToolCalls,
+                        ActionOnMatched::ToolCallArgumentsEnd {
+                            closing_text: UNREADABLE_NAME,
+                        },
+                    );
+                }
                 ActionOnUnmatched::ToolCallArgumentsText {
-                    is_string_value: false,
+                    is_string_value: true,
                 }
             }
             Stage::ToolCallArgumentStringAttribute => {
-                for (marker, is_string_value) in [("\"true\"", true), ("\"false\"", false)] {
+                let flags = [("true\"", true), ("false\"", false)];
+                for (marker, is_string_value) in flags {
                     match_branches.add_literal_branch(
                         marker,
                         Stage::ToolCallArgumentTagEnd {
@@ -593,12 +640,16 @@ impl State {
                         ActionOnMatched::Skip,
                     );
                 }
-                // A tag that ends, or is followed by another, before its
-                // `string` attribute cannot be read. Without an exit here the
-                // stage skips on into the next tag and reads that parameter's
-                // value as this one's, or past the closing tags to the end.
-                match_branches.add_literal_branches(
-                    &[">", "<"],
+                // Anything else after `" string="` cannot be read. The
+                // reference's pattern would look further for a later
+                // `" string="`, reading the first as part of the name, which
+                // a streaming reader cannot do; the call ends as unreadable
+                // rather than with a name cut short.
+                match_branches.add_branch(
+                    MatchPattern::LeadingOtherThan {
+                        patterns: flags.iter().map(|(marker, _)| plain_pattern(marker)).collect(),
+                        skips_whitespace: false,
+                    },
                     Stage::ToolCalls,
                     ActionOnMatched::ToolCallArgumentsEnd {
                         closing_text: UNREADABLE_VALUE,
@@ -797,6 +848,15 @@ enum MatchPattern {
     /// One character that is not ASCII whitespace, matched whole so that a
     /// segment never ends inside a character.
     NonWhitespaceCharacter,
+    /// The first character at which the stage's bytes stop being a prefix of
+    /// every one of `patterns`, after ASCII whitespace when
+    /// `skips_whitespace` is set: every byte of the stage belongs to the
+    /// match, and the character is matched whole. Registered after the
+    /// patterns' own branches, it matches whatever starts the stage but them.
+    LeadingOtherThan {
+        patterns: Vec<Pattern>,
+        skips_whitespace: bool,
+    },
 }
 
 impl MatchPattern {
@@ -831,6 +891,17 @@ impl MatchPattern {
             Self::NonWhitespaceCharacter => MatchState::NonWhitespaceCharacter {
                 char_len: 0,
                 matched_len: 0,
+            },
+            Self::LeadingOtherThan {
+                patterns,
+                skips_whitespace,
+            } => MatchState::LeadingOtherThan {
+                alive: vec![true; patterns.len()],
+                patterns,
+                skips_whitespace,
+                prefix_len: 0,
+                matched_len: 0,
+                char_len: 0,
             },
         }
     }
@@ -882,6 +953,20 @@ enum MatchState {
     NonWhitespaceCharacter {
         char_len: usize,
         matched_len: usize,
+    },
+    LeadingOtherThan {
+        patterns: Vec<Pattern>,
+        /// Whether each pattern still matches the bytes after the
+        /// whitespace.
+        alive: Vec<bool>,
+        skips_whitespace: bool,
+        /// The bytes after the whitespace, a prefix of an alive pattern.
+        prefix_len: usize,
+        /// Every byte of the stage read so far.
+        matched_len: usize,
+        /// The bytes still to come of a character that left every pattern,
+        /// set from its first byte; 0 while a pattern is alive.
+        char_len: usize,
     },
 }
 
@@ -983,6 +1068,41 @@ impl MatchState {
                 *matched_len += 1;
                 *matched_len == *char_len
             }
+            MatchState::LeadingOtherThan {
+                patterns,
+                alive,
+                skips_whitespace,
+                prefix_len,
+                matched_len,
+                char_len,
+            } => {
+                *matched_len += 1;
+                if *char_len > 0 {
+                    // Completing the character that left every pattern; it
+                    // started after `char_len` was set from its first byte.
+                    *char_len -= 1;
+                    return *char_len == 0;
+                }
+                if *prefix_len == 0 && *skips_whitespace && byte.is_ascii_whitespace() {
+                    return false;
+                }
+                let mut any_alive = false;
+                for (pattern, alive) in patterns.iter().zip(alive.iter_mut()) {
+                    *alive = *alive
+                        && pattern
+                            .get(*prefix_len)
+                            .is_some_and(|&unit| unit_matches(unit, byte, kind));
+                    any_alive |= *alive;
+                }
+                if any_alive {
+                    *prefix_len += 1;
+                    return false;
+                }
+                // The length of a UTF-8 character from its first byte; the
+                // bytes still to come.
+                *char_len = (byte.leading_ones() as usize).max(1) - 1;
+                *char_len == 0
+            }
         }
     }
     fn matching_len(&self) -> usize {
@@ -1001,7 +1121,8 @@ impl MatchState {
                 }
             }
             MatchState::LeadingMarker { matched_len, .. }
-            | MatchState::NonWhitespaceCharacter { matched_len, .. } => *matched_len,
+            | MatchState::NonWhitespaceCharacter { matched_len, .. }
+            | MatchState::LeadingOtherThan { matched_len, .. } => *matched_len,
         }
     }
 }

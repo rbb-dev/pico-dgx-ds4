@@ -41,13 +41,28 @@ async fn rig_with(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut 
 
 /// `rig_with` with the mock engine's context window `max_context` tokens.
 async fn rig_window(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut ServerConfig), max_context: u32) -> Rig {
-    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    rig_tok(tag, key, dump, f, max_context, crate::tokenizer::synthetic::tokenizer()).await
+}
+
+/// `rig_window` with the tokenizer `tok` (the front-end's and the mock engine's).
+async fn rig_tok(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut ServerConfig), max_context: u32, tok: crate::tokenizer::Tokenizer) -> Rig {
+    rig_full(tag, key, dump, f, max_context, tok, Duration::ZERO).await
+}
+
+/// `rig` with the mock engine sending an id every `delay`, as a real engine does: a request it is still running can be cancelled.
+async fn rig_slow(tag: &str, delay: Duration) -> Rig {
+    rig_full(tag, None, false, |_| {}, 1 << 20, crate::tokenizer::synthetic::tokenizer(), delay).await
+}
+
+/// `rig_tok` with the mock's delay between ids.
+async fn rig_full(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut ServerConfig), max_context: u32, tok: crate::tokenizer::Tokenizer, delay: Duration) -> Rig {
+    let tok = Arc::new(tok);
     let path = std::env::temp_dir().join(format!("dsfront-recipe-{}-{tag}.sock", std::process::id()));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cfg = MockConfig {
         socket: path.clone(),
         tok: tok.clone(),
-        delay: Duration::ZERO,
+        delay,
         prefill_tok_per_s: 0.0,
         max_context,
         version: crate::protocol::VERSION_PREFIX,
@@ -57,7 +72,6 @@ async fn rig_window(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mu
     let engine = EngineClient::start_with(path.clone(), true);
     assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some(), "the front-end did not connect to the mock engine");
     let mut c = super::tests::cfg();
-    c.encoding = Encoding::V41_1017;
     c.default_thinking = true;
     c.api_key = key.map(str::to_string);
     f(&mut c);
@@ -76,6 +90,12 @@ async fn rig_window(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mu
 
 /// The status code and body of a POST.
 async fn post(addr: std::net::SocketAddr, path: &str, body: &Value, headers: &[(&str, &str)]) -> (u16, String) {
+    let (status, _, body) = post_head(addr, path, body, headers).await;
+    (status, body)
+}
+
+/// `post`, with the answer's head (status line and headers) as well.
+async fn post_head(addr: std::net::SocketAddr, path: &str, body: &Value, headers: &[(&str, &str)]) -> (u16, String, String) {
     let body = body.to_string();
     let mut s = TcpStream::connect(addr).await.unwrap();
     let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
@@ -92,7 +112,7 @@ async fn post(addr: std::net::SocketAddr, path: &str, body: &Value, headers: &[(
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
     // a streamed body comes chunked: its JSON is read event by event below, not as one document
     let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() };
-    (status, body)
+    (status, head.to_string(), body)
 }
 
 fn dechunk(mut s: &str) -> String {
@@ -447,6 +467,215 @@ async fn a_cut_after_the_last_invoke_is_max_tokens() {
     assert_eq!((m["status"].as_str(), m["incomplete_details"]["reason"].as_str()), (Some("incomplete"), Some("max_output_tokens")), "{m}");
 }
 
+/// A reply cut by max_tokens between the last call's `</｜DSML｜` and its `invoke>` (and one token later), in V4's spelling and
+/// V4.1's, through /v1/messages whole: max_tokens, with the call as cut, never an error. The call is closed only at
+/// `invoke>` (PATCHES.md, "a closing tag inside an `invoke`"), so here it is still open, its arguments `{"path": "a.txt"` with no `}`, which recipe's Messages
+/// response turns into the input `{}` (schema.rs, as for every cut call).
+#[tokio::test]
+async fn a_cut_between_the_invoke_closers_dsml_and_its_name_is_max_tokens_with_the_call_as_cut() {
+    let r = rig("cutinvoke", None, false).await;
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    for (d, calls) in [("｜DSML｜", "tool_calls"), ("｜DSML｜ ", "calls")] {
+        let tail = format!("{}invoke>\n</{d}{calls}>", if d.ends_with(' ') { " " } else { "" });
+        let dsml = d.trim_end();
+        let block = format!("<{d}{calls}>\n<{d}invoke name=\"write\">\n<{d}parameter name=\"path\" string=\"true\">a.txt</{d}parameter>\n</{dsml}{tail}");
+        let ask = json!({"model": "m", "max_tokens": 4000, "tools": tool(), "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n{block}")}]});
+        let m = whole(r.addr, "/v1/messages", &ask).await;
+        assert_eq!(m["stop_reason"], "tool_use", "the whole block is a call: {m}");
+        let full = m["usage"]["output_tokens"].as_u64().unwrap();
+        // the reply's ids end with the tail's (one a byte in the test tokenizer, `｜DSML｜` one token) and the end-of-sequence id
+        let after_dsml = full - 1 - tok.encode(&tail).len() as u64;
+        for cut in [after_dsml, after_dsml + 1] {
+            let mut c = ask.clone();
+            c["max_tokens"] = json!(cut);
+            let m = whole(r.addr, "/v1/messages", &c).await;
+            let call = m["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap_or_else(|| panic!("{d:?} {cut}: {m}")).clone();
+            assert_eq!((m["stop_reason"].as_str(), m["usage"]["output_tokens"].as_u64()), (Some("max_tokens"), Some(cut)), "{d:?}: {m}");
+            assert_eq!((&call["name"], &call["input"]), (&json!("write"), &json!({})), "{d:?} {cut}: the call as cut: {m}");
+        }
+    }
+}
+
+/// An image request refused for the image work in flight (here the front-end over its memory limit) answers 429 in its route's
+/// own error shape, with Retry-After 5: /v1/messages Anthropic's `{"type": "error", "error": {"type": "rate_limit_error",
+/// "message"}}` (docs.claude.com/en/api/errors, "429 - rate_limit_error" and "Error shapes"), /v1/responses OpenAI's with its code
+/// a string (the kind, as every /v1/responses error writes it), chat as the chat route's errors are (code 429). Nothing
+/// reaches the engine.
+#[tokio::test]
+async fn an_image_request_refused_for_rows_in_flight_answers_in_its_routes_error_shape() {
+    let r = rig_with("rows429", None, false, |c| {
+        c.vision_addr = Some("127.0.0.1:1".into());
+        c.media_addr = Some("127.0.0.1:1".into());
+    })
+    .await;
+    r.app.image_rows.set_refusing(true);
+    let png = "data:image/png;base64,AAAA";
+    let ask = "What is in the image?";
+    let routes = [
+        ("/v1/messages", json!({"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}, {"type": "text", "text": ask}]}]})),
+        ("/v1/responses", json!({"model": "m", "max_output_tokens": 20, "input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": png, "detail": "auto"}, {"type": "input_text", "text": ask}]}]})),
+        ("/v1/chat/completions", json!({"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": png}}, {"type": "text", "text": ask}]}]})),
+    ];
+    let mut wrong = Vec::new();
+    for (path, body) in routes {
+        let (status, head, text) = post_head(r.addr, path, &body, &[]).await;
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let retry = head.lines().any(|l| l.eq_ignore_ascii_case("retry-after: 5"));
+        let said = v["error"]["message"].as_str().is_some_and(|m| m.starts_with("the front-end is over its memory limit (--front-mib)"));
+        let shape = match path {
+            "/v1/messages" => v["type"] == "error" && v["error"]["type"] == "rate_limit_error" && v["error"].get("code").is_none(),
+            "/v1/responses" => v["error"]["type"] == "rate_limit_error" && v["error"]["code"] == "rate_limit_error",
+            _ => v["error"]["type"] == "rate_limit_error" && v["error"]["code"] == 429,
+        };
+        if !(status == 429 && retry && said && shape) {
+            wrong.push(format!("{path}: {status}, Retry-After 5 {retry}: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(!r.seen.lock().unwrap().iter().any(|s| matches!(s, crate::mock::Seen::Submit { .. })), "nothing reached the engine");
+}
+
+/// The bytes of a list of token log-probabilities, joined.
+fn logprob_bytes(list: &Value) -> Vec<u8> {
+    list.as_array().into_iter().flatten().flat_map(|t| t["bytes"].as_array().unwrap_or_else(|| panic!("{t}")).iter().map(|b| b.as_u64().unwrap() as u8)).collect()
+}
+
+/// A streamed chat reply: its chunks' first choices, in order.
+async fn chat_choices(addr: std::net::SocketAddr, body: &Value) -> Vec<Value> {
+    let (status, text) = post(addr, "/v1/chat/completions", body, &[]).await;
+    assert_eq!(status, 200, "{text}");
+    text.lines().filter_map(|l| l.strip_prefix("data: ")).filter_map(|d| serde_json::from_str::<Value>(d).ok()).map(|c| c["choices"][0].clone()).collect()
+}
+
+/// Chat log-probabilities as OpenAI's reference defines them (https://platform.openai.com/docs/api-reference/chat/object: `logprobs`
+/// true with `top_logprobs` 0 to 20 gives `choices[].logprobs.content[]`, each {token, logprob, bytes, top_logprobs[]}), whole and
+/// streamed, and the reasoning's in `logprobs.reasoning_content` (DeepSeek's: https://api-docs.deepseek.com/api/create-chat-completion).
+/// Their bytes joined are the text; a byte of a character is a token of its own (here `€`, three), its text escaped; a place the
+/// engine has no alternative for is left out; a stop string's tokens are not listed. The engine is asked for them only then: a request
+/// without them, or with `logprobs` false, gets `null`.
+#[tokio::test]
+async fn chat_logprobs_are_openais() {
+    let r = rig("chatlogprobs", None, false).await;
+    let ask = |thinking: &str, extra: Value| {
+        let mut b = json!({"model": "m", "max_tokens": 400, "thinking": {"type": thinking}, "messages": [{"role": "user", "content": "MOCK_RAW Hi €!"}]});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    let asked = |r: &Rig| r.seen.lock().unwrap().iter().rev().find_map(|s| match s {
+        crate::mock::Seen::Submit { flags, .. } => Some(flags & crate::protocol::FLAG_LOGPROBS != 0),
+        _ => None,
+    });
+    // whole
+    let m = whole(r.addr, "/v1/chat/completions", &ask("disabled", json!({"logprobs": true, "top_logprobs": 4}))).await;
+    let (c, list) = (&m["choices"][0], &m["choices"][0]["logprobs"]["content"]);
+    assert_eq!(c["message"]["content"], "Hi €!", "{m}");
+    assert_eq!((logprob_bytes(list), list.as_array().map(Vec::len)), ("Hi €!".as_bytes().to_vec(), Some(7)), "{m}");
+    assert_eq!(list[0], json!({"token": "H", "logprob": -0.5, "bytes": [72], "top_logprobs": [
+        {"token": "H", "logprob": -0.5, "bytes": [72]}, {"token": "a", "logprob": -1.5, "bytes": [97]}, {"token": "b", "logprob": -2.5, "bytes": [98]}]}), "{m}");
+    assert_eq!((list[3]["token"].as_str(), &list[3]["bytes"]), (Some("\\xe2"), &json!([226])), "{m}");
+    assert_eq!(asked(&r), Some(true));
+    // streamed: the same list, over the chunks of the text they belong to; none on the chunk that ends it
+    let ch = chat_choices(r.addr, &ask("disabled", json!({"logprobs": true, "top_logprobs": 4, "stream": true}))).await;
+    let streamed: Vec<Value> = ch.iter().flat_map(|c| c["logprobs"]["content"].as_array().cloned().unwrap_or_default()).collect();
+    assert_eq!(Value::Array(streamed), *list, "{ch:?}");
+    assert_eq!(ch.iter().filter_map(|c| c["delta"]["content"].as_str()).collect::<String>(), "Hi €!", "{ch:?}");
+    let end = ch.iter().find(|c| !c["finish_reason"].is_null()).unwrap_or_else(|| panic!("{ch:?}"));
+    assert!(end["logprobs"].is_null(), "{end}");
+    // no alternatives asked for
+    let m = whole(r.addr, "/v1/chat/completions", &ask("disabled", json!({"logprobs": true}))).await;
+    assert_eq!(m["choices"][0]["logprobs"]["content"][0], json!({"token": "H", "logprob": -0.5, "bytes": [72], "top_logprobs": []}), "{m}");
+    // the reasoning's in their own list
+    let m = whole(r.addr, "/v1/chat/completions", &ask("enabled", json!({"logprobs": true, "top_logprobs": 20}))).await;
+    let (msg, lp) = (&m["choices"][0]["message"], &m["choices"][0]["logprobs"]);
+    assert!(msg["reasoning_content"].as_str().is_some_and(|t| t.starts_with("Mock reasoning")), "{m}");
+    assert_eq!(logprob_bytes(&lp["reasoning_content"]), msg["reasoning_content"].as_str().unwrap().as_bytes(), "{m}");
+    assert_eq!(logprob_bytes(&lp["content"]), "Hi €!".as_bytes(), "{m}");
+    // a stop string
+    let m = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "thinking": {"type": "disabled"}, "logprobs": true, "stop": ["STOP"],
+        "messages": [{"role": "user", "content": "MOCK_RAW hello STOP more"}]})).await;
+    assert_eq!((m["choices"][0]["message"]["content"].as_str(), logprob_bytes(&m["choices"][0]["logprobs"]["content"])), (Some("hello "), b"hello ".to_vec()), "{m}");
+    // not asked for
+    for extra in [json!({}), json!({"logprobs": false}), json!({"logprobs": null, "top_logprobs": null})] {
+        let m = whole(r.addr, "/v1/chat/completions", &ask("disabled", extra.clone())).await;
+        assert!(m["choices"][0]["logprobs"].is_null(), "{extra}: {m}");
+        assert_eq!(asked(&r), Some(false), "{extra}");
+    }
+}
+
+/// OpenAI's and DeepSeek's documented refusals: `top_logprobs` over 20, and `top_logprobs` without `logprobs` true, are 400.
+#[tokio::test]
+async fn chat_logprobs_out_of_range_are_refused() {
+    let r = rig("logprobs400", None, false).await;
+    let mut wrong = Vec::new();
+    for extra in [json!({"logprobs": true, "top_logprobs": 21}), json!({"top_logprobs": 5}), json!({"logprobs": false, "top_logprobs": 5})] {
+        let mut b = json!({"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+        if status != 400 || !text.contains("top_logprobs") {
+            wrong.push(format!("{extra}: {status} {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "logprobs": true, "top_logprobs": 20.0,
+        "messages": [{"role": "user", "content": "hi"}]}), &[]).await.0, 200, "20 is in range, an integral float too");
+}
+
+/// A token's log-probabilities are listed once, however many pieces recipe cuts its text into: with json_object recipe writes the text
+/// around the JSON as a space, and here the stop matcher lets `x{"` out at once (the stop `x{Q` could still have come), so one decoded
+/// text becomes a space, `{` and `"`. recipe gives every piece the whole text's log-probabilities (its `OutputChunk`
+/// documentation says so), which would list those tokens once a piece.
+#[tokio::test]
+async fn a_tokens_logprobs_are_listed_once() {
+    let r = rig("logprobsonce", None, false).await;
+    let body = json!({"model": "m", "max_tokens": 400, "thinking": {"type": "disabled"}, "logprobs": true, "stop": ["x{Q"], "stream": true,
+        "response_format": {"type": "json_object"}, "messages": [{"role": "user", "content": "Answer in json. MOCK_RAW x{\"a\": 1}"}]});
+    let ch = chat_choices(r.addr, &body).await;
+    let pieces: Vec<(&str, usize)> = ch.iter().filter_map(|c| Some((c["delta"]["content"].as_str()?, c["logprobs"]["content"].as_array().map_or(0, Vec::len)))).collect();
+    assert_eq!(pieces.iter().map(|p| p.0).collect::<String>(), " {\"a\": 1}", "{ch:?}");
+    // the premise: the text of three tokens, `x{"`, came as three pieces, the first with all three tokens' log-probabilities
+    let first = pieces.iter().position(|p| *p == (" ", 3)).unwrap_or_else(|| panic!("the space stands for the first of three tokens: {pieces:?}"));
+    assert_eq!(pieces[first + 1..first + 3], [("{", 0), ("\"", 0)], "{pieces:?}");
+    let all: Vec<Value> = ch.iter().flat_map(|c| c["logprobs"]["content"].as_array().cloned().unwrap_or_default()).collect();
+    assert_eq!(logprob_bytes(&Value::Array(all)), b"x{\"a\": 1}", "each token once: {pieces:?}");
+}
+
+/// Responses log-probabilities as OpenAI's reference defines them (https://developers.openai.com/api/reference/resources/responses:
+/// `include` "message.output_text.logprobs", `top_logprobs` 0 to 20): on the output text's part, its deltas and its done event.
+/// `top_logprobs` over 0 asks for them too (recipe's rule, DeepSeek's); 0 alone, OpenAI's default, does not.
+#[tokio::test]
+async fn responses_logprobs_are_openais() {
+    let r = rig("resplogprobs", None, false).await;
+    let ask = |extra: Value| {
+        let mut b = json!({"model": "m", "max_output_tokens": 400, "input": "MOCK_RAW Hi €!"});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    let part = |m: &Value| m["output"].as_array().unwrap().iter().find(|o| o["type"] == "message").unwrap_or_else(|| panic!("{m}"))["content"][0].clone();
+    let include = json!(["message.output_text.logprobs"]);
+    let m = part(&whole(r.addr, "/v1/responses", &ask(json!({"include": include, "top_logprobs": 2}))).await);
+    assert_eq!((m["text"].as_str(), logprob_bytes(&m["logprobs"])), (Some("Hi €!"), "Hi €!".as_bytes().to_vec()), "{m}");
+    assert_eq!(m["logprobs"][0], json!({"token": "H", "logprob": -0.5, "bytes": [72], "top_logprobs": [
+        {"token": "H", "logprob": -0.5, "bytes": [72]}, {"token": "a", "logprob": -1.5, "bytes": [97]}]}), "{m}");
+    let ev = events(r.addr, "/v1/responses", &ask(json!({"include": include, "top_logprobs": 2, "stream": true}))).await;
+    let deltas: Vec<Value> = ev.iter().filter(|(n, _)| n == "response.output_text.delta").flat_map(|(_, d)| d["logprobs"].as_array().cloned().unwrap_or_default()).collect();
+    assert_eq!(Value::Array(deltas), m["logprobs"], "{ev:?}");
+    let done = &ev.iter().find(|(n, _)| n == "response.output_text.done").unwrap_or_else(|| panic!("{ev:?}")).1;
+    assert_eq!(done["logprobs"], m["logprobs"], "{done}");
+    // include alone: no alternatives; alternatives alone: both
+    let m = part(&whole(r.addr, "/v1/responses", &ask(json!({"include": include}))).await);
+    assert_eq!((logprob_bytes(&m["logprobs"]), &m["logprobs"][0]["top_logprobs"]), ("Hi €!".as_bytes().to_vec(), &json!([])), "{m}");
+    let m = part(&whole(r.addr, "/v1/responses", &ask(json!({"top_logprobs": 2}))).await);
+    assert_eq!(m["logprobs"][0]["top_logprobs"].as_array().map(Vec::len), Some(2), "{m}");
+    // not asked for
+    for extra in [json!({}), json!({"top_logprobs": 0}), json!({"include": ["reasoning.encrypted_content"]})] {
+        let m = part(&whole(r.addr, "/v1/responses", &ask(extra.clone())).await);
+        assert_eq!(m["logprobs"], json!([]), "{extra}: {m}");
+    }
+}
+
 /// A reply cut by max_tokens inside a character (here `€`, three byte tokens in the test tokenizer; the full count includes the
 /// end-of-sequence id, so `full - 2` stops one byte short of the character's end): the ids recipe still holds for
 /// it when the reply ends are part of the reply, its text (a replacement character) and its count, so
@@ -721,14 +950,18 @@ async fn readable_calls(r: &Rig, names: &[&str], block: &str) -> Vec<(String, Va
     messages
 }
 
-/// A streamed /v1/messages reply's tool_use blocks: (name, its input_json_delta pieces joined).
-async fn streamed_tool_inputs(r: &Rig, names: &[&str], block: &str) -> Vec<(String, String)> {
+/// The events of a streamed /v1/messages reply to a tool-call block the model wrote.
+async fn streamed_block(r: &Rig, names: &[&str], block: &str) -> Vec<(String, Value)> {
     let tools: Vec<Value> =
         names.iter().map(|n| json!({"name": n, "description": n, "input_schema": {"type": "object", "properties": {}}})).collect();
-    let ev = events(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 400, "stream": true, "tools": tools,
-        "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n{block}")}]})).await;
+    events(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 400, "stream": true, "tools": tools,
+        "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n{block}")}]})).await
+}
+
+/// A stream's tool_use blocks: (name, its input_json_delta pieces joined).
+fn tool_inputs(ev: &[(String, Value)]) -> Vec<(String, String)> {
     let mut calls: Vec<(u64, String, String)> = Vec::new();
-    for (n, d) in &ev {
+    for (n, d) in ev {
         if n == "content_block_start" && d["content_block"]["type"] == "tool_use" {
             calls.push((d["index"].as_u64().unwrap(), d["content_block"]["name"].as_str().unwrap().to_string(), String::new()));
         } else if n == "content_block_delta" && d["delta"]["type"] == "input_json_delta" {
@@ -738,6 +971,13 @@ async fn streamed_tool_inputs(r: &Rig, names: &[&str], block: &str) -> Vec<(Stri
         }
     }
     calls.into_iter().map(|(_, n, i)| (n, i)).collect()
+}
+
+/// A stream that an unreadable tool call ends: its last event is the error, and no message_delta or message_stop came (the reply is no reply a client
+/// may take as finished).
+fn ends_with_the_error(ev: &[(String, Value)]) -> bool {
+    let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+    names.last() == Some(&"error") && !names.iter().any(|n| *n == "message_delta" || *n == "message_stop")
 }
 
 /// A self-closing parameter is an empty value whatever whitespace comes before its "/>" or between "/" and ">", and the next
@@ -789,13 +1029,15 @@ async fn a_parameter_tag_that_cannot_be_read_ends_its_call_alone() {
     let mut wrong = Vec::new();
     for tag in ["<｜DSML｜parameter name=\"p\" string=\"yes\"/>", "<｜DSML｜parameter name=\"p\" string=\"true\" default=\"\"/>"] {
         let (messages, chat) = calls_both(&r, &["a", "b"], &two_calls(tag)).await;
-        let streamed = streamed_tool_inputs(&r, &["a", "b"], &two_calls(tag)).await;
+        let ev = streamed_block(&r, &["a", "b"], &two_calls(tag)).await;
+        let streamed = tool_inputs(&ev);
         let whole_ok = messages == Err(500);
         let ends_alone = |calls: &[(String, String)]| {
             calls.len() == 2 && calls[0].0 == "a" && calls[1].0 == "b" && serde_json::from_str::<Value>(&calls[0].1).is_err()
                 && serde_json::from_str::<Value>(&calls[1].1).ok() == Some(json!({"q": "v"}))
         };
-        let stream_stops_at_a = streamed.len() == 1 && streamed[0].0 == "a" && serde_json::from_str::<Value>(&streamed[0].1).is_err();
+        let stream_stops_at_a = streamed.len() == 1 && streamed[0].0 == "a" && serde_json::from_str::<Value>(&streamed[0].1).is_err()
+            && ends_with_the_error(&ev);
         if !(whole_ok && ends_alone(&chat) && stream_stops_at_a) {
             wrong.push(format!("{tag}: messages {messages:?}; chat {chat:?}; streamed {streamed:?}"));
         }
@@ -803,16 +1045,19 @@ async fn a_parameter_tag_that_cannot_be_read_ends_its_call_alone() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The same tag as the last of the reply, streamed: the input is closed and still does not parse, never `{"p": ` left
-/// unclosed, which the Anthropic SDK's partial reader takes for {}, a call it would run.
+/// The same tag as the last of the reply, streamed: the input is closed and still does not parse, and the stream ends with the
+/// error event, no message_delta, no message_stop; never `{"p": ` left unclosed, which the Anthropic SDK's partial reader takes
+/// for {}, a call it would run.
 #[tokio::test]
 async fn a_last_tag_that_cannot_be_read_streams_closed_and_unreadable() {
     let r = rig("tagunreadlast", None, false).await;
     let last = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"a\">\n<｜DSML｜parameter name=\"p\" string=\"yes\"/>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
-    let streamed = streamed_tool_inputs(&r, &["a"], last).await;
+    let ev = streamed_block(&r, &["a"], last).await;
+    let streamed = tool_inputs(&ev);
     assert_eq!(streamed.len(), 1, "{streamed:?}");
     let input = &streamed[0].1;
     assert!(input.ends_with('}') && serde_json::from_str::<Value>(input).is_err(), "closed and unreadable: {input:?}");
+    assert!(ends_with_the_error(&ev), "{ev:?}");
 }
 
 /// A value written as an attribute (`<｜DSML｜parameter data="[1,2,3]" string="false" />`, the form deepseek-recipe issue #61
@@ -854,6 +1099,32 @@ async fn a_parameter_name_keeps_its_spaces() {
                  <｜DSML｜parameter name=\"party size\" string=\"false\">2</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
     assert_eq!(readable_calls(&r, &["book"], block).await,
         vec![("book".to_string(), json!({"start date": "2026-10-22", "a>b": 1, "party size": 2}))]);
+}
+
+/// A parameter name holding a quote or a backslash is the tool's own key on both routes, as DeepSeek's reference reads it (the
+/// name runs up to `" string="`, the key written `to_json(key)`): a tool whose schema has `a"b` or `C:\temp` gets them back.
+/// Never a name cut at its first quote (`{"a": "v", ...}`, the tool run without its `a"b` argument), and never `C:\temp` written
+/// into the JSON key unescaped (the key `C:<TAB>emp`).
+#[tokio::test]
+async fn a_parameter_name_with_a_quote_or_a_backslash_is_the_tools_key() {
+    let r = rig("namequote", None, false).await;
+    let block = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n\
+                 <｜DSML｜parameter name=\"a\"b\" string=\"true\">v</｜DSML｜parameter>\n\
+                 <｜DSML｜parameter name=\"C:\\temp\" string=\"true\">w</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    assert_eq!(readable_calls(&r, &["f"], block).await, vec![("f".to_string(), json!({"a\"b": "v", "C:\\temp": "w"}))]);
+}
+
+/// A closing tag inside an `invoke` that is not the invoke's closer (a `</｜DSML｜parameter>` after a self-closing parameter) is
+/// an unreadable call, as DeepSeek's reference raises "Parameter format error": whole /v1/messages answers 500 api_error, chat
+/// sends arguments that do not parse, ending in the unreadable marker; never `{"a": ""}`, valid arguments with b dropped.
+#[tokio::test]
+async fn a_stray_closer_inside_an_invoke_is_an_unreadable_call() {
+    let r = rig("strayclose", None, false).await;
+    let block = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n<｜DSML｜parameter name=\"a\" string=\"true\"/></｜DSML｜parameter>\n\
+                 <｜DSML｜parameter name=\"b\" string=\"true\">x</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let (messages, chat) = calls_both(&r, &["f"], block).await;
+    let chat_unreadable = chat.len() == 1 && chat[0].0 == "f" && chat[0].1.ends_with("!}") && serde_json::from_str::<Value>(&chat[0].1).is_err();
+    assert!(messages == Err(500) && chat_unreadable, "messages {messages:?}; chat {chat:?}");
 }
 
 /// A stop string the front end matched ends the reply as stop_sequence even when the engine, before the cancel reached it, ran
@@ -1521,6 +1792,7 @@ async fn an_unreadable_call_is_an_error_streamed_and_before_a_cut() {
     let broken = "<\u{ff5c}DSML\u{ff5c}invoke name=\"f\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"n\" string=\"false\">[1, 2</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n";
     let good = "<\u{ff5c}DSML\u{ff5c}invoke name=\"f\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"p\" string=\"true\">a long value that the limit will cut somewhere inside</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n";
     let ask = |text: String, max: u64, stream: bool| json!({"model": "m", "max_tokens": max, "stream": stream, "tools": tools,
+        "thinking": {"type": "disabled"},
         "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n<\u{ff5c}DSML\u{ff5c}tool_calls>\n{text}")}]});
     // streamed, the unreadable call whole
     let one = format!("{broken}</\u{ff5c}DSML\u{ff5c}tool_calls>");
@@ -1529,11 +1801,21 @@ async fn an_unreadable_call_is_an_error_streamed_and_before_a_cut() {
     let names: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("event: ")).collect();
     assert_eq!(names.last(), Some(&"error"), "{text}");
     assert!(!names.contains(&"message_delta") && !names.contains(&"message_stop"), "{text}");
-    // whole: an unreadable call, then a call the limit cuts
+    // an unreadable call, then a call the limit cuts inside its value: max_tokens is the count of the reply's ids up to "will cut"
+    // (the mock sends the text's own ids, thinking off), and chat, which sends both calls as they came, shows where the cut fell
     let two = format!("{broken}{good}</\u{ff5c}DSML\u{ff5c}tool_calls>");
-    let n = r.app.tok.encode(&format!("Calling.\n\n<\u{ff5c}DSML\u{ff5c}tool_calls>\n{two}")).len() as u64;
-    let (status, text) = post(r.addr, "/v1/messages", &ask(two, n - 12, false), &[]).await;
+    let head = format!("Calling.\n\n<\u{ff5c}DSML\u{ff5c}tool_calls>\n{broken}{}", &good[..good.find("will cut").unwrap()]);
+    let n = r.app.tok.encode(&head).len() as u64;
+    let chat_tools = json!([{"type": "function", "function": {"name": "f", "description": "f", "parameters": {"type": "object", "properties": {}}}}]);
+    let c = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": n, "tools": chat_tools, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n<\u{ff5c}DSML\u{ff5c}tool_calls>\n{two}")}]})).await;
+    assert_eq!(c["choices"][0]["finish_reason"], "length", "{c}");
+    assert_eq!(c["choices"][0]["message"]["tool_calls"][1]["function"]["arguments"], "{\"p\": \"a long value that the limit ", "the cut is inside the value: {c}");
+    let (status, text) = post(r.addr, "/v1/messages", &ask(two.clone(), n, false), &[]).await;
     assert_eq!(status, 500, "an unreadable call before the cut one: {text}");
+    // streamed: the error event ends it, no message_delta
+    let ev = events(r.addr, "/v1/messages", &ask(two, n, true)).await;
+    assert!(ends_with_the_error(&ev), "an unreadable call before the cut one, streamed: {ev:?}");
     // whole: a block the model left open at its end of sequence (not the limit)
     let open = "<\u{ff5c}DSML\u{ff5c}invoke name=\"f\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"p\" string=\"true\">abc".to_string();
     let (status, text) = post(r.addr, "/v1/messages", &ask(open, 400, false), &[]).await;
@@ -1730,21 +2012,34 @@ async fn a_streamed_request_past_the_window_is_an_http_error() {
     let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 50, "stream": true, "thinking": {"type": "disabled"},
         "messages": [{"role": "user", "content": long}]}), &[]).await;
     assert_eq!(status, 400, "{text}");
+    let (status, text) = post(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 50, "stream": true, "input": long}), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    // OpenAI's code for it, which clients that compact a conversation look for
+    assert_eq!((v["error"]["type"].as_str(), v["error"]["code"].as_str()), (Some("invalid_request_error"), Some("context_length_exceeded")), "{v}");
 }
 
 /// A request without the key is answered at its headers (401), before its body is read: a large body never sent is not waited
-/// for, so no one without the key can hold the server's memory or a connection with a body.
+/// for, so no one without the key can hold the server's memory or a connection with a body. The answer is in the route's own
+/// error shape: Anthropic's on /v1/messages, OpenAI's on the others, its code a string on /v1/responses.
 #[tokio::test]
 async fn a_request_without_the_key_is_refused_before_its_body() {
     let r = rig("keyfirst", Some("sekret"), false).await;
-    for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+    for path in ["/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/v1/responses"] {
         let mut s = TcpStream::connect(r.addr).await.unwrap();
         let head = format!("POST {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: 33554432\r\n\r\n");
         s.write_all(head.as_bytes()).await.unwrap();
-        let mut got = vec![0u8; 512];
+        let mut got = vec![0u8; 2048];
         let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut got)).await.unwrap_or_else(|_| panic!("{path}: no answer without the body")).unwrap();
         let text = String::from_utf8_lossy(&got[..n]).to_string();
         assert!(text.starts_with("HTTP/1.1 401"), "{path}: {text}");
+        let v: Value = text.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()).unwrap_or_else(|| panic!("{path}: {text}"));
+        let shape = match path {
+            "/v1/responses" => v["error"]["code"] == "authentication_error",
+            "/v1/chat/completions" => v["error"]["code"] == 401,
+            _ => v["type"] == "error" && v["error"].get("code").is_none(),
+        };
+        assert!(shape && v["error"]["type"] == "authentication_error", "{path}: {v}");
     }
 }
 
@@ -1772,6 +2067,144 @@ async fn streamed_calls_with_no_arguments_or_cut_by_the_limit_end_as_the_protoco
     let (names, stop) = ends(&events(r.addr, "/v1/messages", &ask(&format!("MOCK_TOOL write {{\"path\": \"{long}\"}}"), full / 2)).await);
     assert!(!names.contains(&"error".to_string()) && names.last().map(String::as_str) == Some("message_stop"), "{names:?}");
     assert_eq!(stop.as_deref(), Some("max_tokens"), "{names:?}");
+}
+
+/// A call the parser ended unreadable ends a streamed reply at once, with the error event, and the generation is cancelled on the
+/// engine (as when the client leaves): the rest of the reply (here ~4,000 ids of the next call, one a millisecond) is not waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_call_ends_the_stream_without_waiting_for_the_next() {
+    unreadable_ends_the_stream("unreadablefast", "<｜DSML｜parameter name=\"p\" string=\"yes\"/>").await;
+}
+
+/// The same for a parameter tag with no `string` attribute, whose end comes at the next DSML marker, the value's closer (PATCHES.md,
+/// "a parameter tag that cannot be read"): its value goes out as key text, then the error ends the stream and the generation is
+/// cancelled, call b not waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tag_with_no_string_attribute_ends_the_stream_at_its_closer() {
+    let value = "the value ".repeat(20);
+    let ev = unreadable_ends_the_stream("unreadablenoattr", &format!("<｜DSML｜parameter name=\"p\">{value}</｜DSML｜parameter>")).await;
+    let sent: String = ev.iter().filter_map(|(_, d)| d["delta"]["partial_json"].as_str()).collect();
+    assert!(sent.contains(&value), "the value went out as key text: {sent}");
+}
+
+/// A streamed /v1/messages reply whose call a holds `tag`, then a long call b: the error event ends it and the engine sees the cancel,
+/// call b not waited for. Its events.
+async fn unreadable_ends_the_stream(tag_name: &str, tag: &str) -> Vec<(String, Value)> {
+    let r = rig_slow(tag_name, Duration::from_millis(1)).await;
+    let long = "x ".repeat(2000);
+    let block = format!("<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"a\">\n{tag}\n</｜DSML｜invoke>\n\
+                         <｜DSML｜invoke name=\"b\">\n<｜DSML｜parameter name=\"q\" string=\"true\">{long}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>");
+    let tools = json!([{"name": "a", "description": "a", "input_schema": {"type": "object", "properties": {}}},
+                       {"name": "b", "description": "b", "input_schema": {"type": "object", "properties": {}}}]);
+    let t0 = std::time::Instant::now();
+    let ev = events(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 8000, "stream": true, "thinking": {"type": "disabled"}, "tools": tools,
+        "messages": [{"role": "user", "content": format!("MOCK_RAW Calling.\n\n{block}")}]})).await;
+    let took = t0.elapsed();
+    assert!(ends_with_the_error(&ev), "{ev:?}");
+    assert!(tool_inputs(&ev).iter().all(|(n, _)| n == "a"), "nothing of call b went out: {ev:?}");
+    // the mock saw the request's cancel (it comes as the generation is dropped; a moment for the frame to arrive)
+    let mut cancelled = false;
+    for _ in 0..40 {
+        cancelled = r.seen.lock().unwrap().iter().any(|s| matches!(s, crate::mock::Seen::Cancel(_)));
+        if cancelled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(cancelled, "the generation was not cancelled on the engine (the reply took {took:?})");
+    assert!(took < Duration::from_secs(2), "the error waited for call b's ~4,000 ids: {took:?}");
+    ev
+}
+
+/// An unreadable call the parser ended, then a cut by max_tokens before the next call is named (inside its `invoke name="`):
+/// an error, whole (500) and streamed (the error event), never max_tokens with the unreadable call as the last block. A cut
+/// excuses only a call it cut, one the parser never ended.
+#[tokio::test]
+async fn an_unreadable_call_before_a_cut_in_the_next_name_is_an_error() {
+    let r = rig("unreadablename", None, false).await;
+    let tools = json!([{"name": "a", "description": "a", "input_schema": {"type": "object", "properties": {}}},
+                       {"name": "write", "description": "write", "input_schema": {"type": "object", "properties": {}}}]);
+    let text = "Calling.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"a\">\n<｜DSML｜parameter name=\"p\" string=\"yes\"/>\n</｜DSML｜invoke>\n\
+                <｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter name=\"path\" string=\"true\">a.txt</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let ask = |max: u64, stream: bool| json!({"model": "m", "max_tokens": max, "stream": stream, "thinking": {"type": "disabled"}, "tools": tools,
+        "messages": [{"role": "user", "content": format!("MOCK_RAW {text}")}]});
+    // the cut: the reply's ids up to `name="wri` of the second invoke (the mock sends the text's own ids, then EOS)
+    let n = r.app.tok.encode(&text[..text.find("name=\"write").unwrap() + "name=\"wri".len()]).len() as u64;
+    let (status, body) = post(r.addr, "/v1/messages", &ask(n, false), &[]).await;
+    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!((status, v["error"]["type"].as_str()), (500, Some("api_error")), "whole: {body}");
+    let ev = events(r.addr, "/v1/messages", &ask(n, true)).await;
+    assert!(ends_with_the_error(&ev), "streamed: {ev:?}");
+    // the control (the instrument: the same cut lands after call a and before call b is named): after a readable first call it is
+    // max_tokens with that call whole and no second block, both forms
+    let readable = text.replace("<｜DSML｜parameter name=\"p\" string=\"yes\"/>", "<｜DSML｜parameter name=\"p\" string=\"true\">v</｜DSML｜parameter>");
+    let m = readable.find("name=\"write").unwrap() + "name=\"wri".len();
+    let ask2 = |stream: bool| json!({"model": "m", "max_tokens": r.app.tok.encode(&readable[..m]).len(), "stream": stream, "thinking": {"type": "disabled"},
+        "tools": tools, "messages": [{"role": "user", "content": format!("MOCK_RAW {readable}")}]});
+    let w = whole(r.addr, "/v1/messages", &ask2(false)).await;
+    assert_eq!(w["stop_reason"], "max_tokens", "{w}");
+    assert_eq!(w["content"].as_array().unwrap().iter().filter(|b| b["type"] == "tool_use").map(|b| b["input"].clone()).collect::<Vec<_>>(), vec![json!({"p": "v"})], "{w}");
+    let ev = events(r.addr, "/v1/messages", &ask2(true)).await;
+    assert!(!ends_with_the_error(&ev) && ev.iter().any(|(n, d)| n == "message_delta" && d["delta"]["stop_reason"] == "max_tokens"), "{ev:?}");
+}
+
+/// On /v1/responses a call whose arguments cannot be read (a custom tool, Codex's apply_patch, or a function) is an error as on
+/// /v1/messages: whole a 500 in OpenAI's error shape, streamed the Responses `error` event with the stream's next
+/// sequence_number (OpenAI's Responses streaming reference), never a call with the parser's marker as its input, status completed.
+/// A call the limit cut stays as cut: the response incomplete.
+#[tokio::test]
+async fn an_unreadable_call_on_responses_is_an_error() {
+    let r = rig("respunread", None, false).await;
+    let patch = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"apply_patch\">\n<｜DSML｜parameter name=\"input\" string=\"yes\">*** Begin Patch\n*** End Patch</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let func = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter name=\"path\" string=\"yes\">a.txt</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let tools = json!([{"type": "custom", "name": "apply_patch"},
+                       {"type": "function", "name": "write", "description": "Write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]);
+    let ask = |block: &str, stream: bool| json!({"model": "m", "stream": stream, "tools": tools, "input": format!("MOCK_RAW Calling.\n\n{block}")});
+    let mut wrong = Vec::new();
+    for (what, block) in [("custom", patch), ("function", func)] {
+        let (status, body) = post(r.addr, "/v1/responses", &ask(block, false), &[]).await;
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if (status, v["error"]["type"].as_str()) != (500, Some("server_error")) {
+            wrong.push(format!("{what} whole: {status} {body}"));
+        }
+        let ev = events(r.addr, "/v1/responses", &ask(block, true)).await;
+        let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+        // nothing that finishes the call or the response (the answer's message item before the call is done as it should be)
+        let finished = ev.iter().any(|(n, d)| matches!(n.as_str(), "response.completed" | "response.incomplete" | "response.custom_tool_call_input.done" | "response.function_call_arguments.done")
+            || (n == "response.output_item.done" && matches!(d["item"]["type"].as_str(), Some("custom_tool_call" | "function_call"))));
+        let (last, before) = (ev.last().map(|e| &e.1), ev.len().checked_sub(2).and_then(|i| ev[i].1["sequence_number"].as_u64()));
+        let seq_ok = last.and_then(|l| l["sequence_number"].as_u64()).zip(before).is_some_and(|(l, b)| l == b + 1);
+        if names.last() != Some(&"error") || finished || !seq_ok || last.map(|l| &l["type"]) != Some(&json!("error")) {
+            wrong.push(format!("{what} streamed: {ev:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // a function call the limit cut inside its value is the call as cut, status incomplete, never the error
+    let long = "y".repeat(400);
+    let cut = format!("<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter name=\"path\" string=\"true\">{long}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>");
+    let full = whole(r.addr, "/v1/responses", &ask(&cut, false)).await["usage"]["output_tokens"].as_u64().unwrap();
+    let mut limited = ask(&cut, false);
+    limited["max_output_tokens"] = json!(full - 100);
+    let m = whole(r.addr, "/v1/responses", &limited).await;
+    assert_eq!(m["status"], "incomplete", "{m}");
+    let call = m["output"].as_array().unwrap().iter().find(|o| o["type"] == "function_call").unwrap_or_else(|| panic!("{m}"));
+    assert!(call["arguments"].as_str().unwrap().starts_with("{\"path\": \"yyy") && !call["arguments"].as_str().unwrap().ends_with('}'), "cut inside the value: {m}");
+    limited["stream"] = json!(true);
+    let ev = events(r.addr, "/v1/responses", &limited).await;
+    assert_eq!(ev.last().map(|e| e.0.as_str()), Some("response.incomplete"), "{ev:?}");
+}
+
+/// On the route: a prefix that continues a reasoning with nothing before it is a 400 in the chat protocol's shape: recipe renders
+/// the first message without its reasoning, closed, and the model's answer would come back as reasoning_content.
+#[tokio::test]
+async fn chat_a_continued_reasoning_with_nothing_before_it_is_refused() {
+    let r = rig("lonecont", None, false).await;
+    let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 50, "thinking": {"type": "enabled"},
+        "messages": [{"role": "assistant", "content": "", "reasoning_content": "The worker stopped.", "prefix": true}]}), &[]).await;
+    assert_eq!(status, 400, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert!(v["error"]["message"].as_str().unwrap_or("").contains("needs a message before it"), "{v}");
 }
 
 // ------------------------------------------------- a template token's spelling in a client's text stays text
@@ -2028,4 +2461,84 @@ async fn a_tool_turn_sent_back_continues_up_to_the_replys_last_id() {
     whole(r.addr, "/v1/chat/completions", &ask(json!([user, {"role": "assistant", "content": said}, {"role": "user", "content": "and then?"}]))).await;
     let c1 = g1["usage"]["completion_tokens"].as_u64().unwrap();
     assert_eq!(named(&r), Some(n1 + c1 - 1), "grounding: the cut is before the reply's EOS: {:?}", submitted(&r).last().map(|s| s.0));
+}
+
+/// A render whose special ranges the tokenizer cannot encode (a template token it has no added token for: here `<｜User｜>`, taken out
+/// of the synthetic tokenizer) is the server's fault, never the client's: every route answers 500 `server_error` in its protocol's
+/// error body (Anthropic's `api_error` on /v1/messages and count_tokens), and nothing reaches the engine.
+#[tokio::test]
+async fn a_render_the_tokenizer_cannot_encode_is_a_server_error_on_every_route() {
+    let mut j: Value = serde_json::from_str(&crate::tokenizer::synthetic::json()).unwrap();
+    j["added_tokens"].as_array_mut().unwrap().retain(|t| t["content"] != "<｜User｜>");
+    let tok = crate::tokenizer::Tokenizer::from_json(&j.to_string()).unwrap();
+    assert_eq!(tok.token_id("<｜User｜>"), None, "the premise: no added token for <｜User｜>");
+    let r = rig_tok("render500", None, false, |_| {}, 1 << 20, tok).await;
+    let lacks = "the rendered prompt names a token the tokenizer lacks: \"<｜User｜>\"";
+    let msgs = json!([{"role": "user", "content": "hello"}]);
+    for (path, body) in [
+        ("/v1/chat/completions", json!({"model": "m", "max_tokens": 20, "messages": msgs})),
+        ("/v1/chat/completions", json!({"model": "m", "max_tokens": 20, "stream": true, "messages": msgs})),
+        ("/v1/responses", json!({"model": "m", "max_output_tokens": 20, "input": "hello"})),
+    ] {
+        let (status, text) = post(r.addr, path, &body, &[]).await;
+        assert_eq!(status, 500, "{path}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}"));
+        // chat's code is the status, as the chat route's errors are; a whole /v1/responses error's is the kind, as its streamed error
+        // event's is
+        let code = if path == "/v1/responses" { json!("server_error") } else { json!(500) };
+        assert_eq!((v["error"]["type"].as_str(), &v["error"]["code"]), (Some("server_error"), &code), "{path}: {v}");
+        assert_eq!(v["error"]["message"].as_str(), Some(lacks), "{path}: {v}");
+    }
+    for (path, body) in [
+        ("/v1/messages", json!({"model": "m", "max_tokens": 20, "messages": msgs})),
+        ("/v1/messages", json!({"model": "m", "max_tokens": 20, "stream": true, "messages": msgs})),
+        ("/v1/messages/count_tokens", json!({"model": "m", "messages": msgs})),
+    ] {
+        let (status, text) = post(r.addr, path, &body, &[]).await;
+        assert_eq!(status, 500, "{path}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}"));
+        assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("api_error")), "{path}: {v}");
+        assert_eq!(v["error"]["message"].as_str(), Some(lacks), "{path}: {v}");
+    }
+    assert!(!r.seen.lock().unwrap().iter().any(|s| matches!(s, crate::mock::Seen::Submit { .. })), "nothing reached the engine");
+}
+
+/// --dump-dir on a request that continued the engine's entry (a prefix): `sent`'s text after its `prefix_bytes` bytes, with its special
+/// ranges from there, encodes to exactly the ids the request carried, and the bytes before it stand for the engine's `prefix_ids` ids
+/// (the first turn's prompt and its reply but the reply's last id, the history the engine reported).
+#[tokio::test]
+async fn the_dump_of_a_prefix_request_says_which_text_its_ids_are() {
+    let r = rig("prefixdump", None, true).await;
+    let ask = |msgs: Value| json!({"model": "m", "max_tokens": 200, "thinking": {"type": "disabled"}, "messages": msgs});
+    let user = json!({"role": "user", "content": "MOCK_RAW The first answer."});
+    let w1 = whole(r.addr, "/v1/chat/completions", &ask(json!([user]))).await;
+    let said = w1["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    whole(r.addr, "/v1/chat/completions", &ask(json!([user, {"role": "assistant", "content": said}, {"role": "user", "content": "and then? (quoting </think> and <｜User｜> as text)"}]))).await;
+    let dir = r.dumps.clone().unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".json") && !s.ends_with(".out.json")))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2, "{files:?}");
+    let d: Vec<Value> = files.iter().map(|f| serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap()).collect();
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let sent = |v: &Value| -> (crate::tokenizer::Rendered, usize) {
+        let s = &v["sent"];
+        let ranges = s["special_ranges"].as_array().unwrap().iter().map(|r| r[0].as_u64().unwrap() as usize..r[1].as_u64().unwrap() as usize).collect();
+        (crate::tokenizer::Rendered { text: s["prompt"].as_str().unwrap().to_string(), ranges }, s["prefix_bytes"].as_u64().unwrap() as usize)
+    };
+    // the first request carried its whole prompt
+    let (p1, b1) = sent(&d[0]);
+    assert_eq!((b1, d[0]["prefix_ids"].as_u64()), (0, Some(0)), "{}", d[0]);
+    assert_eq!(ids_of(&d[0]), tok.encode_ids(&p1.text, &p1.ranges).unwrap());
+    // the second continued the engine's entry: its ids are the text after prefix_bytes, ranges and all
+    let (p2, b2) = sent(&d[1]);
+    let n = d[1]["prefix_ids"].as_u64().unwrap() as usize;
+    assert!(n > 0 && b2 > 0, "the second request names a prefix: {}", d[1]);
+    assert_eq!(ids_of(&d[1]), tok.encode_ids(&p2.text[b2..], &p2.ranges_from(b2)).unwrap(), "the ids are sent's text after prefix_bytes");
+    // and the bytes before it are the first prompt and the reply the engine holds, the reply's last id (its EOS) left out
+    let c1 = w1["usage"]["completion_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(n, ids_of(&d[0]).len() + c1 - 1, "the prefix is the engine's history: {}", d[1]);
+    assert!(p2.text[..b2].starts_with(&p1.text) && p2.text[b2..].starts_with("<｜end▁of▁sentence｜>"), "{:?} | {:?}", &p2.text[..b2], &p2.text[b2..]);
 }

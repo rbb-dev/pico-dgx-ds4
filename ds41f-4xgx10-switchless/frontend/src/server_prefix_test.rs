@@ -314,6 +314,26 @@ async fn a_saved_table_over_256_sessions_survives_a_restart_with_no_request() {
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
 }
 
+/// The start's log line for a table an older build saved (layout `DSFT0004`): refused, the table starts empty, and the line says it is
+/// an earlier layout of this table, not a damaged or foreign file (which reads "not a saved table").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_of_an_older_layout_is_logged_as_such() {
+    let file = saved_table("oldlayout", 2).await;
+    let mut bytes = std::fs::read(&file).unwrap();
+    let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
+    let path = std::env::temp_dir().join(format!("dsfront-prefix-{}-oldlayout2.sock", std::process::id()));
+    let app = App::new(super::tests::cfg(), tok, EngineClient::start_with(path, true));
+    bytes[..8].copy_from_slice(b"DSFT0004");
+    crate::session::write_table(&file, &bytes).unwrap();
+    assert_eq!(app.load_sessions(&file, 3600), "session table: none taken (an older table layout (DSFT0004): not loaded; this build starts clean)");
+    assert_eq!(app.sessions.lock().unwrap().len(), 0);
+    bytes[..8].copy_from_slice(b"GARBAGE!");
+    crate::session::write_table(&file, &bytes).unwrap();
+    assert_eq!(app.load_sessions(&file, 3600), "session table: none taken (not a saved table)");
+    assert_eq!(app.sessions.lock().unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
 /// The same, with the table loaded before the engine connects (the order of the start): the HELLO that comes later sets the limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_loaded_before_the_engines_hello_keeps_every_session() {

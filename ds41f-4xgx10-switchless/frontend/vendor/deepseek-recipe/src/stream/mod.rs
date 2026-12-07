@@ -56,8 +56,9 @@ impl std::error::Error for StreamError {}
 /// Unless the stream ends with a [`StreamError`], [`StreamProcessor`] produces
 /// `Start` first and `Finish` last, each exactly once. A tool call produces
 /// `ToolCallBegin`, then `ToolCallNamed`, then zero or more
-/// `ToolCallArgumentsDelta` chunks; output truncated inside a tool call ends
-/// that sequence early.
+/// `ToolCallArgumentsDelta` chunks and one `ToolCallArgumentsEnd`; output
+/// truncated inside a tool call ends that sequence early, without the
+/// `ToolCallArgumentsEnd`.
 ///
 /// `logprobs` holds the log probabilities of the tokens of the decoded text the
 /// content comes from. Content split from one decoded text carries the log
@@ -86,6 +87,11 @@ pub enum OutputChunk {
     ToolCallNamed { tool_name: String },
     /// A piece of the JSON arguments of the open tool call.
     ToolCallArgumentsDelta { arguments: String },
+    /// The last piece of the open tool call's arguments: the parser read the
+    /// end of the call (or a tag it cannot read, which ends the call as
+    /// arguments no JSON reader takes). A call the output ends inside, such
+    /// as one the length limit cuts, gets none.
+    ToolCallArgumentsEnd { arguments: String },
     /// Output ends.
     Finish {
         finish_reason: FinishReason,

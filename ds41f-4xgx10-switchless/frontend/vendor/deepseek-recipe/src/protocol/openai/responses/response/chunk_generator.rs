@@ -447,7 +447,8 @@ impl ChunkGenerator for ResponsesChunkGenerator {
                 self.next_tool_call_index += 1;
                 self.open_item(item, &mut events);
             }
-            OutputChunk::ToolCallArgumentsDelta { arguments: delta } => {
+            OutputChunk::ToolCallArgumentsDelta { arguments: delta }
+            | OutputChunk::ToolCallArgumentsEnd { arguments: delta } => {
                 if let Some(output_index) = self.active
                     && let ResponsesOutputItem::FunctionCall { id, arguments, .. } =
                         &mut self.response.output[output_index]

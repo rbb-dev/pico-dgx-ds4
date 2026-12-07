@@ -184,6 +184,26 @@ async fn on_a_reasoning_loop_ends_the_reasoning_and_the_model_answers() {
     assert_eq!((*p0, *p1), (950, 1000), "the request's top_p (0.95 by default) and the follow-up's: {s:?}");
 }
 
+/// A repaired reply with log-probabilities: the model's own tokens have theirs, the reasoning's before the repair and the answer's of
+/// the follow-up (which asks for them too); the `</think>` written in between has none, and breaks neither list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repaired_reply_keeps_its_logprobs() {
+    let r = rig("onlogprobs", true).await;
+    let mut b = chat_body("MOCK_THINK_LOOP", false);
+    b["logprobs"] = json!(true);
+    b["top_logprobs"] = json!(2);
+    let (status, body) = post(r.addr, "/v1/chat/completions", b).await;
+    assert!(status.contains("200"), "{status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let (reasoning, answer) = reasoning_and_answer(&v);
+    assert_eq!((answer.as_str(), &r.app.repair.json()["repaired"]), (ANSWER, &json!(1)), "{v}");
+    let bytes = |k: &str| -> Vec<u8> {
+        v["choices"][0]["logprobs"][k].as_array().into_iter().flatten().flat_map(|t| t["bytes"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8)).collect()
+    };
+    assert_eq!(String::from_utf8_lossy(&bytes("content")), answer, "the answer's");
+    assert_eq!(String::from_utf8_lossy(&bytes("reasoning_content")), reasoning, "the reasoning's");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_a_streamed_reply_goes_from_reasoning_to_the_answer() {
     let r = rig("stream", true).await;
@@ -496,7 +516,8 @@ async fn a_follow_up_sent_whole_keeps_a_quoted_template_token_as_text() {
 }
 
 /// A continued reasoning whose text ends in a typed `</think>` is still the reasoning: its loop is a reasoning loop, which Loop Repair
-/// closes, and the model answers; the typed `</think>` never ends the reasoning.
+/// closes, and the model answers. The typed `</think>` is text, never the control token that would close the reasoning at once.
+/// The image hold is covered by the image twin below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continued_reasoning_that_types_its_end_is_repaired() {
     let r = rig("typedend", true).await;
@@ -509,6 +530,33 @@ async fn a_continued_reasoning_that_types_its_end_is_repaired() {
     let (reasoning, answer) = reasoning_and_answer(&v);
     assert!(reasoning.contains("The final answer."), "{v}");
     assert_eq!(answer, ANSWER, "{v}");
+}
+
+/// A continued reasoning with an image whose text ends in a typed `</think>` (the image hold): the reply starts in the reasoning
+/// (recipe's stage), so the request keeps its images for Loop Repair; the loop is repaired and the follow-up carries the same images,
+/// byte for byte. A start read from the prompt's text would put the typed `</think>` in the answer: the images would not be held,
+/// the follow-up could not be sent ("the request's images are no longer held"), and the reply would end unrepaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_reasoning_with_an_image_that_types_its_end_is_repaired_with_its_images() {
+    for (kind, tag) in [(VisionKind::Engine, "typedend-pixels"), (VisionKind::Container, "typedend-rows")] {
+        let r = rig_with(tag, true, true, Some(kind), TOKEN_DELAY).await;
+        let (status, body) = post(r.addr, "/v1/chat/completions", json!({"messages": [user_with_image("MOCK_THINK_LOOP"),
+            {"role": "assistant", "content": "", "reasoning_content": "Checking the worker. </think>", "prefix": true}],
+            "thinking": {"type": "enabled"}, "max_tokens": 2000})).await;
+        assert!(status.contains("200"), "{tag}: {status} {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(r.app.repair.json()["repaired"], 1, "{tag}: {v}");
+        let (reasoning, answer) = reasoning_and_answer(&v);
+        assert!(reasoning.contains("The final answer."), "{tag}: {v}");
+        assert_eq!(answer, ANSWER, "{tag}: {v}");
+        let s = submits(&r);
+        assert_eq!(s.len(), 2, "{tag}: the request and its follow-up: {s:?}");
+        let (Seen::Submit { session: s0, images: i0, .. }, Seen::Submit { session: s1, prefix, images: i1, .. }) = (&s[0], &s[1]) else { unreachable!() };
+        assert_eq!((s0, prefix, i0, i1), (s1, &None, &true, &true), "{tag}: the follow-up goes whole, with its images: {s:?}");
+        let parts = image_parts(&r);
+        assert_eq!(parts.len(), 2, "{tag}");
+        assert_eq!(parts[0], parts[1], "{tag}: the same images, byte for byte");
+    }
 }
 
 /// A continued answer with an image in thinking mode: its reply is the answer from its first id, so a loop in it is ended by

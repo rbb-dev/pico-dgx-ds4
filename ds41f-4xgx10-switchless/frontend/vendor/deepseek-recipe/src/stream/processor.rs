@@ -389,7 +389,7 @@ impl PendingOutput {
                 Some(OutputChunk::ToolCallArgumentsDelta { arguments })
             }
             OutputAction::ToolCallArgumentsEnd { closing_text } => {
-                is_first_piece.then(|| OutputChunk::ToolCallArgumentsDelta {
+                is_first_piece.then(|| OutputChunk::ToolCallArgumentsEnd {
                     arguments: closing_text.to_string(),
                 })
             }
@@ -643,7 +643,8 @@ mod tests {
                     assert!(name.is_empty(), "a tool call is named once");
                     name.clone_from(tool_name);
                 }
-                OutputChunk::ToolCallArgumentsDelta { arguments } => {
+                OutputChunk::ToolCallArgumentsDelta { arguments }
+                | OutputChunk::ToolCallArgumentsEnd { arguments } => {
                     let (name, call_arguments) = calls.last_mut().expect("a tool call is open");
                     assert!(!name.is_empty(), "arguments follow the tool name");
                     call_arguments.push_str(arguments);
