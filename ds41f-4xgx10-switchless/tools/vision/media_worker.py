@@ -64,6 +64,9 @@ p.add_argument("--max-request-bytes", type=int, default=72 << 20)
 p.add_argument("--max-image-pixels", type=int, default=40_000_000)
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
+# The most one URL's download may take, whole (urllib's own timeout is per socket operation: a server that sends a byte every few
+# seconds never trips it, and the worker serves one request at a time).
+p.add_argument("--fetch-timeout-s", type=float, default=30)
 a = p.parse_args()
 Image.MAX_IMAGE_PIXELS = a.max_image_pixels
 
@@ -293,7 +296,10 @@ def fetch(record, max_bytes=None, kind="image", into=None):
     url = record.get("url")
     if isinstance(url, str) and url.startswith(("http://", "https://")):
         import http.client
-        from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener
+        import time
+        from urllib.parse import urlsplit
+        from urllib.request import (HTTPDefaultErrorHandler, HTTPErrorProcessor, HTTPHandler, HTTPRedirectHandler, HTTPSHandler,
+                                    OpenerDirector, Request, UnknownHandler)
 
         class Http(HTTPHandler):
             def http_open(self, req):
@@ -303,21 +309,36 @@ def fetch(record, max_bytes=None, kind="image", into=None):
             def https_open(self, req):
                 return self.do_open(_pinned(http.client.HTTPSConnection, kind), req, context=self._context)
 
-        with build_opener(Http, Https).open(Request(url, headers={"User-Agent": "dsgx10-vision/1"}), timeout=20) as r:
-            if into is None:
-                b = r.read(limit + 1)
-                if len(b) > limit:
-                    raise MediaError("%s larger than %d bytes" % (kind, limit))
-                return b
-            total = 0
+        class Redirect(HTTPRedirectHandler):  # a redirect goes on only to http(s), through the same checked connection
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if urlsplit(newurl).scheme not in ("http", "https"):
+                    raise MediaError("%s url redirects to a scheme other than http(s)" % kind)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        # only these handlers: build_opener would add FTP and file handlers too, which a redirect could reach unchecked
+        opener = OpenerDirector()
+        for h in (Http(), Https(), Redirect(), HTTPDefaultErrorHandler(), HTTPErrorProcessor(), UnknownHandler()):
+            opener.add_handler(h)
+        deadline = time.monotonic() + a.fetch_timeout_s
+
+        def piece(r, n):  # what has arrived (one receive, at most n bytes); past the deadline the download stops
+            if time.monotonic() > deadline:
+                raise MediaError("%s url took longer than %g s to download" % (kind, a.fetch_timeout_s))
+            return r.read1(n)
+
+        with opener.open(Request(url, headers={"User-Agent": "dsgx10-vision/1"}), timeout=min(20, a.fetch_timeout_s)) as r:
+            total, parts = 0, []
             while True:
-                piece = r.read(_PIECE)
-                if not piece:
-                    return total
-                total += len(piece)
+                b = piece(r, _PIECE)
+                if not b:
+                    return b"".join(parts) if into is None else total
+                total += len(b)
                 if total > limit:
                     raise MediaError("%s larger than %d bytes" % (kind, limit))
-                into.write(piece)
+                if into is None:
+                    parts.append(b)
+                else:
+                    into.write(b)
     if isinstance(url, str) and url and not url.startswith("data:"):
         raise MediaError("%s url must be a data: URL or http(s)" % kind)  # no local paths over the API
     src = record.get("source")

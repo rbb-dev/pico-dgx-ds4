@@ -6,6 +6,7 @@ to that address. A fake resolver answers a public address and then 127.0.0.1 (a 
 import http.server
 import socket
 import threading
+import time
 import unittest
 
 from test_encoder_limits import load_media_worker
@@ -95,6 +96,49 @@ class FetchTests(unittest.TestCase):
         with self.assertRaisesRegex(self.enc.MediaError, "not a public address"):
             self.enc.fetch({"url": "http://outside.test/redirect"})
         self.assertEqual(self.connects, [(PUBLIC, 80), (PUBLIC, 80)], "the redirect's target was never connected to")
+
+    def test_a_redirect_to_another_scheme_is_refused_and_never_connected(self):
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "ftp://inside.test:22/x")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.serve(Redirect)
+        self.answers["outside.test"] = [PUBLIC]
+        self.answers["inside.test"] = ["10.1.2.3"]
+        with self.assertRaisesRegex(self.enc.MediaError, "other than http"):
+            self.enc.fetch({"url": "http://outside.test/redirect"})
+        self.assertEqual(self.connects, [(PUBLIC, 80)], "nothing past the redirect was connected to (an FTP handler would have)")
+
+    def test_a_slow_download_stops_at_its_deadline(self):
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "40")
+                self.end_headers()
+                for _ in range(40):  # a byte every 0.1 s: never a 20 s silence, 4 s in all
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(0.1)
+
+            def log_message(self, *args):
+                pass
+
+        self.serve(Slow)
+        self.answers["slow.test"] = [PUBLIC]
+        self.enc.a.fetch_timeout_s = 1.0
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(self.enc.MediaError, "longer than"):
+            self.enc.fetch({"url": "http://slow.test/a.png"})
+        self.assertLess(time.monotonic() - t0, 3.0, "stopped at the deadline, not when the sender finished")
 
 
 if __name__ == "__main__":
