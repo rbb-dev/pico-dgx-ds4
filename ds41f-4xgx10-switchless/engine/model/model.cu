@@ -105,6 +105,18 @@ bool wide_sh() {
   return u;
 }
 
+// The experts' up kernel in a step of 2 to 16 rows: past its first wave a block takes the next task when it is free (MoeCfg::dyn), so a
+// block that starts late (the FFN's mix exchange holds its SM until the other Sparks post) finds little left to do, where a fixed
+// share of the tasks would keep it busy after the others have ended. The same bits. DSGB10_MOE_QUEUE=0, a test control: fixed shares.
+bool moe_queue() {
+  static const bool u = [] {
+    const char* e = getenv("DSGB10_MOE_QUEUE");
+    if (e && e[0] && std::strcmp(e, "0") && std::strcmp(e, "1")) die("model: DSGB10_MOE_QUEUE=%s (0 or 1)", e);
+    return !(e && e[0] == '0');
+  }();
+  return u;
+}
+
 // DSGB10_WIDE_AR=1|2: a wide step's all-reduces (the attention's bf16 partials, the FFN's fp32 ones) run as
 // comm::allreduce_bulk_* (each quarter reduced on one rank, then all-gathered) followed by the separate hc_post and
 // hc_pre kernels, instead of ops::allreduce_hc, in which every rank receives the other three partials whole. The same
@@ -728,6 +740,10 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   if (opt.n_layers > opt.first_layer)
     std::printf("moe: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n", code_bytes / 1048576.0,
                 100 * code_share / (opt.n_layers - opt.first_layer));
+  if (rank == 0) {
+    std::printf("model: the experts' up kernel in steps of 2..16 rows: %s (DSGB10_MOE_QUEUE=%d)\n",
+                moe_queue() ? "the task queue, claimed as a task starts" : "fixed shares", moe_queue() ? 1 : 0);
+  }
   if (!opt.ablit.empty()) {
     ablit::load(ab, opt.ablit, rank);
     if (rank == 0) std::printf("model: runtime abliteration from %s\n", opt.ablit.c_str());
@@ -1287,6 +1303,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   } else {
     dsk::MoeCfg mc{};
     mc.down = R == 1 ? 2 : 4;
+    mc.dyn = R > 1 && moe_queue();
     if (R == 1 && dsk::amoe_on()) mc.carveout = 100;  // DSK_AMOE: the all-reduce below is the other half
     dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess, &in_d->rows);
   }

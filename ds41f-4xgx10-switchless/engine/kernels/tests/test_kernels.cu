@@ -1,6 +1,6 @@
 // Correctness of the decode kernels against reference data from tests/gen_ref.py.
 // usage: test_kernels [data dir, default ~/dsgb10-data/kerneltests ("" for it)]
-//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|rg|prefill|p_fp8|p_small|p_16|p_moe]
+//                     [only: act_quant|fp8|<fp8 name>|moe|mcode|woa|head|head4|headrg|norm|normgemv|wqb2|router|rows16|rg|nmoe|prefill|p_fp8|p_small|p_16|p_moe]
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -1787,7 +1787,7 @@ static void test_rows16_moe() {
     CUDA_CHECK(cudaDeviceSynchronize());
     return std::make_pair(host(yo, (size_t)16 * D), host(ws16, wsb));
   };
-  for (int up16 : {0, 2}) {
+  for (int up16 : {0, 2, 4}) {
     size_t runs = 0, bad = 0;
     for (int grid : {0, 1, 7, 13, 48, 200}) {
       dsk::MoeCfg cs{};
@@ -3336,6 +3336,377 @@ static void test_bulk() {
   CUDA_CHECK(cudaDeviceSynchronize());
 }
 
+// ---- nmoe: the experts of a step of 2 to 16 rows as the engine launches them: dsk::moe_routed on 384 logits a row, the scales' 1-bit
+// code, up 0 and down 4 up to 8 rows, up16 4 and down16 2 above. No reference file is needed (Lr's stand-ins).
+//   test_kernels "" nmoe                  the bits
+//   TK_NARROW=1   test_kernels "" nmoe    the times: NARROW lines, one a case, then the verdict
+//   TK_NARROW=ncu test_kernels "" nmoe    eight calls at 16 rows and 40 experts, for a profiler
+struct NMoe {
+  static constexpr int kE = 384, kPool = 128, kI = 576, kD = 5120, kR = 16;
+  dsk::MoeWeights mixed{}, model{};  // the same weights; scales whose groups are raw from never to always (by expert), or one in 50 as the model's
+  uint8_t *dq, *dqs;
+  float *logits, *bias, *wts;
+  int* idx;
+  size_t wsb = dsk::moe_workspace_bytes();
+
+  NMoe() {
+    const size_t w13 = (size_t)kI * kD / 2, s13 = (size_t)kI * kD / 32, w2b = (size_t)kD * kI / 2, s2b = (size_t)kD * kI / 32;
+    auto tile8 = [&](const char* name, int N, int K) {
+      Npy w = Lr(name);
+      uint8_t *dw = dev(w), *t = dev_alloc<uint8_t>(w.data.size());
+      dsk::tile_fp8(dw, t, N, K, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      cudaFree(dw);
+      return (const uint8_t*)t;
+    };
+    uint32_t rr = 2468;
+    auto rnd = [&]() { rr = rr * 1664525u + 1013904223u; return rr >> 8; };
+    auto scales = [&](size_t per, uint32_t one_in) {  // [kPool][per], tiled: groups of 32 bytes
+      std::vector<uint8_t> h(kPool * per);
+      for (int e = 0; e < kPool; ++e)
+        for (size_t gi = 0; gi < per / 32; ++gi) {
+          uint8_t* grp = &h[e * per + gi * 32];
+          for (int i = 0; i < 32; ++i) grp[i] = rnd() % 5 < 3 ? 120 : 121;
+          if (one_in ? rnd() % one_in == 0 : rnd() % 11 < (uint32_t)(e % 12)) grp[rnd() % 32] = (uint8_t)(116 + rnd() % 4 + (rnd() & 1) * 6);
+        }
+      return (const uint8_t*)to_dev(h);
+    };
+    auto code = [&](dsk::MoeWeights& w) {
+      const size_t n13 = dsk::scale_code_words(kPool, kI, kD / 32), n2 = dsk::scale_code_words(kPool, kD, kI / 32);
+      uint32_t* c = dev_alloc<uint32_t>(2 * n13 + n2);
+      int b1, b3, b2;
+      dsk::scale_code(w.s1, kPool, kI, kD / 32, c, &b1, 0);
+      dsk::scale_code(w.s3, kPool, kI, kD / 32, c + n13, &b3, 0);
+      dsk::scale_code(w.s2, kPool, kD, kI / 32, c + 2 * n13, &b2, 0);
+      w.c1 = {c, (uint32_t)b1 * 0x01010101u}, w.c3 = {c + n13, (uint32_t)b3 * 0x01010101u}, w.c2 = {c + 2 * n13, (uint32_t)b2 * 0x01010101u};
+    };
+    dsk::MoeWeights w{};
+    w.w1 = dev_fill16(kPool * w13, 1), w.w3 = dev_fill16(kPool * w13, 3), w.w2 = dev_fill16(kPool * w2b, 5);
+    w.sh_w1 = tile8("moe_shw1", kI, kD), w.sh_s1 = dev(Lr("moe_shs1"));
+    w.sh_w3 = tile8("moe_shw3", kI, kD), w.sh_s3 = dev(Lr("moe_shs3"));
+    w.sh_w2 = tile8("moe_shw2", kD, kI), w.sh_s2 = dev(Lr("moe_shs2"));
+    mixed = model = w;
+    mixed.s1 = scales(s13, 0), mixed.s3 = scales(s13, 0), mixed.s2 = scales(s2b, 0);
+    model.s1 = scales(s13, 50), model.s3 = scales(s13, 50), model.s2 = scales(s2b, 50);
+    code(mixed), code(model);
+    Npy x = Lr("moe_x");
+    auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(x.as<uint16_t>(), kD)));
+    dq = dev_alloc<uint8_t>((size_t)kR * kD), dqs = dev_alloc<uint8_t>((size_t)kR * kD / 32);
+    dsk::act_quant(dx, kR, kD, dq, dqs, 0);
+    logits = dev_alloc<float>((size_t)kR * kE), bias = dev_alloc<float>(kE), wts = dev_alloc<float>(kR * 6);
+    idx = dev_alloc<int>(kR * 6);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(dx);
+  }
+  // The rows' logits: their six picks far above the rest. union_of > 0: the picks walk round union_of experts (all of them met when
+  // 6 rows >= union_of); else route 0 spread (96 experts), 1 shared (ids under 40), 2 copy-like (four experts common to every row)
+  static const char* name(int route) { return route == 0 ? "spread" : route == 1 ? "shared" : "copy-like"; }
+  void route(int route, int union_of = 0) {
+    std::vector<float> l((size_t)kR * kE, -30.f);
+    for (int r = 0; r < kR; ++r)
+      for (int k = 0; k < 6; ++k) {
+        const int i = r * 6 + k;
+        const int e = union_of ? (i % union_of * 37 + 11) % kPool : route == 0 ? (i * 37 + 11) % kPool : route == 1 ? (r * 3 + k * 5) % 40
+                      : k < 4 ? k * 11 + 2 : 40 + 20 * (k - 4) + r / 5;
+        l[(size_t)r * kE + e] = 0.4f + 0.3f * (float)((k * 5 + r) % 6) + 0.013f * (float)r;
+      }
+    CUDA_CHECK(cudaMemcpy(logits, l.data(), l.size() * 4, cudaMemcpyHostToDevice));
+  }
+  static dsk::MoeCfg cfg(int m, bool queue) {  // model.cu's
+    dsk::MoeCfg c{};
+    c.down = m == 1 ? 2 : 4;
+    c.dyn = queue;
+    return c;
+  }
+  void call(int r0, int m, const dsk::MoeWeights& w, uint8_t* ws, float* y, const dsk::MoeCfg& c, cudaStream_t st) const {
+    dsk::moe_routed(dq + (size_t)r0 * kD, dqs + (size_t)r0 * kD / 32, m, logits + (size_t)r0 * kE, bias, kE, 1.5f, w, ws, y, c, st, idx, wts);
+  }
+};
+
+// One block that keeps its SM for ns nanoseconds, as the FFN's mix exchange does while it waits for the other Sparks: 512 threads, one
+// polling, the rest at a barrier, with enough live registers that no block of an up kernel fits beside it. out (host memory): [1] its
+// start and [2] its end (GPU clock, ns), [0] set once it runs.
+__global__ void __launch_bounds__(512, 1) k_nmoe_hold(const uint32_t* src, unsigned long long ns, volatile unsigned long long* out, uint32_t* sink) {
+  __shared__ uint32_t end;
+  uint32_t v[48];
+#pragma unroll
+  for (int i = 0; i < 48; ++i) v[i] = reinterpret_cast<const volatile uint32_t*>(src)[(threadIdx.x + i) & 1023];
+  if (threadIdx.x == 0) {
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    out[1] = t0;
+    __threadfence_system();
+    out[0] = 1;
+    do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    while (t - t0 < ns);
+    out[2] = t;
+    end = (uint32_t)t;
+  }
+  __syncthreads();
+  uint32_t a = end;  // known only now, so the 48 values stay in registers until here
+#pragma unroll
+  for (int i = 0; i < 48; ++i) a = (a ^ v[i]) * 2654435761u;
+  if (a == 1u) *sink = a;
+}
+
+struct NMoeArm {
+  const char *part, *sched;
+  dsk::MoeCfg cfg;
+  bool hold;
+  std::vector<double> us{};
+  double med() const { return at(0.5); }
+  double at(double q) const {
+    std::vector<double> s(us);
+    std::sort(s.begin(), s.end());
+    return s[std::min(s.size() - 1, (size_t)(q * (double)s.size()))];
+  }
+};
+
+// The times. Every call starts with the L2 evicted; the arms of a case take turns, so a drift meets them alike; median of kReps.
+// hold=1: k_nmoe_hold took an SM before the call, for as long as the case's up kernel takes alone with fixed shares.
+static void time_nmoe(NMoe& n) {
+  constexpr int kReps = 31, kD = NMoe::kD;
+  uint8_t* ws = dev_alloc<uint8_t>(n.wsb);
+  float* y = dev_alloc<float>((size_t)NMoe::kR * kD);
+  uint8_t* evict = dev_alloc<uint8_t>(kEvictBytes);
+  uint32_t *src = dev_alloc<uint32_t>(1024), *sink = dev_alloc<uint32_t>(1);
+  unsigned long long* flag;
+  CUDA_CHECK(cudaHostAlloc(&flag, 4 * sizeof *flag, cudaHostAllocMapped));
+  cudaStream_t sm, sh;
+  int lo = 0, hi = 0;
+  CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&sm, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&sh, cudaStreamNonBlocking, hi));
+  cudaEvent_t e0, e1;
+  CUDA_CHECK(cudaEventCreate(&e0));
+  CUDA_CHECK(cudaEventCreate(&e1));
+  cudaFuncAttributes fa{};
+  CUDA_CHECK(cudaFuncGetAttributes(&fa, k_nmoe_hold));
+  printf("NARROW-HOLD threads=512 registers=%d (48 or more, or a 9-16-row up block fits beside it and nothing is held)\n", fa.numRegs);
+  g_fail += fa.numRegs < 48;
+  auto run = [&](int m, const dsk::MoeCfg& c, double hold_us) {
+    CUDA_CHECK(cudaMemsetAsync(evict, 1, kEvictBytes, sm));
+    CUDA_CHECK(cudaStreamSynchronize(sm));
+    volatile unsigned long long* f = flag;
+    if (hold_us > 0) {
+      f[0] = 0;
+      k_nmoe_hold<<<1, 512, 0, sh>>>(src, (unsigned long long)(hold_us * 1e3), flag, sink);
+      CUDA_CHECK(cudaGetLastError());
+      const auto t0 = std::chrono::steady_clock::now();
+      while (!f[0])
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) die("test_kernels nmoe: the holder did not start");
+    }
+    CUDA_CHECK(cudaEventRecord(e0, sm));
+    n.call(0, m, n.model, ws, y, c, sm);
+    CUDA_CHECK(cudaEventRecord(e1, sm));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+    CUDA_CHECK(cudaStreamSynchronize(sh));
+    float ms = 0;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+    return 1e3 * (double)ms;
+  };
+  struct Fit { double n = 0, x = 0, y = 0, xx = 0, xy = 0; };  // a kernel's time over the experts of the call
+  double loss16 = 0, qloss16 = 0, qalone16 = 0;
+  for (int m : {4, 8, 12, 16}) {
+    std::vector<std::pair<std::string, Fit>> fits;
+    for (int u : {20, 40, 54, 70}) {
+      if (6 * m < u) continue;  // m rows cannot pick that many
+      n.route(0, u);
+      auto arm = [&](const char* part, const char* sched, bool queue, int grid, bool hold) {
+        dsk::MoeCfg c = NMoe::cfg(m, queue);
+        c.up_grid = grid;
+        c.phases = !strcmp(part, "up") ? 1 : !strcmp(part, "down") ? 2 : 3;
+        return NMoeArm{part, sched, c, hold};
+      };
+      std::vector<NMoeArm> arms;
+      for (int hold = 0; hold < 2; ++hold) {
+        arms.push_back(arm("both", "static", false, 0, hold));
+        arms.push_back(arm("both", "static-again", false, 0, hold));
+        arms.push_back(arm("both", "queue", true, 0, hold));
+        arms.push_back(arm("both", "grid47", false, 47, hold));
+      }
+      arms.push_back(arm("up", "static", false, 0, false));
+      arms.push_back(arm("up", "queue", true, 0, false));
+      arms.push_back(arm("down", "today", false, 0, false));
+      arms.push_back(arm("down", "today-again", false, 0, false));
+      const size_t kUpArm = 8;
+      for (auto& a : arms) run(m, a.cfg, 0);  // warm; the workspace then holds this route's activations for the down alone
+      run(m, arms[0].cfg, 0);
+      std::vector<double> t;
+      for (int i = 0; i < 9; ++i) t.push_back(run(m, arms[kUpArm].cfg, 0));
+      std::sort(t.begin(), t.end());
+      const double hold_us = t[t.size() / 2];
+      double held = 0;
+      for (int i = 0; i < kReps; ++i)
+        for (auto& a : arms) {
+          a.us.push_back(run(m, a.cfg, a.hold ? hold_us : 0));
+          if (a.hold) held = (double)(flag[2] - flag[1]) * 1e-3;
+        }
+      for (const auto& a : arms) {
+        printf("NARROW m=%d u=%d part=%s sched=%s hold=%d med_us=%.1f p10_us=%.1f p90_us=%.1f n=%zu held_us=%.0f\n", m, u, a.part, a.sched,
+               a.hold, a.med(), a.at(0.1), a.at(0.9), a.us.size(), a.hold ? held : 0.0);
+        if (strcmp(a.part, "both")) {
+          const std::string k = std::string(a.part) + " sched=" + a.sched;
+          auto it = std::find_if(fits.begin(), fits.end(), [&](const auto& p) { return p.first == k; });
+          if (it == fits.end()) fits.emplace_back(k, Fit{}), it = fits.end() - 1;
+          Fit& f = it->second;
+          f.n += 1, f.x += u, f.y += a.med(), f.xx += (double)u * u, f.xy += u * a.med();
+        }
+      }
+      const double st = arms[0].med(), sloss = arms[4].med() - st, qloss = arms[6].med() - st;
+      printf("NARROW-QUEUE m=%d u=%d null_us=%.1f null_held_us=%.1f static_loses_us=%.1f queue_loses_us=%.1f grid47_loses_us=%.1f queue_alone_us=%+.1f "
+             "grid47_alone_us=%+.1f\n", m, u, arms[1].med() - st, arms[5].med() - arms[4].med(), sloss, qloss, arms[7].med() - st, arms[2].med() - st,
+             arms[3].med() - st);
+      if (m == 16 && (u == 40 || u == 54)) loss16 += sloss / 2, qloss16 += qloss / 2, qalone16 += (arms[2].med() - st) / 2;
+    }
+    std::vector<double> slope, fixed;  // the down kernel's, twice
+    double up_fixed = 0;                // the up kernel's (fixed shares)
+    for (const auto& [k, f] : fits) {
+      const double d = f.n * f.xx - f.x * f.x;
+      if (d <= 0) continue;
+      const double b = (f.n * f.xy - f.x * f.y) / d, mb = k[0] == 'u' ? 2.973 : 1.490;  // an expert's MB: w1 + w3, or w2
+      printf("NARROW-FIT m=%d part=%s points=%.0f fixed_us=%.1f us_an_expert=%.2f gb_s=%.0f\n", m, k.c_str(), f.n, (f.y - b * f.x) / f.n, b, mb * 1e3 / b);
+      if (k.rfind("down sched=today", 0) == 0) slope.push_back(b), fixed.push_back((f.y - b * f.x) / f.n);
+      if (k == "up sched=static") up_fixed = (f.y - b * f.x) / f.n;
+    }
+    // The 9..16-row down kernel against the best reader of this shape measured (245 GB/s, 6.08 us an expert): over that bar by more
+    // than the null, it costs more an expert than its bytes. Whether a rewrite pays also takes ncu's share of barrier stalls in it
+    // (TK_NARROW=ncu). The ms are a 16-row step's down kernel alone, 40 layers of 53 experts.
+    if (m == 16 && slope.size() == 2) {
+      const double b = (slope[0] + slope[1]) / 2, null = std::fabs(slope[0] - slope[1]), bar = 1490.0 / 245, over = b - bar;
+      printf("NARROW-VERDICT DOWN rows=16 us_an_expert=%.2f gb_s=%.0f bar_us=%.2f null_us=%.2f fixed_us=%.1f up_fixed_us=%.1f "
+             "over_ms_a_16_row_step_down_alone=%+.2f slope_over_bar=%s\n", b, 1490.0 / b, bar, null, (fixed[0] + fixed[1]) / 2, up_fixed,
+             over * 53 * 40 / 1e3, over > null ? "yes" : "NO");
+    }
+  }
+  printf("NARROW-VERDICT QUEUE rows=16 experts=40,54 static_loses_us=%.1f reproduced=%s queue_loses_us=%.1f queue_alone_us=%+.1f queue_mends=%s\n", loss16,
+         loss16 < 100 ? "NO" : loss16 <= 170 ? "yes" : "yes-above-170", qloss16, qalone16, qloss16 < 0.5 * loss16 && qalone16 < 5 ? "yes" : "NO");
+  CUDA_CHECK(cudaDeviceSynchronize());
+  cudaFree(ws), cudaFree(y), cudaFree(evict), cudaFree(src), cudaFree(sink);
+  CUDA_CHECK(cudaFreeHost(flag));
+  CUDA_CHECK(cudaEventDestroy(e0));
+  CUDA_CHECK(cudaEventDestroy(e1));
+  CUDA_CHECK(cudaStreamDestroy(sm));
+  CUDA_CHECK(cudaStreamDestroy(sh));
+}
+
+static void test_nmoe() {
+  const char* mode = getenv("TK_NARROW");
+  const bool timed = mode && !strcmp(mode, "1"), ncu = mode && !strcmp(mode, "ncu");
+  if (mode && mode[0] && !timed && !ncu) die("test_kernels nmoe: TK_NARROW=%s (1 or ncu)", mode);
+  NMoe n;
+  constexpr int kD = NMoe::kD, kR = NMoe::kR;
+  if (timed) return time_nmoe(n);
+  uint8_t* ws = dev_alloc<uint8_t>(n.wsb);
+  float* y = dev_alloc<float>((size_t)kR * kD);
+  if (ncu) {
+    n.route(0, 40);
+    for (int i = 0; i < 8; ++i) {
+      n.call(0, 16, n.model, ws, y, NMoe::cfg(16, false), 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    cudaFree(ws), cudaFree(y);
+    return;
+  }
+  printf("nmoe: the experts of steps of 2..16 rows as served (the scale code, up16 4, down16 2)\n");
+  using Out = std::pair<std::vector<float>, std::vector<uint8_t>>;  // the outputs, the workspace with the two counters at its end
+  auto once = [&](int m, const dsk::MoeCfg& c) {
+    CUDA_CHECK(cudaMemset(ws, 0xAB, n.wsb - 2 * sizeof(int)));  // the counters stay as the last call left them
+    CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)kR * kD * 4));
+    n.call(0, m, n.mixed, ws, y, c, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return Out(host(y, (size_t)kR * kD), host(ws, n.wsb));
+  };
+  auto same = [](const Out& a, const Out& b) {
+    return !memcmp(a.first.data(), b.first.data(), a.first.size() * 4) && a.second == b.second;
+  };
+  // The queue gives the fixed shares' outputs, activations and (zero) counters, twice running; every row count uses the one workspace.
+  for (int route = 0; route < 3; ++route) {
+    n.route(route);
+    for (int m : {2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) {
+      size_t runs = 0, bad = 0;
+      for (int grid : {0, 47, 13}) {
+        dsk::MoeCfg cs = NMoe::cfg(m, false), cq = NMoe::cfg(m, true);
+        cs.up_grid = cq.up_grid = grid;
+        const Out a = once(m, cs);
+        for (int rep = 0; rep < 2; ++rep) ++runs, bad += !same(a, once(m, cq));
+      }
+      // the control: counters that start at 5 lose five tasks, which must show; the call after it must be right again
+      const Out a = once(m, NMoe::cfg(m, false));
+      const int five[2] = {5, 0};
+      CUDA_CHECK(cudaMemcpy(ws + n.wsb - sizeof five, five, sizeof five, cudaMemcpyHostToDevice));
+      const bool seen = !same(a, once(m, NMoe::cfg(m, true))), back = same(a, once(m, NMoe::cfg(m, true)));
+      g_fail += bad != 0 || !seen || !back;
+      printf("  queue == static, %-9s M=%2d %s %zu of %zu runs differ; CONTROL counters at 5: %s, the next call %s\n", NMoe::name(route), m,
+             !bad && seen && back ? "ok  " : "FAIL", bad, runs, seen ? "differs" : "NOT SEEN", back ? "equal" : "DIFFERS");
+    }
+  }
+  // The 9..16-row kernels against calls of 8 rows and of the rest (k_moe_up, k_moe_down): every output, and nothing written past the rows; on
+  // the scale code and on the raw scales. The control: one of row 8's input scales changed (an odd block's, in the MMA's upper half).
+  {
+    uint8_t* ws8 = dev_alloc<uint8_t>(n.wsb);
+    float* yr = dev_alloc<float>((size_t)kR * kD);
+    uint8_t* sc8 = n.dqs + (size_t)8 * kD / 32 + 1;
+    const uint8_t was = host(sc8, 1)[0], other = was + 1;
+    for (int set = 0; set < 2; ++set)
+      for (int route = 0; route < 3; ++route) {
+        n.route(route);
+        const dsk::MoeWeights& w = set ? n.model : n.mixed;
+        dsk::MoeWeights raw = w;
+        raw.c1 = raw.c2 = raw.c3 = dsk::ScaleCode{};
+        for (int m = 9; m <= 16; ++m) {
+          CUDA_CHECK(cudaMemset(yr, 0xFF, (size_t)kR * kD * 4));
+          n.call(0, 8, w, ws8, yr, NMoe::cfg(8, false), 0);
+          n.call(8, m - 8, w, ws8, yr + (size_t)8 * kD, NMoe::cfg(m - 8, false), 0);
+          auto differ = [&](const dsk::MoeWeights& mw) {
+            CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)kR * kD * 4));
+            n.call(0, m, mw, ws, y, NMoe::cfg(m, true), 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            return diffd(y, yr, (size_t)kR * kD);
+          };
+          const size_t dc = differ(w), dr = differ(raw);
+          CUDA_CHECK(cudaMemcpy(sc8, &other, 1, cudaMemcpyHostToDevice));
+          const size_t dx = differ(w);
+          CUDA_CHECK(cudaMemcpy(sc8, &was, 1, cudaMemcpyHostToDevice));
+          const bool ok = !dc && !dr && dx;
+          g_fail += !ok;
+          printf("  m rows == 8 + rest, %-9s %s M=%2d %s outputs differing: code %zu, raw %zu; CONTROL %zu (must be > 0)\n", NMoe::name(route),
+                 set ? "model scales" : "mixed scales", m, ok ? "ok  " : "FAIL", dc, dr, dx);
+        }
+      }
+    cudaFree(ws8), cudaFree(yr);
+    n.route(2);
+  }
+  // the queue in a captured graph, replayed, with a call of another row count between two replays (as two step graphs alternate)
+  cudaStream_t s;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  for (int m : {4, 16}) {
+    const Out a = once(m, NMoe::cfg(m, false));
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+    n.call(0, m, n.mixed, ws, y, NMoe::cfg(m, true), s);
+    CUDA_CHECK(cudaStreamEndCapture(s, &g));
+    CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+    size_t bad = 0;
+    for (int rep = 0; rep < 4; ++rep) {
+      if (rep == 2) once(m == 4 ? 9 : 3, NMoe::cfg(m == 4 ? 9 : 3, true));
+      CUDA_CHECK(cudaMemset(ws, 0xAB, n.wsb - 2 * sizeof(int)));
+      CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)kR * kD * 4));
+      CUDA_CHECK(cudaDeviceSynchronize());
+      CUDA_CHECK(cudaGraphLaunch(ge, s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      bad += !same(a, Out(host(y, (size_t)kR * kD), host(ws, n.wsb)));
+    }
+    g_fail += bad != 0;
+    printf("  queue == static, in a graph M=%2d %s %zu of 4 replays differ\n", m, bad ? "FAIL" : "ok  ", bad);
+    CUDA_CHECK(cudaGraphExecDestroy(ge));
+    CUDA_CHECK(cudaGraphDestroy(g));
+  }
+  CUDA_CHECK(cudaStreamDestroy(s));
+  cudaFree(ws), cudaFree(y);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);  // lines reach a log file even if a check aborts
   g_dir = argc > 1 && argv[1][0] ? argv[1] : std::string(getenv("HOME")) + "/dsgb10-data/kerneltests";
@@ -3366,6 +3737,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "prefill" || only == "p_tune") test_pf_tune_env();
   if (only == "bulk") test_bulk();  // the bulk-copy pilot (not in the full run)
   if (only.empty() || only == "upx" || only == "rg") test_upx();
+  if (only.empty() || only == "nmoe") test_nmoe();  // the experts of steps of 2 to 16 rows as served; TK_NARROW=1: timed instead
   if (only == "rg") test_rg();  // the exact shared steps' row-group kernels (not in the full run: it times every kernel)
   printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
   return g_fail != 0;

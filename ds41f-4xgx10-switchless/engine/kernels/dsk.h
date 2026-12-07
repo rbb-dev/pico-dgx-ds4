@@ -338,8 +338,8 @@ struct MoeCfg {
   int carveout = -1;     // moe_down's shared-memory carveout preference at up to 8 rows (percent; -1: none, or DSK_CARVEOUT's)
   int phases = 3;        // bit 0: moe_up, bit 1: moe_down (benchmarks)
   bool dyn = false;      // true: moe_up's tasks past the first wave go to whichever CTA is free (a counter
-                         // in the workspace); false: CTA b takes tasks b, b + grid, ... Same bits; the queue
-                         // measured the same as the static schedule in the decode chain (docs/engine.md).
+                         // in the workspace); false: CTA b takes tasks b, b + grid, ... Same bits. The engine
+                         // sets it in steps of 2..16 rows; at one row it measured the same (docs/engine.md).
   int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
                              // fastest pair at 9, 12 and 16 rows (README, 9-16 rows)
 };
