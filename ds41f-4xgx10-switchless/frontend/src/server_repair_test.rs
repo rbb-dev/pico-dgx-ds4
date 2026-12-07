@@ -407,3 +407,17 @@ async fn a_loop_at_the_end_of_max_tokens_never_goes_over_it() {
     }
 }
 
+
+/// On the recipe routes the reasoning ends at the model's own `</think>`, not at its spelling: a reasoning loop that writes
+/// `</think>` out in plain tokens is still in the reasoning, so Loop Repair closes it and the model answers. Read from the text,
+/// the spelling ended the reasoning, Loop Repair refused, and the guard ended the reply in the loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reasoning_that_spells_its_end_is_still_repaired() {
+    let r = rig("spelledend", true).await;
+    let (status, body) = post(r.addr, "/v1/messages", json!({"model": "m", "max_tokens": 2000, "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "messages": [{"role": "user", "content": "MOCK_THINK_LOOP_SPELLED"}]})).await;
+    assert!(status.contains("200"), "{status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let text: String = v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect();
+    assert_eq!((text.as_str(), &r.app.repair.json()["repaired"]), (ANSWER, &json!(1)), "{v}");
+}

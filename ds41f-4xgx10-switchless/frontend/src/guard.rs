@@ -5,11 +5,13 @@
 pub struct StopMatcher {
     stops: Vec<String>,
     buf: String,
+    /// The stop string that ended the text (`matched`)
+    hit: Option<String>,
 }
 
 impl StopMatcher {
     pub fn new(stops: Vec<String>) -> Self {
-        StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: String::new() }
+        StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: String::new(), hit: None }
     }
 
     /// Text that can be passed on, and whether a stop string ended it.
@@ -18,8 +20,9 @@ impl StopMatcher {
             return (s.to_string(), false);
         }
         self.buf.push_str(s);
-        if let Some(p) = self.stops.iter().filter_map(|st| self.buf.find(st.as_str())).min() {
+        if let Some((p, st)) = self.stops.iter().filter_map(|st| self.buf.find(st.as_str()).map(|p| (p, st))).min_by_key(|&(p, _)| p) {
             let out = self.buf[..p].to_string();
+            self.hit = Some(st.clone());
             self.buf.clear();
             return (out, true);
         }
@@ -37,6 +40,11 @@ impl StopMatcher {
         let out = self.buf[..n].to_string();
         self.buf.drain(..n);
         (out, false)
+    }
+
+    /// The stop string that ended the text, once one has.
+    pub fn matched(&self) -> Option<&str> {
+        self.hit.as_deref()
     }
 
     /// End of the stream: the held-back tail is ordinary text after all.

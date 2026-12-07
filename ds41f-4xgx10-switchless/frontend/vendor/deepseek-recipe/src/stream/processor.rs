@@ -192,6 +192,40 @@ where
                 }
             }
 
+            // The token IDs the decoder still buffers when the stream ends are
+            // output too: decode them as they are (upstream PR #16, ported).
+            if stop_sequence.is_none()
+                && let Some(decoder) = decoder.as_mut()
+            {
+                let decoded = match decoder.finish() {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+                for decoded in decoded {
+                    if !started {
+                        let start = OutputChunk::Start { system_fingerprint: None, prompt_usage };
+                        for protocol_chunk in generator.generate(start).await {
+                            yield Ok(protocol_chunk);
+                        }
+                        started = true;
+                    }
+                    let kind = if decoded.is_special_token { ChunkKind::SpecialToken } else { ChunkKind::PlainTokens };
+                    completion_usage.completion_tokens += decoded.token_count;
+                    let actions = parser.feed(&decoded.content, kind);
+                    pending.push(decoded.content, decoded.logprobs.map(Arc::from));
+                    for protocol_chunk in pending.apply_actions(actions, &mut generator).await {
+                        yield Ok(protocol_chunk);
+                    }
+                    stop_sequence = pending.take_stop_sequence();
+                    if stop_sequence.is_some() {
+                        break;
+                    }
+                }
+            }
+
             if !started {
                 let start = OutputChunk::Start { system_fingerprint: None, prompt_usage };
                 for protocol_chunk in generator.generate(start).await {
@@ -744,6 +778,24 @@ mod tests {
                 ),
                 ("get_current_weather", "{}"),
             ],
+        );
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
+    async fn self_closing_parameters_carry_an_empty_value() {
+        let block = r#"<｜DSML｜tool_calls>
+<｜DSML｜invoke name="get_current_weather">
+<｜DSML｜parameter name="location" string="true"/>
+<｜DSML｜parameter name="unit" string="false"/>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>"#;
+        let output = format!("{PREAMBLE}\n\n{block}");
+        let chunks = parse_characters(&output, ParsingOptions::default()).await;
+        assert_eq!(content(&chunks), PREAMBLE);
+        assert_tool_calls(
+            &chunks,
+            &[("get_current_weather", r#"{"location": "", "unit": null}"#)],
         );
         assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
     }

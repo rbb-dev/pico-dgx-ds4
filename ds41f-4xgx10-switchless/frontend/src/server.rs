@@ -142,6 +142,8 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     governor: Mutex<crate::session::Governor>,
     think_end_id: Option<u32>,
+    /// `｜DSML｜`, the model's own token in every tool-call marker (a reply read as ids tells a call from its spelling by it)
+    dsml_id: Option<u32>,
     counter: AtomicU64,
     /// Loop Repair's switch and counts (repair.rs)
     pub repair: crate::repair::LoopRepair,
@@ -150,6 +152,7 @@ pub struct App {
 impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
         let think_end_id = tok.token_id("</think>");
+        let dsml_id = tok.token_id(crate::encoding::DSML);
         let repair = crate::repair::LoopRepair::new(cfg.loop_repair, cfg.loop_repair_file.clone());
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
@@ -168,6 +171,7 @@ impl App {
             sessions: Mutex::new(table),
             governor: Mutex::new(Default::default()),
             think_end_id,
+            dsml_id,
             counter: AtomicU64::new(0),
             repair,
         });
@@ -594,7 +598,7 @@ pub struct Prepared {
     pub key_label: String,
     /// `Some(true)`: the request named the ablit name; None: it follows the default.
     pub ablit: Option<bool>,
-    /// The reply also goes out as raw text (`Gen::take_raw`), for the routes whose replies deepseek-recipe writes
+    /// The reply also goes out as its ids (`Gen::take_raw_ids`), for the routes whose replies deepseek-recipe writes
     /// (/v1/messages, /v1/responses); the chat route's parser runs either way.
     pub raw: bool,
 }
@@ -962,6 +966,7 @@ impl Finish {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Usage {
     prompt: usize,
     cached: u32,
@@ -1010,6 +1015,14 @@ struct Gen {
     gen_bytes: Vec<u8>,
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
+    /// The stop string that ended the answer, on the recipe routes (the bridge reports it: stop_reason stop_sequence)
+    stop_seq: Option<String>,
+    /// The model's own `</think>` came (`in_answer`)
+    past_reasoning: bool,
+    /// The model's own `｜DSML｜` after `<` came in the answer of a request with tools: a tool-call block (`in_answer`)
+    in_calls: bool,
+    /// The request has tools, so recipe opens tool-call blocks (`Prepared::tools`)
+    parse_calls: bool,
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
@@ -1031,10 +1044,54 @@ struct Gen {
     raw: Option<RawOut>,
 }
 
+/// The reply as recipe's decoder takes it: its ids, recipe telling the model's control tokens from the same text spelled in plain
+/// tokens. An id goes once the stop matcher has passed all of its text; a stop string that ends inside an id's text sends what
+/// passed of it as text, with the count of the ids the stop ends.
 #[derive(Default)]
 struct RawOut {
-    text: String,
-    tokens: usize,
+    /// The ids not taken yet (`Gen::take_raw_ids`)
+    ids: Vec<u32>,
+    /// Ids whose text the stop matcher still holds, each with its text's length in bytes
+    held: std::collections::VecDeque<(u32, usize)>,
+    /// Text the stop matcher passed that is not matched with a held id yet
+    passed: String,
+    /// At a stop string: the text passed of the id it ends inside and the count of the ids it ends (`Gen::take_raw_tail`)
+    tail: Option<(String, usize)>,
+}
+
+impl RawOut {
+    /// An id whose text (`n` bytes) went into the stop matcher.
+    fn hold(&mut self, id: u32, n: usize) {
+        self.held.push_back((id, n));
+    }
+
+    /// Text the stop matcher passed; `stop`: a stop string ends the reply right after it. The ids go whose text has all passed, up
+    /// to the last one that has text of its own: an id with none holds bytes of a character a later id completes, and goes with it.
+    fn pass(&mut self, text: &str, stop: bool) {
+        self.passed.push_str(text);
+        let (mut take, mut bytes, mut sum) = (0, 0, 0);
+        for (k, &(_, n)) in self.held.iter().enumerate() {
+            sum += n;
+            if sum > self.passed.len() {
+                break;
+            }
+            if n > 0 {
+                (take, bytes) = (k + 1, sum);
+            }
+        }
+        self.passed.drain(..bytes);
+        self.ids.extend(self.held.drain(..take).map(|(id, _)| id));
+        if stop {
+            self.tail = Some((std::mem::take(&mut self.passed), self.held.len()));
+            self.held.clear();
+        }
+    }
+
+    /// The reply ended without a stop string: every id still held goes.
+    fn release_all(&mut self) {
+        self.ids.extend(self.held.drain(..).map(|(id, _)| id));
+        self.passed.clear();
+    }
 }
 
 /// What it takes to send a request again with its whole prompt: the request as it went (without its ids), what the dashboard shows
@@ -1082,9 +1139,6 @@ impl Gen {
                             continue;
                         }
                         self.kept = self.ids.len();
-                        if let Some(r) = self.raw.as_mut() {
-                            r.tokens += 1;
-                        }
                         let tb = self.app.tok.token_bytes(id);
                         self.gen_bytes.extend_from_slice(tb);
                         self.gen_ends.push(self.gen_bytes.len());
@@ -1096,7 +1150,25 @@ impl Gen {
                         }
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
-                        let (pass, hit) = self.stopper.push(&text);
+                        if let Some(r) = self.raw.as_mut() {
+                            r.hold(id, text.len());
+                        }
+                        // on the recipe routes stop strings apply to the answer only, as recipe matches them: the reasoning, the
+                        // model's own tokens and a tool-call block (recipe reads nothing of the answer after one) pass the matcher by
+                        let (pass, hit) = if self.raw.is_none() || self.in_answer(id) {
+                            self.stopper.push(&text)
+                        } else {
+                            let mut t = self.stopper.finish();
+                            t.push_str(&text);
+                            (t, false)
+                        };
+                        // a stop in the answer is the reply's stop sequence (the bridge reports it as Anthropic does)
+                        if hit && self.raw.is_some() {
+                            self.stop_seq = self.stopper.matched().map(str::to_string);
+                        }
+                        if let Some(r) = self.raw.as_mut() {
+                            r.pass(&pass, hit);
+                        }
                         self.feed(&pass, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
@@ -1111,7 +1183,7 @@ impl Gen {
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 // Loop Repair: a loop in the reasoning ends the reasoning, not the reply (once)
-                                let repair = self.app.repair.on() && !self.repaired && self.repair.is_some() && self.parser.in_reasoning();
+                                let repair = self.app.repair.on() && !self.repaired && self.repair.is_some() && self.in_reasoning();
                                 eprintln!(
                                     "req {}: repetition loop after {} tokens; {}",
                                     self.req_id,
@@ -1131,10 +1203,10 @@ impl Gen {
                         }
                     }
                     // the images go with a follow-up only while the reasoning can still loop
-                    if self.repair_images.is_some() && !self.repairing && (self.stopped.is_some() || !self.parser.in_reasoning()) {
+                    if self.repair_images.is_some() && !self.repairing && (self.stopped.is_some() || !self.in_reasoning()) {
                         self.repair_images = None;
                     }
-                    if !out.is_empty() || self.raw.as_ref().is_some_and(|r| !r.text.is_empty()) {
+                    if !out.is_empty() || self.raw.as_ref().is_some_and(|r| !r.ids.is_empty() || r.tail.is_some()) {
                         return None;
                     }
                 }
@@ -1194,10 +1266,27 @@ impl Gen {
                         self.flush(out);
                     }
                     self.parser.finish(out);
+                    // a reply read as ids (the recipe routes): recipe's parser tells a call from its spelling by the
+                    // model's own tokens, the text parser reads text and cannot, so the finish comes from the engine and the ids:
+                    // a tool-call block left open is length whatever ended it; a stop string in the answer is the stop,
+                    // whatever the engine ran on to; otherwise the engine's limit is length (as Anthropic and OpenAI
+                    // answer), and recipe decides between a call and a stop
+                    let finish = if self.raw.is_some() {
+                        let ended = matches!(d.reason, DoneReason::Stop | DoneReason::Cancelled);
+                        if self.calls_open() {
+                            Finish::Length
+                        } else if self.stop_seq.is_some() {
+                            // a stop string in the answer came first, whatever the engine ran on to before the cancel reached it
+                            Finish::Stop
+                        } else if !ended {
+                            Finish::Length
+                        } else {
+                            self.stopped.unwrap_or(Finish::Stop)
+                        }
                     // a call closed without its end marker is incomplete whatever ended the reply (the length
                     // limit, an EOS after a malformed call, a stop string, the loop guard): the client must not
                     // take it for a finished one
-                    let finish = if self.parser.calls_truncated() {
+                    } else if self.parser.calls_truncated() {
                         Finish::Length
                     } else if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
@@ -1259,24 +1348,49 @@ impl Gen {
         let mut rest = String::new();
         self.dec.finish(&mut rest);
         let (pass, hit) = self.stopper.push(&rest);
+        if let Some(r) = self.raw.as_mut() {
+            r.pass(&pass, hit);
+        }
         self.feed(&pass, out);
         if !hit {
             let tail = self.stopper.finish();
+            if let Some(r) = self.raw.as_mut() {
+                r.pass(&tail, false);
+                r.release_all();
+            }
             self.feed(&tail, out);
         }
+    }
+
+    /// Whether the reply's ids leave a tool-call block open: a block was opened (`in_calls`) and the model's last `｜DSML｜` token
+    /// is not the one of the block's closer (`</｜DSML｜tool_calls>` or `</｜DSML｜ calls>`, the two recipe's parser takes). A
+    /// spelling of the markers in plain tokens is text and opens nothing.
+    fn calls_open(&self) -> bool {
+        // no block was opened (`in_calls`: recipe's opener, `<` + the model's ｜DSML｜ in a request with tools): a stray closer
+        // or a ｜DSML｜ elsewhere is answer text
+        let Some(dsml) = self.app.dsml_id.filter(|_| self.in_calls) else { return false };
+        let ids = &self.ids[..self.kept];
+        let from = self.app.think_end_id.and_then(|te| ids.iter().position(|&x| x == te)).map_or(0, |p| p + 1);
+        let Some(i) = ids[from..].iter().rposition(|&x| x == dsml).map(|i| from + i) else { return false };
+        let tok = &self.app.tok;
+        let before = tok.decode(&ids[i.saturating_sub(4)..i]);
+        let after = tok.decode(&ids[i + 1..(i + 16).min(ids.len())]);
+        !(before.ends_with("</") && (after.starts_with("tool_calls>") || after.starts_with(" calls>")))
     }
 
     /// Text the stop matcher passed: to the parser, and to the raw text when the reply also goes out raw.
     fn feed(&mut self, text: &str, out: &mut Vec<Delta>) {
         self.parser.push(text, out);
-        if let Some(r) = self.raw.as_mut() {
-            r.text.push_str(text);
-        }
     }
 
-    /// The raw text since the last call and the output ids it stands for; None without `Prepared::raw`.
-    fn take_raw(&mut self) -> Option<(String, usize)> {
-        self.raw.as_mut().map(|r| (std::mem::take(&mut r.text), std::mem::take(&mut r.tokens)))
+    /// The reply's ids since the last call (`RawOut`); None without `Prepared::raw`.
+    fn take_raw_ids(&mut self) -> Option<Vec<u32>> {
+        self.raw.as_mut().map(|r| std::mem::take(&mut r.ids))
+    }
+
+    /// After a stop string: the text that passed of the id it ended inside and the count of the ids it ended.
+    fn take_raw_tail(&mut self) -> Option<(String, usize)> {
+        self.raw.as_mut().and_then(|r| r.tail.take())
     }
 
     /// The engine does not hold the prefix this request continued (`why`: its reason): the whole prompt is tokenised and sent again,
@@ -1337,6 +1451,12 @@ impl Gen {
         eprintln!("req {old} session {}: loop repair: the reasoning ended after {kept} tokens; the answer comes as req {req_id}", self.session_id);
         // the client: the end of the reasoning, so what follows is the answer (on the raw routes deepseek-recipe's parser sees it too)
         self.feed(crate::encoding::THINK_END, out);
+        // the reasoning's end as the model's token when the reply goes out as ids; what the stop matcher held goes with its text
+        if let Some(r) = self.raw.as_mut() {
+            r.ids.extend(self.app.think_end_id);
+            r.held.clear();
+            r.passed.clear();
+        }
         self.cached_before = Some(cached);
         self.ids.clear();
         self.gen_bytes.clear();
@@ -1419,6 +1539,31 @@ impl Gen {
         if self.app.sessions.lock().unwrap().give_up(self.session_id) {
             self.app.engine.release(self.session_id);
         }
+    }
+
+    /// Whether the reply is still in its reasoning. On the recipe routes by the ids, as recipe reads them: the reply started in the
+    /// reasoning, was not repaired, and the model's own `</think>` has not come (its spelling in plain tokens is text). On the chat
+    /// route by its parser.
+    fn in_reasoning(&self) -> bool {
+        match (&self.raw, self.app.think_end_id) {
+            (Some(_), Some(te)) => !self.repaired && self.parser_was_thinking() && !self.ids[..self.kept].contains(&te),
+            _ => self.parser.in_reasoning(),
+        }
+    }
+
+    /// Whether this id's text is the answer's, for the stop matcher on the recipe routes; notes, by the model's own tokens, where the
+    /// reasoning ends and a tool-call block begins.
+    fn in_answer(&mut self, id: u32) -> bool {
+        let reasoning = self.parser_was_thinking() && !self.past_reasoning && !self.repaired;
+        if Some(id) == self.app.think_end_id {
+            self.past_reasoning = true;
+        }
+        // recipe opens a block only at `<` + the model's ｜DSML｜, and only with tools: anywhere else the token is answer text
+        if !reasoning && self.parse_calls && Some(id) == self.app.dsml_id {
+            let before = self.gen_bytes.len().saturating_sub(self.app.tok.token_bytes(id).len());
+            self.in_calls |= self.gen_bytes[..before].ends_with(b"<");
+        }
+        !reasoning && !self.in_calls && !self.app.tok.is_added(id)
     }
 
     /// The reply starts in the reasoning: the prompt ends in `<think>`, or in the reasoning a continuation carries (chat mode's prompt
@@ -1548,6 +1693,10 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        stop_seq: None,
+        past_reasoning: false,
+        in_calls: false,
+        parse_calls: p.tools,
         done: false,
         t0: Instant::now(),
         first_token: None,
@@ -1691,6 +1840,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        stop_seq: None,
+        past_reasoning: false,
+        in_calls: false,
+        parse_calls: p.tools,
         done: false,
         t0: Instant::now(),
         first_token: None,

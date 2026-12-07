@@ -10,8 +10,10 @@
 //! user turn, `MOCK_TOOL <name> <json args>` → that tool call, one call for each such word in the turn (if tools are in the prompt),
 //! `MOCK_RAW <text>` → exactly that text, then EOS (a malformed or hand-made reply), `MOCK_LOOP` → a repeating sentence, `MOCK_THINK_LOOP` → a thinking reply that loops in its reasoning and answers once
 //! the prompt ends the reasoning (`MOCK_THINK_LOOP_TWICE`: the answer loops too; `MOCK_THINK_LOOP_GONE`: the cancelled run's
-//! conversation is dropped after its DONE), `MOCK_LONG <n>` → n numbered filler words, a tool result → a reply
-//! quoting it, anything else → a reply quoting the user.
+//! conversation is dropped after its DONE; `MOCK_THINK_LOOP_SPELLED`: the loop writes `</think>` out in plain tokens), `MOCK_LONG <n>` → n numbered filler words, `MOCK_SPELLED` → an answer quoting a
+//! tool-call block in plain tokens, `MOCK_VALUE_SPELLS_CLOSER` → a real `write` call whose string value spells a parameter's closer
+//! in plain tokens (if tools are in the prompt), a tool result → a reply quoting it, anything else → a reply quoting the user;
+//! `MOCK_FAIL_AFTER <n>` anywhere in the turn: the engine fails the request after n ids.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
 use crate::protocol::{read_frame, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, VERSION, VERSION_PREFIX, VERSION_WAIT};
@@ -465,7 +467,16 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
         script.body.insert_str(0, "[ablit] ");
     }
     let pre = cfg.tok.encode(&script.prefix);
-    let mut body = cfg.tok.encode(&script.body);
+    let plain = |t: &str| -> Vec<u32> { t.chars().flat_map(|c| cfg.tok.encode(c.encode_utf8(&mut [0; 4]))).collect() };
+    let mut body = match script.plain.as_deref().and_then(|p| script.body.find(p).map(|at| (at, at + p.len()))) {
+        Some((a, b)) => {
+            let mut v = cfg.tok.encode(&script.body[..a]);
+            v.extend(plain(&script.body[a..b]));
+            v.extend(cfg.tok.encode(&script.body[b..]));
+            v
+        }
+        None => cfg.tok.encode(&script.body),
+    };
     if !script.endless {
         body.push(1);
     }
@@ -477,6 +488,10 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
         }
         if generated.len() >= s.max_new_tokens as usize {
             break DoneReason::Length;
+        }
+        if script.fail_after.is_some_and(|n| generated.len() >= n) {
+            done.error = "mock: the engine failed mid-reply".into();
+            break DoneReason::Error;
         }
         if s.prompt.len() + generated.len() >= cfg.max_context as usize {
             break DoneReason::Context;
@@ -532,6 +547,11 @@ struct Script {
     /// `MOCK_THINK_LOOP_GONE`: a cancelled run's conversation is dropped right after its DONE (as an entry that left both the store
     /// and the disk tier is), so a request that names it is answered `PrefixGone`
     forget: bool,
+    /// The part of the body encoded one character at a time, so control-token spellings in it are plain tokens: `MOCK_SPELLED`'s
+    /// whole answer (a reply that writes about the template, not one that uses it), `MOCK_VALUE_SPELLS_CLOSER`'s string value
+    plain: Option<String>,
+    /// `MOCK_FAIL_AFTER <n>`: the engine fails the request after n ids (DONE error, mid-reply)
+    fail_after: Option<usize>,
 }
 
 fn snippet(s: &str, n: usize) -> String {
@@ -558,6 +578,7 @@ fn script(prompt: &str) -> Script {
     let mut text = String::new();
     let mut endless = false;
     let mut forget = false;
+    let mut plain = None;
     if let Some(r) = tool_result {
         text.push_str(&format!("The tool returned: {}", snippet(r, 200)));
     } else if let Some(p) = last_user.find("MOCK_RAW ") {
@@ -575,12 +596,29 @@ fn script(prompt: &str) -> Script {
             .collect();
         text.push_str("Calling the tool.");
         text.push_str(&render_tool_calls(&calls));
+    } else if let (true, true) = (last_user.contains("MOCK_VALUE_SPELLS_CLOSER"), has_tools) {
+        // a real call (the model's own tokens) whose string value spells a parameter's closer in plain tokens, as a file that
+        // holds the template does
+        let value = "a</｜DSML｜ parameter>b";
+        text.push_str("Calling the tool.");
+        text.push_str(&render_tool_calls(&[(Value::String("write".into()), serde_json::json!({"content": value}))]));
+        plain = Some(value.to_string());
+    } else if last_user.contains("MOCK_SPELLED") {
+        // an answer that quotes a tool-call block as text: the block's markers spelled in plain tokens
+        let call = render_tool_calls(&[(Value::String("write".into()), serde_json::json!({"path": "a"}))]);
+        text.push_str(&format!("This is how a call looks:\n\n{}\nAnd the answer goes on after it.", call.trim_start()));
+        plain = Some(text.clone());
     } else if last_user.contains("MOCK_THINK_LOOP") {
         // Loop Repair's test: a thinking reply loops inside its reasoning (no `</think>`); a prompt that already ends the reasoning
         // (the repair's follow-up) gets an answer
         if thinking {
             prefix.clear();
             prefix.push_str("Mock reasoning: the check is done. ");
+            if last_user.contains("MOCK_THINK_LOOP_SPELLED") {
+                // the looping reasoning writes `</think>` out in plain tokens: text, not the end of the reasoning
+                text.push_str("Writing </think> out does not end it. ");
+                plain = Some(THINK_END.to_string());
+            }
             text.push_str("The final answer. ");
             endless = true;
             forget = last_user.contains("MOCK_THINK_LOOP_GONE");
@@ -601,7 +639,8 @@ fn script(prompt: &str) -> Script {
     } else {
         text.push_str(&format!("Mock reply to: {}", snippet(last_user, 200)));
     }
-    Script { prefix, body: text, endless, forget }
+    let fail_after = last_user.find("MOCK_FAIL_AFTER ").and_then(|p| last_user[p + "MOCK_FAIL_AFTER ".len()..].split_whitespace().next()?.parse().ok());
+    Script { prefix, body: text, endless, forget, plain, fail_after }
 }
 
 #[cfg(test)]

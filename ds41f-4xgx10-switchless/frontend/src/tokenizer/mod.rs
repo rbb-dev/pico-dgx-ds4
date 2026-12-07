@@ -213,6 +213,8 @@ pub struct Tokenizer {
     added_raw: Trie,
     added_norm: Trie,
     special: Vec<bool>,
+    /// every added token (special or not: `</think>` is added, not special)
+    added: Vec<bool>,
     token_ids: HashMap<String, u32>,
 }
 
@@ -269,11 +271,13 @@ impl Tokenizer {
             token_ids.insert(s.clone(), id);
         }
         let mut special = vec![false; max_id + 1];
+        let mut added = vec![false; max_id + 1];
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
         for t in &j.added_tokens {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
+            added[t.id as usize] = true;
             token_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
@@ -296,7 +300,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, added, token_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -309,6 +313,11 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether `id` is an added token (the template's and the model's control tokens, special or not).
+    pub fn is_added(&self, id: u32) -> bool {
+        self.added.get(id as usize).copied().unwrap_or(false)
     }
 
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -591,7 +600,9 @@ impl StreamDecoder {
 pub mod synthetic {
     use super::{bytes_to_unicode, Tokenizer};
 
-    pub const ADDED: [&str; 8] = [
+    /// `｜DSML｜` as the checkpoint has it (an added token of its own): recipe's parser matches the tool-call markers only on
+    /// that token when the reply goes to it as ids.
+    pub const ADDED: [&str; 9] = [
         "<｜begin▁of▁sentence｜>",
         "<｜end▁of▁sentence｜>",
         "<｜User｜>",
@@ -600,6 +611,7 @@ pub mod synthetic {
         "<think>",
         "</think>",
         "<｜tool▁outputs▁begin｜>",
+        "｜DSML｜",
     ];
 
     /// The tokenizer.json text.
@@ -624,7 +636,7 @@ pub mod synthetic {
         Tokenizer::from_json(&json()).expect("synthetic tokenizer")
     }
 
-    /// The same with the image placeholder (docs/vision.md) as one more added token, id 8 here.
+    /// The same with the image placeholder (docs/vision.md) as one more added token, id 9 here.
     pub fn tokenizer_with_images() -> Tokenizer {
         let mut added = ADDED.to_vec();
         added.push(crate::encoding::IMAGE_PLACEHOLDER);

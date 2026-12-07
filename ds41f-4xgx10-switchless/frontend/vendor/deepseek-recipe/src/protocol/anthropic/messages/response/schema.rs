@@ -12,8 +12,9 @@ use super::chunk_generator::MessagesChunkGenerator;
 /// events.
 ///
 /// Tool argument fragments are parsed when their content block stops. Invalid
-/// or truncated JSON produces `{}`. Events with invalid indices or incompatible
-/// delta types leave the response unchanged.
+/// or truncated JSON produces `{}` and marks the response
+/// (`ProtocolResponse::unreadable_tool_input`). Events with invalid indices or
+/// incompatible delta types leave the response unchanged.
 #[derive(Debug, Serialize)]
 pub struct MessagesResponse {
     pub id: String,
@@ -27,6 +28,10 @@ pub struct MessagesResponse {
     pub usage: MessagesUsage,
     #[serde(skip)]
     partial_tool_inputs: BTreeMap<usize, String>,
+    /// A tool call's arguments did not parse and `input` holds `{}` instead
+    /// (`ProtocolResponse::unreadable_tool_input`).
+    #[serde(skip)]
+    unreadable_tool_input: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,6 +179,10 @@ impl MessagesStreamEvent {
 impl ProtocolResponse for MessagesResponse {
     type ChunkGenerator = MessagesChunkGenerator;
 
+    fn unreadable_tool_input(&self) -> bool {
+        self.unreadable_tool_input
+    }
+
     fn new(
         id: String,
         model: String,
@@ -197,6 +206,7 @@ impl ProtocolResponse for MessagesResponse {
                 CompletionUsage::default(),
             )),
             partial_tool_inputs: BTreeMap::new(),
+            unreadable_tool_input: false,
         }
     }
 
@@ -251,7 +261,10 @@ impl Accumulate<MessagesStreamEvent> for MessagesResponse {
                     && let Some(MessagesResponseContentBlock::ToolUse { input, .. }) =
                         self.content.get_mut(index)
                 {
-                    *input = serde_json::from_str(&json).unwrap_or_else(|_| serde_json::json!({}));
+                    *input = serde_json::from_str(&json).unwrap_or_else(|_| {
+                        self.unreadable_tool_input = true;
+                        serde_json::json!({})
+                    });
                 }
             }
             MessagesStreamEvent::MessageDelta { delta, usage } => {

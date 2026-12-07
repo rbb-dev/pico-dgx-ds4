@@ -11,7 +11,7 @@ import json
 import sys
 
 ADDED = ["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "<｜System｜>",
-         "<think>", "</think>", "<｜tool▁outputs▁begin｜>"]
+         "<think>", "</think>", "<｜tool▁outputs▁begin｜>", "｜DSML｜"]
 
 
 def bytes_to_unicode():

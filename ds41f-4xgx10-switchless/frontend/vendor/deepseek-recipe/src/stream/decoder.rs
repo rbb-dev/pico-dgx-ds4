@@ -59,6 +59,14 @@ pub trait StreamTokenizer: Send {
     fn is_special_token(&self, _id: u32) -> bool {
         false
     }
+
+    /// Return whether the bytes of `ids` end inside a UTF-8 character, so
+    /// that a later token completes it. The default implementation returns
+    /// `None`: the decoder then waits while the decoded text ends in U+FFFD,
+    /// which text that really holds U+FFFD does as well.
+    fn ends_inside_a_character(&self, _ids: &[u32]) -> Option<bool> {
+        None
+    }
 }
 
 impl StreamTokenizer for Tokenizer {
@@ -104,6 +112,10 @@ where
 
     fn is_special_token(&self, id: u32) -> bool {
         (**self).is_special_token(id)
+    }
+
+    fn ends_inside_a_character(&self, ids: &[u32]) -> Option<bool> {
+        (**self).ends_inside_a_character(ids)
     }
 }
 
@@ -189,6 +201,17 @@ impl StreamDecoder {
         Ok(pieces)
     }
 
+    /// Decode the token IDs still buffered when the stream ends, whatever
+    /// their text ends in: a character the output was cut inside yields its
+    /// replacement character, and text that really ends in U+FFFD is kept.
+    /// No later token can complete them, and they are part of the output and
+    /// of its token count. (Upstream PR #16, ported.)
+    pub(super) fn finish(&mut self) -> Result<Vec<DecodedText>, StreamError> {
+        let mut pieces = Vec::new();
+        self.flush(true, false, &mut pieces)?;
+        Ok(pieces)
+    }
+
     /// Buffer one token ID. A token ID without a log probability drops the
     /// log probabilities buffered for the current piece.
     fn push_id(&mut self, id: u32, logprob: Option<InferenceTokenLogprob>) {
@@ -215,7 +238,15 @@ impl StreamDecoder {
             .tokenizer
             .decode_ids(&self.ids, false)
             .map_err(|detail| StreamError::Decode { detail })?;
-        if content.is_empty() || (!force && content.ends_with(REPLACEMENT_CHARACTER)) {
+        // A tokenizer that knows the bytes says whether a character is still
+        // incomplete; otherwise a trailing U+FFFD stands for one. Waiting on
+        // text that really ends in U+FFFD held a run of them back to its end
+        // and decoded the buffer again at every token.
+        let incomplete = self
+            .tokenizer
+            .ends_inside_a_character(&self.ids)
+            .unwrap_or_else(|| content.ends_with(REPLACEMENT_CHARACTER));
+        if content.is_empty() || (!force && incomplete) {
             return Ok(());
         }
         let ids = std::mem::take(&mut self.ids);
