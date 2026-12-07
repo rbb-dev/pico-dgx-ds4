@@ -36,6 +36,7 @@ static const std::map<std::string, std::string> kEnvValues = {
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                       {"DSGB10_CERT", "1"},
     {"DSGB10_RING_DIRECT", "2"},   {"DSGB10_WIDE_SH", "1"},     {"DSGB10_WIDE_AR", "2"},
     {"DSGB10_HEADG", "2"},         {"DSGB10_COPY_ROWS", "64"},    {"DSGB10_REUSE_EXACT", "1"},
+    {"DSGB10_PF_DP", "1"},
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},   {"DSGB10_WIDE_EXACT_MT", "2"},
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "1"}, {"DSK_MOE_DOWN", "1"},
     {"DSGB10_MOVE_CHECK", "1"},
@@ -78,8 +79,8 @@ int main() {
     served::env_for(true, [&](const char* n, const char* v) { env.insert({n, v}); });
     for (const auto& [k, v] : kEnvValues) check(env.count(k) && env.at(k) == v, "serve default " + k + "=" + v);
     check(env.size() == kEnvValues.size(), "no variable outside the list is defaulted");
-    check(kEnvValues.size() == 30 && env.size() == 30 && env.count("DSGB10_REUSE_EXACT") && env.at("DSGB10_REUSE_EXACT") == "1",
-          "30 served variables, exact re-sends among them");
+    check(kEnvValues.size() == 31 && env.size() == 31 && env.count("DSGB10_REUSE_EXACT") && env.at("DSGB10_REUSE_EXACT") == "1",
+          "31 served variables, exact re-sends among them");
     check(env.count("DSGB10_MOVE_CHECK") && env.at("DSGB10_MOVE_CHECK") == "1",
           "the store's move check is served: a moved pair that differs stops the rank");
     for (const auto& [k, v] : kExactValues) check(env.count(k) && env.at(k) == v, "exact shared steps served: " + k + "=" + v);

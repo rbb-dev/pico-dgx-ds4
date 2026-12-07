@@ -18,6 +18,10 @@
 //   the MoE over every row (this rank's 576 columns of every expert); a reduce-scatter in fp32
 //   (model.py's), with the experts' combine inside it unless the MoE fuses it into its down kernel;
 //   the boundary into the next layer;
+// - attention by rows (DSGB10_PF_DP=1, row_attn_rule.h; the encoder's layers in passes of 1,024 rows or more): the all-gather
+//   carries the keys and the compressor's rows, not the queries, on the comm stream; under it and after it this rank's own rows
+//   run q_norm, wq_b, the top-k (not gathered), sparse attention and wo_a for all 64 heads, a launch for each rank's 16 with that
+//   rank's weights (PLayer), so that wo_b's inputs are here and no all-to-all brings them: the same bits (row_attn.h);
 // - Engram (layers 1 and 14): this rank's rows with every rank's wkv (PLayer).
 //
 // CED (docs/ced.md "What the engine has to do"): an encoder chunk runs layers 0-19, then layer 20's
@@ -36,6 +40,7 @@
 #include "kernels/prefill_attn.h"
 #include "dspark/dspark.h"
 #include "model/nvtx.h"
+#include "model/row_attn.h"
 #include "model/spec.h"
 #include "model/state.h"
 
@@ -118,6 +123,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       if (w.c_wgate) g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
     }
     if (engram_layer(L) && store) g.ewkv = take(pre.ewkv, kRanks * ewb), g.eskv = take(pre.eskv, kRanks * esb);
+    if (rowattn::holds(row_attn, L)) {
+      g.wqb = take(pre.wqb, kRanks * rowattn::kQb), g.sqb = take(pre.sqb, kRanks * rowattn::kQbS);
+      g.woa = take(pre.woa, kRanks * rowattn::kOa), g.soa = take(pre.soa, kRanks * rowattn::kOaS);
+      g.sink = dalloc<float>((size_t)kRanks * kHeads);
+    }
   }
   if (ring) ring->barrier();
   float *hc_whole = nullptr, *hc_gath = nullptr;
@@ -159,6 +169,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       const comm::AgSeg ge[2] = {{w.e_wkv, g.ewkv, ewb}, {w.e_skv, g.eskv, esb}};
       comm::allgather_multi(ch, ge, 2, st);
     }
+    if (rowattn::holds(row_attn, L)) {
+      const comm::AgSeg gr[5] = {{w.wqb, g.wqb, rowattn::kQb}, {w.sqb, g.sqb, rowattn::kQbS}, {w.woa, g.woa, rowattn::kOa},
+                                 {w.soa, g.soa, rowattn::kOaS}, {w.sink, g.sink, rowattn::kSink}};
+      comm::allgather_multi(ch, gr, 5, st);
+    }
   }
   sync();
   CUDA_CHECK(cudaFree(tmp));
@@ -169,6 +184,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   std::printf("rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB (%.2f GiB free)\n", rank,
               M, (double)(free0 - free1 + pgw_bytes) / 1073741824.0, free1 / 1073741824.0);
+  if (row_attn.on)
+    std::printf("rank %d: prompt attention by rows (DSGB10_PF_DP): passes of %d rows or more, layers 0-%d; wq_b, wo_a and the sinks of the "
+                "four ranks take %.1f MiB, %.1f MiB of it %s\n", rank, row_attn.min_rows, rowattn::kEncoder - 1,
+                rowattn::kWholeBytes / 1048576.0, rowattn::kOwnBytes / 1048576.0,
+                pgw.empty() ? "a second copy of this rank's own" : "this rank's own, which decode reads there");
   pgw.clear(), pgw_bytes = 0;
 }
 
@@ -356,13 +376,15 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
 // ---- row-split pieces ------------------------------------------------------------------------------
 
 // An index layer's top-k (layer 20: also the candidate pool) for this rank's rows, all-gathered into
-// the layer's slot. On entry qq/qs hold every row's queries' act_quant and y this rank's normed input.
-void Model::Impl::index_p(int L, int a, int M) {
+// the layer's slot; own (the attention by rows): written into this rank's rows of the slot, nothing gathered. On
+// entry qq/qs hold this rank's rows' queries' act_quant (at row r0) and y this rank's normed input.
+void Model::Impl::index_p(int L, int a, int M, bool own) {
   NVTX_RANGE("index L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const int ratio = ratio_of(L), slot = idx_slot(L);
+  int* const mine = own ? p.rs->topk[slot] + (size_t)r0 * kIdxTopk : p.rs->topk_mine;
   if (n > 0) {
     const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.rs->iq, kIdxQ};
     dsk::gemm_fp8_p(p.rs->qq + (size_t)r0 * kQLora, p.rs->qs + (size_t)r0 * kQLora / 32, n, &qs, 1, kQLora, st);
@@ -373,7 +395,7 @@ void Model::Impl::index_p(int L, int a, int M) {
       attn::IndexScan sc;
       sc.blocks = p.rs->pool;
       sc.nblocks = kPoolBlocks;
-      const attn::IndexSel top{kIdxTopk, p.rs->topk_mine, p.rs->topkey, kIdxTopk};
+      const attn::IndexSel top{kIdxTopk, mine, p.rs->topkey, kIdxTopk};
       attn::index_fused(U(p.rs->iq), p.rs->wpf, p.rs->pos + r0, yarn(), n, ratio, ik, sc, kPoolBlocks * 8, scan().pkeys,
                         kPoolBlocks * 8, nullptr, 0, top, attn::IndexSel{}, p.rs->counters, false, st);
     } else {  // every position so far: the prefill scan, a CTA per 256 positions and rows, in batches of rows
@@ -381,11 +403,11 @@ void Model::Impl::index_p(int L, int a, int M) {
           std::min(scan().stride, ((a + M) / ratio + attn::kScoreAlign) / attn::kScoreAlign * attn::kScoreAlign);
       const attn::IndexQ q{p.rs->iqf, p.rs->iqsc, p.rs->iqw};
       attn::index_q_prep(U(p.rs->iq), p.rs->wpf, p.rs->pos + r0, yarn(), q, nullptr, n, st);
-      dsk::index_topk_p(q, p.rs->pos + r0, n, ratio, ik, max_scan, kIdxBatch, scan().pkeys, scan().stride, kIdxTopk, p.rs->topk_mine,
+      dsk::index_topk_p(q, p.rs->pos + r0, n, ratio, ik, max_scan, kIdxBatch, scan().pkeys, scan().stride, kIdxTopk, mine,
                         p.rs->topkey, L == 20 ? scan().pbkeys : nullptr, kPoolBlocks, p.rs->pool, p.rs->poolkey, st);
     }
   }
-  comm::allgather(ch, p.rs->topk_mine, p.rs->topk[slot], (size_t)Q * kIdxTopk * 4, st);
+  if (!own) comm::allgather(ch, mine, p.rs->topk[slot], (size_t)Q * kIdxTopk * 4, st);
 }
 
 // ---- the window ------------------------------------------------------------------------------------
@@ -439,6 +461,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
+  const bool rows = rowattn::by_rows(row_attn, L, M, Q, p.rs->cap);  // the attention by rows; else by heads
+  const rowattn::Weights rw{g.wqb, g.sqb, g.woa, g.soa, g.wob, g.sob, g.sink};
   // this rank's rows of wq_a, wkv and the compressor (all of each), then every row by one all-gather
   const int ncomp = kv_src(L) && win_lo < 0 ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   if (n > 0) {
@@ -455,7 +479,15 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                              {p.rs->kvx + (size_t)r0 * kHead, p.rs->kvx, (size_t)Q * kHead * 2},
                              {p.rs->ckvf + (size_t)r0 * kHead, p.rs->ckvf, (size_t)Q * kHead * 4},
                              {p.rs->cscf + (size_t)r0 * kHead, p.rs->cscf, (size_t)Q * kHead * 4}};
-  comm::allgather_multi(ch, ag, 2 + ncomp, st);
+  if (rows) {  // the queries stay here; the rest travels while this rank's rows make theirs
+    cs_after(p, st, 0);
+    comm::allgather_multi(ch, ag + 1, 1 + ncomp, p.cs, kRsBlocks);
+    rowattn::queries(rw, w.q_norm, n, Q, p.rs->qa + (size_t)r0 * kQLora, p.rs->qr + (size_t)r0 * kQLora, p.rs->qq + (size_t)r0 * kQLora,
+                     p.rs->qs + (size_t)r0 * (kQLora / 32), p.rs->q, st);
+    rs_join(p, st, 0);
+  } else {
+    comm::allgather_multi(ch, ag, 2 + ncomp, st);
+  }
   // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys
   const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
   const attn::Rope tab = L < 2 ? plain() : yarn();
@@ -469,16 +501,21 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                           k.compressed(), k.keys(), nullptr, 0, st);
   }
   // queries: q_norm, act_quant, wq_b; the index layers' top-k
-  attn::q_norm(U(p.rs->qa), U(w.q_norm), U(p.rs->qr), M, st);
-  dsk::act_quant(p.rs->qr, M, kQLora, p.rs->qq, p.rs->qs, st);
-  const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.rs->q, kQ};
-  dsk::gemm_fp8_p(p.rs->qq, p.rs->qs, M, &qseg, 1, kQLora, st);
-  if (idx_src(L)) index_p(L, a, M);
+  if (!rows) {
+    attn::q_norm(U(p.rs->qa), U(w.q_norm), U(p.rs->qr), M, st);
+    dsk::act_quant(p.rs->qr, M, kQLora, p.rs->qq, p.rs->qs, st);
+    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.rs->q, kQ};
+    dsk::gemm_fp8_p(p.rs->qq, p.rs->qs, M, &qseg, 1, kQLora, st);
+  }
+  if (idx_src(L)) index_p(L, a, M, rows);
   // attention over the window and the selected compressed entries
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : p.rs->topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
-  dsk::sparse_attn_p(U(p.rs->q), p.rs->pos, M, tab, win, ckv, tk, kmax, w.sink, U(p.rs->o), st, std::max(win_lo, 0));
+  if (rows)
+    rowattn::attend(rw, n, Q, p.rs->q, p.rs->pos + r0, tab, win, ckv, tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, p.rs->o, st);
+  else
+    dsk::sparse_attn_p(U(p.rs->q), p.rs->pos, M, tab, win, ckv, tk, kmax, w.sink, U(p.rs->o), st, std::max(win_lo, 0));
   // the window's last 256 positions back into the ring; snapshots of it inside the chunk
   ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
   for (const auto& sn : snaps) {
@@ -486,27 +523,33 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     bk_copy(*sn.second, snap_kv_off(L), p.rs->lin_kv + off * kHead, kSnapKv, true);
     bk_copy(*sn.second, snap_sc_off(L), p.rs->lin_sc + off * (kHead / 32), kSnapSc, true);
   }
-  // output projections: wo_a on every row (this rank's heads); then wo_b on this rank's rows with every
+  // output projections, by heads: wo_a on every row (this rank's heads); then wo_b on this rank's rows with every
   // rank's slice of it, whose inputs (every rank's wo_a outputs for these rows) an all-to-all brings on
   // the comm stream while this rank's own slice computes. The bf16 partials, added in rank order, are
   // the sums a reduce-scatter of every row's partials gives, for a fifth of its traffic. Then the
   // boundary on this rank's rows: mid and the FFN's input
-  dsk::gemm_woa_p(p.rs->o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.rs->oq, p.rs->os, st);
-  cs_after(p, st, 0);
-  const comm::A2aSeg oa[2] = {{p.rs->oq, kOPart, p.rs->oqa, kOPart, kOPart},
-                              {p.rs->os, kOPart / 32, p.rs->osa, kOPart / 32, kOPart / 32}};
-  comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
-  auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
-    const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
-                          p.rs->part + (size_t)k * Q * kDim, kDim};
-    dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
-  };
-  if (n > 0) wob(rank, p.rs->oq + (size_t)r0 * kOPart, p.rs->os + (size_t)r0 * (kOPart / 32));
-  rs_join(p, st, 0);
+  if (rows) {  // by rows: every group's wo_a and wo_b are this rank's work, nothing travels
+    rowattn::output(rw, n, Q, p.rs->o, p.rs->oqa, p.rs->osa, p.rs->part, p.rs->sub, st);
+  } else {
+    dsk::gemm_woa_p(p.rs->o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.rs->oq, p.rs->os, st);
+    cs_after(p, st, 0);
+    const comm::A2aSeg oa[2] = {{p.rs->oq, kOPart, p.rs->oqa, kOPart, kOPart},
+                                {p.rs->os, kOPart / 32, p.rs->osa, kOPart / 32, kOPart / 32}};
+    comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
+    auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
+      const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                            p.rs->part + (size_t)k * Q * kDim, kDim};
+      dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
+    };
+    if (n > 0) wob(rank, p.rs->oq + (size_t)r0 * kOPart, p.rs->os + (size_t)r0 * (kOPart / 32));
+    rs_join(p, st, 0);
+    if (n > 0) {
+      for (int k = 0; k < kRanks; ++k)
+        if (k != rank) wob(k, p.rs->oqa + (size_t)k * Q * kOPart, p.rs->osa + (size_t)k * Q * (kOPart / 32));
+      dsk::sum4_bf16_p(p.rs->part, (size_t)Q * kDim, (size_t)n * kDim, p.rs->sub, st);
+    }
+  }
   if (n > 0) {
-    for (int k = 0; k < kRanks; ++k)
-      if (k != rank) wob(k, p.rs->oqa + (size_t)k * Q * kOPart, p.rs->osa + (size_t)k * Q * (kOPart / 32));
-    dsk::sum4_bf16_p(p.rs->part, (size_t)Q * kDim, (size_t)n * kDim, p.rs->sub, st);
     ablit::rows_bf16_lam(U(p.rs->sub), n, kDim, ab, L, pf_ablit, st);  // these rows' whole sums
     boundary_p(n, p.rs->sub, p.rs->x, p.rs->a_post, p.rs->a_comb, p.rs->a_pre, p.rs->mid, L, 1, p.rs->pm, p.rs->f_post, p.rs->f_comb);
   }

@@ -45,6 +45,10 @@ struct PLayer {
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
   uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
   uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  // the attention by rows (row_attn_rule.h: DSGB10_PF_DP=1, layers 0-19; null otherwise): wq_b [rank][8192][1280], wo_a
+  // [rank][2048][4096] (L1), their scales, the sinks [rank][16]
+  uint8_t *wqb = nullptr, *sqb = nullptr, *woa = nullptr, *soa = nullptr;
+  float* sink = nullptr;
 };
 
 struct Prefill {

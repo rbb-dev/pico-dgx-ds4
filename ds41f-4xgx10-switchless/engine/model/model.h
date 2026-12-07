@@ -468,7 +468,8 @@ class Model {
   // the barrier. Returns this rank's free device memory afterwards.
   size_t prefill_init(comm::Ring& ring);
   // Before the weights load, when prefill_init will follow: allocates the prefill's gathered wq_a, wkv, wo_b (and
-  // their scales), with `engram` the Engram wkv, whole, and the router gate (decode's own whole buffer). gathered_dest(name, bytes) then gives the address in
+  // their scales), with `engram` the Engram wkv, with DSGB10_PF_DP=1 the encoder layers' wq_b and wo_a (row_attn_rule.h), whole, and the
+  // router gate (decode's own whole buffer). gathered_dest(name, bytes) then gives the address in
   // slot `rank` of the tensor `name` of this rank's weight file (nullptr for any other tensor, or when nothing was
   // reserved): the loader reads the tensor there (dsw::LoadOptions::dest), decode uses it from there, and
   // prefill_init gathers only the other ranks' slices into the rest. Without reserve_gathered the weights stay in

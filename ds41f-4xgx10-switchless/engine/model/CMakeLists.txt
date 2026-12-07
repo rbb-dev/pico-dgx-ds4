@@ -30,6 +30,17 @@ target_include_directories(samp_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(exact_rule_test tests/exact_rule_test.cpp)
 target_include_directories(exact_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# The prompt attention by rows (row_attn_rule.h: DSGB10_PF_DP, DSGB10_PF_DP_ROWS, which layers and passes, the bytes), each rule with its
+# wrong-rule control; host only, no GPU
+add_executable(row_attn_rule_test tests/row_attn_rule_test.cpp)
+target_include_directories(row_attn_rule_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# The same on one GB10 (stop the engine first): the attention's outputs by rows and by heads from the same inputs, bit for bit, with three
+# controls that must differ; --time times both (tests/row_attn_test.cu). Built on request only.
+add_executable(row_attn_test EXCLUDE_FROM_ALL tests/row_attn_test.cu)
+target_include_directories(row_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/attn/tests)
+target_link_libraries(row_attn_test dsmodel)
+
 # Copy drafting's matcher (copy.h) against a plain reference; host only, no GPU
 add_executable(copy_match_test tests/copy_match_test.cpp)
 target_include_directories(copy_match_test PRIVATE ${CMAKE_SOURCE_DIR})

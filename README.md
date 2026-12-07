@@ -5,7 +5,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header-light.svg" width="100%" alt="At a glance: context up to 4M tokens; KV cache 30.2M tokens; prompts 11,021 t/s; beside a 170K-token prompt the decoders' longest pause 0.60 s. Token Generation, tokens a second, exact (served) / lossy MoE re-route* (not recommended): one user chat 84.2, code 147.6; 16 users chat 276.4 / 319.4*, code 418.7 / 494.2*, copies 457.9 / 548.6*; 32 users chat 363.3 / 417.4*, code 480.7 / 563.7*, copies 530.9 / 618.1*">
+    <img src="assets/header-light.svg" width="100%" alt="At a glance: context up to 4M tokens; KV cache 29.2M tokens; prompts 11,021 t/s; beside a 170K-token prompt the decoders' longest pause 0.60 s. Token Generation, tokens a second, exact (served) / lossy MoE re-route* (not recommended): one user chat 84.2, code 147.6; 16 users chat 276.4 / 319.4*, code 418.7 / 494.2*, copies 457.9 / 548.6*; 32 users chat 363.3 / 417.4*, code 480.7 / 563.7*, copies 530.9 / 618.1*">
   </picture>
 </p>
 
@@ -124,7 +124,7 @@ The run behind every number is in [`tools/bench/readme-run/`](tools/bench/readme
 | **Agent edit sessions** | 120.7 t/s with thinking high, 126.8 with thinking off; 66 and 66 of 72 tasks passed with thinking high and off |
 | **Context** | 1M, growing to 2M and 4M as a conversation needs it (`--max-ctx 4194304`) |
 | **Lines** | 32 (`--slots 32`), each able to grow to the whole context |
-| **The store** | one pool of equal chunks on every Spark, made once at start from the memory `--pool-free-gib` does not leave to the host: as served, 9,216 chunks of 2.78 MiB (25.03 GiB), 30.2M positions of KV cache ([The memory store](#the-memory-store)) |
+| **The store** | one pool of equal chunks on every Spark, made once at start from the memory `--pool-free-gib` does not leave to the host: as served, 8,896 chunks of 2.78 MiB (24.16 GiB), 29.2M positions of KV cache ([The memory store](#the-memory-store)) |
 
 ## What you need
 
@@ -252,7 +252,7 @@ applied at every start, or set with `ds41f-4xgx10-switchless/tools/gpu-clock`. T
   --setenv DSGB10_RING_RSBAL=1 --setenv DSGB10_PF_TUNE=hc,small,down \
   --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_HEADG=2 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_REUSE_EXACT=1 \
   --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_WIDE_EXACT_SH=1 \
-  --setenv DSGB10_WIDE_EXACT_RS=1 --setenv DSK_MOE_DOWN=1 --setenv DSGB10_MOVE_CHECK=1
+  --setenv DSGB10_WIDE_EXACT_RS=1 --setenv DSK_MOE_DOWN=1 --setenv DSGB10_MOVE_CHECK=1 --setenv DSGB10_PF_DP=1
 ```
 
 Of these, `--big-slots`, `--draft-head4`, `--draft-markov8`, `DSGB10_BUDGET`, `DSGB10_DRAFT1`, `DSGB10_WIDE`,
@@ -303,6 +303,7 @@ nothing to read.
 | `DSGB10_COPY_ROWS=64` | with copy drafting on, a request that decodes alone and repeats text it holds may verify up to 31 (`32`) or 63 (`64`) copy drafts in one step, run as an exact body of the one-session step graph (the arithmetic of a step of at most 8 rows, so the reply's bits do not change). `8`: the steps as before (`32` verifies up to 31). A value other than 8, 32 or 64 stops the start; every Spark must have the same setting ([`docs/batching.md`](docs/batching.md#long-copy-steps)) |
 | `DSGB10_COPY_ENTER=N` (not a default) | with `DSGB10_COPY_ROWS`, the match length (8 to 72, default 32) a source needs before the first long step; every long step that was not accepted whole doubles it for the next entry, at most three times |
 | `DSGB10_REUSE_EXACT=1` | a reused prompt's remainder of at most `--small-rows` positions takes the prefill path, so the same request sent again gets its first reply bit for bit (as a step it matched only to numerics). A whole prompt that short, and a resume, keep the step. Set in the served settings; `DSGB10_REUSE_EXACT=0` turns it off |
+| `DSGB10_PF_DP=1` | a long prompt's attention split by tokens (bonellisystems' design): in Prompt Processing passes of 1,024 tokens or more each Spark computes the attention of its own quarter of the tokens with every head, instead of every token with its own quarter of the heads, so less crosses the network. Same bits. It holds 1,081 MiB more weights a Spark, which with `--pool-free-gib` come out of the store. `0` turns it off |
 | `DSGB10_GATE_SEP=1[,LO,HI]` (not a default) | in steps of 2 to 4 rows (LO..HI), a kernel that does nothing runs between the router gate and the MoE, so the MoE's first kernel does not share the SMs with the gate while it streams. Off unless set; same bits |
 | `DSGB10_OEA=4,12,9` (not a default; lossy; not recommended) | pico-dgx-ds4's batch-aware lossy MoE re-route: in a step of 9 or more rows holding two or more requests each row keeps its top 4 experts and takes its other 2 from those the step already reads (among its top 12), so shared steps read fewer weights and a reply depends on who shares its steps; one request alone is never re-routed. The dashboard's SPEED PROFILE switch turns it on or off while serving, applied after the step that is running, no restart. Measured on the served build: 16 users +13.2 %, copies +17.5 %, 32 users +15.6 % ([`docs/batching.md`](docs/batching.md#the-lossy-moe-re-route)) |
 | `DSGB10_DRAFT_MAX=7` (6 or 7) | the draft pass of a request that decodes alone runs 6 or 7 block rows instead of the model's 5, so a step may verify up to 7 drafts of the draft module; every draft is still verified, so the replies do not change. The rows past the 5 the draft module was trained with have no confidence network: their confidence is the shipped head's logit scaled `A c + B` (`DSGB10_CF_TAIL=A,B`, default 1,0). Unset: the draft pass and the graphs as before; every Spark must have the same setting; the passes over several entries stay at 5 rows |

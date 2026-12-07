@@ -269,6 +269,17 @@ evenly over the network card's two PCIe functions (its two rails); `DSGB10_PF_TU
   reduce-scatter, equal at 16 users, and a long prompt 2.3 % shorter on the engine's own clock (not a clean boot). Outputs
   bit-equal.
 
+**A long prompt's attention split by tokens.** In a Prompt Processing pass of 1,024 tokens or more, on the encoder's 20 layers, each
+Spark computes the attention of its own quarter of the tokens with all 64 heads, instead of every token with its own 16 heads, so
+the heads' outputs stay on their Spark. Each Spark holds the four quarters of those layers' `wq_b` and `wo_a`: 1,081 MiB more than its
+own, which Token Generation reads there too. With `--pool-free-gib` (as served) the store is smaller by that. The design and the setting's name are bonellisystems'
+(DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark, commit dcf7804); the implementation is this repository's.
+- Setting: `DSGB10_PF_DP=1` (served; `0` turns it off), `DSGB10_PF_DP_ROWS` (1,024: the fewest tokens a pass needs to be split).
+- Measured from a clean boot against the release before: a cold prompt of 119K tokens 11.0 to 10.4 s (10,893 to 11,461 t/s), of 464K
+  tokens 43.0 to 40.9 s (10,788 to 11,346). TG at 4 and 8 users equal. Outputs bit-equal (21 prompts of 20 to 150,001 tokens). The
+  store is 24.2 GiB a Spark against 25.2 in the same test.
+- Test: `row_attn_rule_test` (host), `row_attn_test` (one GPU), `row_attn_bits.py` (four Sparks).
+
 **A clock for the prompt passes' waits.** `DSGB10_PF_STALL=1` times how long each prompt pass waits at its two joins with the
 exchange stream (after the attention's all-to-all and after the MoE's last column group) on layers 0 to 19, and rank 0 prints one
 line after each request. Off by default; when off no timing event is made. [`docs/ring.md`](docs/ring.md)

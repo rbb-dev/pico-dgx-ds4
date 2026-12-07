@@ -513,6 +513,11 @@ void Model::Impl::reserve_gathered(bool engram) {
       g.ewkv = dalloc<uint8_t>(kRanks * kSlotEw), g.eskv = dalloc<uint8_t>(kRanks * kSlotEwS);
       pgw_bytes += kRanks * (kSlotEw + kSlotEwS);
     }
+    if (rowattn::holds(row_attn, L)) {
+      g.wqb = dalloc<uint8_t>(kRanks * rowattn::kQb), g.sqb = dalloc<uint8_t>(kRanks * rowattn::kQbS);
+      g.woa = dalloc<uint8_t>(kRanks * rowattn::kOa), g.soa = dalloc<uint8_t>(kRanks * rowattn::kOaS);
+      pgw_bytes += kRanks * (rowattn::kQb + rowattn::kQbS + rowattn::kOa + rowattn::kOaS);
+    }
   }
 }
 
@@ -532,6 +537,8 @@ void* Model::Impl::gathered_dest(const std::string& name, uint64_t bytes) {
       {"attn.wq_a.weight", &GatheredW::wqa, kSlotQa},   {"attn.wq_a.scale", &GatheredW::sqa, kSlotQaS},
       {"attn.wkv.weight", &GatheredW::wkv, kSlotKv},    {"attn.wkv.scale", &GatheredW::skv, kSlotKvS},
       {"attn.wo_b.weight", &GatheredW::wob, kSlotOb},   {"attn.wo_b.scale", &GatheredW::sob, kSlotObS},
+      {"attn.wq_b.weight", &GatheredW::wqb, rowattn::kQb}, {"attn.wq_b.scale", &GatheredW::sqb, rowattn::kQbS},
+      {"attn.wo_a.weight", &GatheredW::woa, rowattn::kOa}, {"attn.wo_a.scale", &GatheredW::soa, rowattn::kOaS},
       {"ffn.gate.weight", &GatheredW::gate, kSlotGate}, {"engram.wkv.weight", &GatheredW::ewkv, kSlotEw}, {"engram.wkv.scale", &GatheredW::eskv, kSlotEwS}};
   for (const Row& r : rows) {
     if (what != r.name || !(g.*r.buf) || bytes != r.slot) continue;

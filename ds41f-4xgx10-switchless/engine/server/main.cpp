@@ -225,6 +225,7 @@
 #include "model/spec.h"
 #include "model/state.h"
 #include "model/pool_rules.h"
+#include "model/row_attn_rule.h"
 #include "server/bounds.h"
 #include "server/node_stats.h"
 #include "server/cmd.h"
@@ -840,6 +841,7 @@ int main(int argc, char** argv) {
     char msg[160];
     if (model::exact::env_error(msg, sizeof msg)) die("%s", msg);
     if (model::copy::run_env_error(msg, sizeof msg)) die("%s", msg);  // the long copy steps' settings (model/copy.h)
+    if (model::rowattn::env_error(msg, sizeof msg)) die("%s", msg);  // the prompt attention by rows (model/row_attn_rule.h)
   }
   const double t0 = now_s();
   std::printf("rank %d (%s): the fleet file %s; weights %s", a.rank, comm::fleet(a.fleet).rank[a.rank].name.c_str(),
@@ -972,6 +974,18 @@ int main(int argc, char** argv) {
             "%g,%g %g,%g %g,%g %g,%g): set DSGB10_GSAMPLE, DSGB10_GCOUPLE and DSGB10_GCOUPLE_CF alike on every Spark", a.rank, all[0].mode,
             all[1].mode, all[2].mode, all[3].mode, all[0].coupled, all[1].coupled, all[2].coupled, all[3].coupled, all[0].td[0], all[1].td[0],
             all[2].td[0], all[3].td[0], all[0].cf_a, all[0].cf_b, all[1].cf_a, all[1].cf_b, all[2].cf_a, all[2].cf_b, all[3].cf_a, all[3].cf_b);
+  }
+  // 3a''. the prompt attention's way (DSGB10_PF_DP, DSGB10_PF_DP_ROWS) must be one on the four ranks: by rows and by heads issue different
+  // collectives, and what is held decides the store's size. Every rank makes this call.
+  {
+    const model::rowattn::Settings mine = model::rowattn::from_env();
+    model::rowattn::Settings all[comm::kRanks];
+    ring.allgather_host(&mine, all, sizeof mine, comm::kCallRowAttnAgree);
+    for (int r = 0; r < comm::kRanks; ++r)
+      if (std::memcmp(&all[r], &mine, sizeof mine) != 0)
+        die("rank %d: the prompt attention's settings differ between the ranks (by rows %d %d %d %d, from %d %d %d %d rows): set DSGB10_PF_DP and "
+            "DSGB10_PF_DP_ROWS alike on every Spark", a.rank, all[0].on, all[1].on, all[2].on, all[3].on, all[0].min_rows, all[1].min_rows,
+            all[2].min_rows, all[3].min_rows);
   }
   // 3b. --vision-weights: this rank's quarter of the image encoder (dsw_convert --vision), into device memory before the
   // store is sized, so the pool's offer is taken from what is left. The file is checked against the 266 tensors this rank

@@ -33,6 +33,7 @@
 #include "model/model.h"
 #include "model/ops.h"
 #include "model/pool_rules.h"
+#include "model/row_attn_rule.h"
 #include "model/store_core.h"
 #include "model/vmm.h"
 
@@ -73,6 +74,7 @@ constexpr size_t kEngramSegMax = (size_t)kMaxRows * kEngramCols * kEngramRow;  /
 struct GatheredW {
   uint8_t *wqa = nullptr, *sqa = nullptr, *wkv = nullptr, *skv = nullptr, *wob = nullptr, *sob = nullptr;
   uint8_t *ewkv = nullptr, *eskv = nullptr;
+  uint8_t *wqb = nullptr, *sqb = nullptr, *woa = nullptr, *soa = nullptr;  // the attention by rows only (row_attn_rule.h)
   uint8_t* gate = nullptr;  // the router's whole [384][5120] bf16 (the decode weight itself, not prefill's)
 };
 
@@ -514,6 +516,7 @@ struct Model::Impl {
   void* gathered_dest(const std::string& name, uint64_t bytes);
   std::vector<detail::GatheredW> pgw;  // per layer, from reserve_gathered until prefill_alloc takes them
   size_t pgw_bytes = 0, alias_n = 0, alias_bytes = 0;
+  const rowattn::Settings row_attn = rowattn::from_env();  // the prompt pass's attention by rows (DSGB10_PF_DP)
   size_t code_head(int* raw_tiles);
 
   // ---- session slots ------------------------------------------------------------------------
@@ -601,7 +604,7 @@ struct Model::Impl {
   void engram_apply_p(int L, int M, int set);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
                   bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
-  void index_p(int L, int a, int M);
+  void index_p(int L, int a, int M, bool own);  // own: this rank's rows of the top-k only (the attention by rows)
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, const std::vector<uint32_t>*>>& snaps, int win_lo = -1);
