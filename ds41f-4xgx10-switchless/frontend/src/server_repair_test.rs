@@ -391,3 +391,19 @@ async fn an_engine_that_ran_on_is_continued_after_all_it_holds() {
     let (Seen::Submit { n_prompt: n0, .. }, Seen::Submit { prefix: Some((_, n_prefix)), n_prompt: 2, .. }) = (&s[0], &s[1]) else { panic!("{s:?}") };
     assert!(*n_prefix as usize > n0 + reasoning_tokens + super::RESUME_SLACK, "the ids the engine sent past the cut are continued: {s:?}");
 }
+
+/// A reasoning loop cut where the request's max_tokens is already used up gets no follow-up: the reply never counts more completion
+/// tokens than max_tokens asked for (a follow-up of at least one token went one over), and it ends at its length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_at_the_end_of_max_tokens_never_goes_over_it() {
+    let r = rig("budget", true).await;
+    for max_tokens in 150..=200u64 {
+        let body = json!({"messages": [{"role": "user", "content": "MOCK_THINK_LOOP"}], "thinking": {"type": "enabled"}, "max_tokens": max_tokens});
+        let (status, body) = post(r.addr, "/v1/chat/completions", body).await;
+        assert!(status.contains("200"), "{status} {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let completion = v["usage"]["completion_tokens"].as_u64().unwrap();
+        assert!(completion <= max_tokens, "max_tokens {max_tokens}: {completion} completion tokens: {v}");
+    }
+}
+

@@ -499,6 +499,9 @@ fn models_body(names: &[String], max_len: Option<u32>) -> Value {
     json!({"object": "list", "data": data})
 }
 
+/// Loop Repair's follow-up not sent because the request's max_tokens is used up (its reply ends at its length).
+const NO_BUDGET: &str = "the request's max_tokens is used up";
+
 /// A request refused before its SUBMIT reached the engine: the engine's copy of the conversation is as it was, so the session is
 /// given up (out of the request, kept if it has finished a turn), never abandoned (abandoning forgets a conversation the engine still
 /// holds, so its next turn would be read again from the start). A session that never finished a turn (a fork, a new conversation) is
@@ -1147,10 +1150,10 @@ impl Gen {
                                 }
                                 continue;
                             }
-                            // nothing was sent again: the reply ends as without Loop Repair
+                            // nothing was sent again: the reply ends as without Loop Repair (at its length when max_tokens was used up)
                             Err(e) => {
                                 eprintln!("req {} session {}: loop repair not started ({e}); the reply ends here", self.req_id, self.session_id);
-                                self.stopped = Some(Finish::Stop);
+                                self.stopped = Some(if e == NO_BUDGET { Finish::Length } else { Finish::Stop });
                             }
                         }
                     }
@@ -1354,7 +1357,10 @@ impl Gen {
     async fn submit_follow_up(&mut self, tail: Option<crate::protocol::DoneTail>) -> Result<u64, String> {
         let tpl = self.repair.as_ref().ok_or("no request to repeat")?;
         let (mut submit, meta, ctx) = (tpl.submit.clone(), tpl.meta.clone(), tpl.ctx);
-        let left = (tpl.max_tokens as usize).saturating_sub(self.completion_before + self.kept).max(1) as u32;
+        let left = (tpl.max_tokens as usize).saturating_sub(self.completion_before + self.kept) as u32;
+        if left == 0 {
+            return Err(NO_BUDGET.into()); // the request's max_tokens is used up: no follow-up, the reply ends at its length
+        }
         let with_images = !self.images.is_empty();
         let n_prompt = self.n_prompt;
         let continues = tail.filter(|t| !with_images && t.epoch != 0 && t.n_hist as usize >= n_prompt);
