@@ -243,7 +243,7 @@ async fn with_vision_container_the_submit_is_todays_rows() {
 /// A media worker that refuses an image (over its pixel limit) after two image frames: both are dropped, 413 to the client, and
 /// nothing reaches the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_picture_over_the_workers_pixel_limit_is_413_and_never_reaches_the_engine() {
+async fn an_image_over_the_workers_pixel_limit_is_413_and_never_reaches_the_engine() {
     let r = rig("big", VisionKind::Engine).await;
     let (status, a) = chat(r.addr, json!([user("look", &[image_url(3, 3, 1), image_url(5, 7, 2), image_url(3, 3, 413)])])).await;
     assert_eq!(status, 413, "{a}");

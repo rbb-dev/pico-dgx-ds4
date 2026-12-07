@@ -148,7 +148,7 @@ class GridPortTests(unittest.TestCase):
             self.mw.solve_resize_ratio = real
 
 
-def pictures():
+def sample_images():
     r = np.random.RandomState(3)
     out = {}
     out["noise_301x517"] = Image.fromarray(r.randint(0, 256, (517, 301, 3), dtype=np.uint8))
@@ -194,15 +194,15 @@ class PixelsEqualReferenceTests(unittest.TestCase):
         self.assertTrue(np.array_equal(got[:, :588], want), "patches differ")
         self.assertFalse(got[:, 588:].any(), "the padding columns are not zero")
 
-    def test_every_picture(self):
+    def test_every_image(self):
         args = config()
-        for name, im in pictures().items():
+        for name, im in sample_images().items():
             with self.subTest(name):
                 self.check(png(im), args)
 
     def test_other_formats(self):
         args = config()
-        im = pictures()["noise_301x517"]
+        im = sample_images()["noise_301x517"]
         for fmt in ("JPEG", "BMP", "WEBP", "GIF"):
             b = io.BytesIO()
             im.convert("RGB").save(b, fmt)
@@ -219,7 +219,7 @@ class PixelsEqualReferenceTests(unittest.TestCase):
     def test_a_wrong_table_is_seen(self):
         """Positive control: one table entry off by one bit fails the comparison."""
         args = config()
-        raw = png(pictures()["all_256_values"])
+        raw = png(sample_images()["all_256_values"])
         bad = self.table.copy()
         bad[128] ^= 1
         patches, nh, nw, *_ = self.ref.load_image({"data": raw}, args)
@@ -314,7 +314,7 @@ class WorkerShapeTests(unittest.TestCase):
 
     def test_the_reply_carries_rows_hash_grid_and_the_padded_image(self):
         mw = worker()
-        raw = png(pictures()["noise_301x517"])
+        raw = png(sample_images()["noise_301x517"])
         srv = mw.S(("127.0.0.1", 0), mw.H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:

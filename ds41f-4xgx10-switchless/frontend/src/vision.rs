@@ -672,7 +672,7 @@ pub(crate) mod tests {
     #[test]
     fn rows_in_flight() {
         assert_eq!(DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT, 80_000);
-        // the estimate before the encoder answers: 1100 a picture, at most the request cap
+        // the estimate before the encoder answers: 1100 an image, at most the request cap
         assert_eq!(rows_estimate(1, DEFAULT_MAX_IMAGE_ROWS), 1100);
         assert_eq!(rows_estimate(36, DEFAULT_MAX_IMAGE_ROWS), 39_600);
         assert_eq!(rows_estimate(37, DEFAULT_MAX_IMAGE_ROWS), 40_000);
@@ -716,7 +716,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn hundred_small_images_pass() {
-        // 100 images of 383 rows (a 768 x 768 picture) are 38,300 rows: under the default cap
+        // 100 images of 383 rows (768 x 768) are 38,300 rows: under the default cap
         let rows = vec![383u32; 100];
         assert!(rows.iter().sum::<u32>() as usize <= DEFAULT_MAX_IMAGE_ROWS);
         let (h, _) = spans(&reply_with_rows(&rows), 100, DEFAULT_MAX_IMAGE_ROWS).unwrap();
