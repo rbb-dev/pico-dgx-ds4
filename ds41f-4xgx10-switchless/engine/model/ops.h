@@ -261,6 +261,18 @@ void allgather_attn_mix(const comm::DevChannel& ch, const uint8_t* pack, int R, 
 // allreduce_hc_mix, pre, post and comb out, bit for bit allreduce_hc_mix's.
 void mix_allreduce(const comm::DevChannel& ch, const float* chunks, int nchunks, int R, const float* scale,
                    const float* base, float* pre, float* post, float* comb, cudaStream_t s);
+// DSGB10_MIX_SPLIT (model.cu ffn, steps of 1..kDecodeRows rows): mix_allreduce in two kernels on the side stream, so that every rank posts
+// when its hc_project ends and mix_finish's one block waits on its SM only for the spread of the four ranks' hc_project ends, not for a
+// post that comes only when another rank's experts' up kernel frees an SM. hc_project_post is attn::hc_project of this
+// rank's copy of the stream (columns [5120 rank, +5120); fn and fn_ld as there) into chunks, whose last block sums them in chunk order
+// and posts them as the next collective, without waiting (no PDL, forked after the attention's all-reduce has ended); mix_finish, right
+// after it on the same stream, waits for every rank's sums (posted by their hc_project too), works out pre, post and comb and consumes
+// the collective: mix_allreduce's second half. Bit for bit hc_project + mix_allreduce (coll_tests posted); the FFN's all-reduce after
+// the join is the unchanged allreduce_hc. hc_project_post checks everything mix_finish and the all-reduce would refuse, before it posts.
+void hc_project_post(const comm::DevChannel& ch, const bf16* stream, int R, const float* fn, int rank, float* chunks, cudaStream_t s,
+                     int fn_ld = 0);
+void mix_finish(const comm::DevChannel& ch, int R, const float* scale, const float* base, float* pre, float* post, float* comb,
+                cudaStream_t s);
 // pre, post and comb [R][4|4|16] from allgather_attn_mix's mix: the ranks' sums added in rank order and
 // attn::hc_finish's arithmetic, bit for bit what allreduce_hc_mix makes of the same partials. One block;
 // no PDL (a side-stream kernel).

@@ -57,11 +57,16 @@ __device__ __forceinline__ BfVec<N> pack_bf16(const float* f) {
   return o;
 }
 
-// The sum of this rank's nchunks hc_project chunks [nchunks][R][25] of row r, value v < 25, in chunk order.
+// The sum of this rank's nchunks hc_project chunks [nchunks][R][25] of row r, value v < 25, in chunk order. kCg: the chunks are read
+// past L1 (written by other blocks of the same kernel, k_hc_project_post).
+template <bool kCg = false>
 __device__ __forceinline__ float chunk_sum(const float* chunks, int nchunks, int R, int r, int v) {
   float pc[kMaxChunks], m = 0.f;
 #pragma unroll
-  for (int c = 0; c < kMaxChunks; ++c) pc[c] = c < nchunks ? chunks[((size_t)c * R + r) * 25 + v] : 0.f;
+  for (int c = 0; c < kMaxChunks; ++c) {
+    const float* p = chunks + ((size_t)c * R + r) * 25 + v;
+    pc[c] = c < nchunks ? (kCg ? __ldcg(p) : *p) : 0.f;
+  }
 #pragma unroll
   for (int c = 0; c < kMaxChunks; ++c)
     if (c < nchunks) m = __fadd_rn(m, pc[c]);
@@ -250,6 +255,73 @@ __global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_allreduce(comm
     reinterpret_cast<float*>(comm::send_buf(ch, s))[i] = v < 25 ? chunk_sum(chunks, nchunks, R, i / kMixStride, v) : 0.f;
   }
   comm::post_grid(ch, s, (uint32_t)R * kMixStride * 4);
+  comm::wait_all(ch, s);
+  for (int warp = t >> 5; warp < R; warp += kNT / 32) {
+    float mv = 0.f;
+    if (lane < 25) {
+      const size_t o = ((size_t)warp * kMixStride + lane) * 4;
+      mv = __ldcv(reinterpret_cast<const float*>(comm::src(ch, s, 0) + o));
+#pragma unroll
+      for (int k = 1; k < kRanks; ++k) mv = __fadd_rn(mv, __ldcv(reinterpret_cast<const float*>(comm::src(ch, s, k) + o)));
+    }
+    const float m = attn::hc_sinkhorn_warp(mv, lane, sc, bs);
+    if (lane < kHc) pre[warp * kHc + lane] = m;
+    else if (lane < 2 * kHc) post[warp * kHc + lane - kHc] = m;
+    else if (lane < kMix) comb[warp * kHc * kHc + lane - 2 * kHc] = m;
+  }
+  comm::finish_grid(ch, s);
+}
+
+// DSGB10_MIX_SPLIT (hc_project_post + mix_finish): the FFN's hc_project, whose last block to finish sums this rank's chunks in chunk
+// order and posts them as the next collective (k_mix_allreduce's first half), with no wait: every rank posts its mixes when its own
+// hc_project ends, never behind its experts' up kernel; k_mix_finish, right behind it on the side stream, is the second half, and its one
+// block still waits on its SM, but for the spread of the four ranks' hc_project ends, not for another rank's whole up kernel. Each block's
+// chunks are hc_project_kernel's (attn::hc_project_block): the same bits. Any grid: it never waits for another rank.
+// The ring's statistics (DSGB10_COMM_STATS) for this post's class: the time from this rank's hc_project to the slowest rank's.
+// ch.arrive is post_grid's counter: no other kernel of the channel runs beside this one (the all-reduce before it has ended, the one
+// after it is joined behind it: model.cu ffn).
+__global__ void __launch_bounds__(256) k_hc_project_post(comm::DevChannel ch, const uint16_t* x, int rows, const float* fn, int ld,
+                                                         int koff, int k0, float* chunks) {
+  __shared__ __align__(16) float xs[attn::kHcRows][attn::kHcChunk];
+  __shared__ bool last;
+  attn::pdl_trigger();
+  attn::hc_project_block(xs, x, rows, fn, ld, koff, k0, chunks);
+  __syncthreads();  // this block's chunk values are written
+  if (threadIdx.x == 0) {
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    last = atomicAdd(ch.arrive, 1u) == gridDim.x * gridDim.y - 1;
+    if (last) {
+      *ch.arrive = 0;
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");  // the other blocks' chunks before this block reads them
+    }
+  }
+  __syncthreads();
+  if (!last) return;
+  const uint64_t s = comm::next_seq(ch);
+  float* sb = reinterpret_cast<float*>(comm::send_buf(ch, s));
+  for (int i = threadIdx.x; i < rows * kMixStride; i += blockDim.x) {
+    const int v = i % kMixStride;
+    sb[i] = v < 25 ? chunk_sum<true>(chunks, (int)gridDim.x, rows, i / kMixStride, v) : 0.f;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    comm::ring_bell(ch, s, (uint32_t)rows * kMixStride * 4);
+  }
+}
+
+// k_mix_allreduce's second half, for the collective k_hc_project_post posted (no other collective in between, so next_seq is that
+// one's): every rank's sums waited for (the other ranks post from their hc_project as well, so the wait is the spread of the four
+// hc_projects' ends plus the ring's latency, not an experts' kernel), added in rank order, attn::hc_finish's arithmetic into pre, post
+// and comb, then the collective consumed. The same code as k_mix_allreduce after its post_grid: the same bits.
+template <int RB>
+__global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_finish(comm::DevChannel ch, int R, const float* scale, const float* base,
+                                                                        float* pre, float* post, float* comb) {
+  const int t = threadIdx.x, lane = t & 31;
+  constexpr int kNT = 32 * (RB < 32 ? RB : 32);
+  float sc = 0.f, bs = 0.f;
+  if ((t >> 5) < R) sc = attn::hc_lane_scale(scale, lane), bs = attn::hc_lane_base(base, lane);
+  const uint64_t s = comm::next_seq(ch);
   comm::wait_all(ch, s);
   for (int warp = t >> 5; warp < R; warp += kNT / 32) {
     float mv = 0.f;
@@ -478,6 +550,26 @@ void mix_allreduce(const comm::DevChannel& ch, const float* chunks, int nchunks,
   else
     attn::launch(k_mix_allreduce<kStdWideRows>, dim3(1), dim3(32 * 32), 0, s, false, ch, chunks, nchunks, R, scale, base, pre,
                  post, comb);  // 17 to kMaxRows rows: 32 warps over the rows in turn (warp, warp + 32, warp + 64), whatever the rows
+}
+
+void hc_project_post(const comm::DevChannel& ch, const bf16* stream, int R, const float* fn, int rank, float* chunks, cudaStream_t s,
+                     int fn_ld) {
+  const int k0 = kDim * rank, k1 = kDim * (rank + 1);
+  // every check of mix_finish and of the FFN's all-reduce after it is made here, before the post: a rank that stopped after it would
+  // leave the other three waiting
+  if (R < 1 || R > kDecodeRows || (size_t)R * kDim * 4 > ch.cap || (fn_ld && fn_ld < k1 - k0) || attn::hc_chunks(k0, k1) > kMaxChunks)
+    die("hc_project_post: %d rows (1..%d), fn_ld %d, %zu bytes of fp32 partials (cap %u)", R, kDecodeRows, fn_ld, (size_t)R * kDim * 4,
+        ch.cap);
+  attn::launch(k_hc_project_post, dim3(attn::hc_chunks(k0, k1), (R + attn::kHcRows - 1) / attn::kHcRows), dim3(256), 0, s, false, ch,
+               reinterpret_cast<const uint16_t*>(stream), R, fn, fn_ld ? fn_ld : kHcDim, fn_ld ? k0 : 0, k0, chunks);
+}
+
+void mix_finish(const comm::DevChannel& ch, int R, const float* scale, const float* base, float* pre, float* post, float* comb, cudaStream_t s) {
+  if (R < 1 || R > kDecodeRows) die("mix_finish: %d rows (1..%d)", R, kDecodeRows);
+  if (R <= kLowRows)
+    attn::launch(k_mix_finish<kLowRows>, dim3(1), dim3(32 * kLowRows), 0, s, false, ch, R, scale, base, pre, post, comb);
+  else
+    attn::launch(k_mix_finish<kDecodeRows>, dim3(1), dim3(32 * kDecodeRows), 0, s, false, ch, R, scale, base, pre, post, comb);
 }
 
 void mix_ranks(const float* mix, int R, const float* scale, const float* base, float* pre, float* post, float* comb,

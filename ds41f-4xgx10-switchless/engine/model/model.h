@@ -46,6 +46,9 @@ using ops::SampleOut;
 //   2: every sampled request (a seeded top-p / top-k request then gives another text for its seed, from the same distribution).
 // On the path a truncated row takes the Gumbel-max winner among the kept tokens, and with DSGB10_GCOUPLE (dspark.h) the drafts
 // are picked with the request's own noise. Greedy requests are never on it.
+// DSGB10_MIX_SPLIT (model.cu; a test control, on unless 0): the FFN's mixes at 1..16 rows posted by hc_project's last block and finished
+// by a one-block kernel behind it (1), or by a one-block collective of their own (0). Read once; a value other than 0 or 1 ends the start.
+int mix_split_setting();
 const ops::GSettings& gsample_settings();  // model.cu: DSGB10_GSAMPLE, DSGB10_GCOUPLE, DSGB10_GCOUPLE_CF, read once; a bad value ends the start
 inline int gsample_mode() { return gsample_settings().mode; }
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {

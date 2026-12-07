@@ -63,6 +63,27 @@ __device__ __forceinline__ const uint8_t* src(const DevChannel& ch, uint64_t s, 
   return ch.src[slot(s)][k];
 }
 
+// The post: {s, nbytes, op} written for the proxy. One thread, once every byte of the contribution is written and ordered before it
+// (post_grid's last block; a kernel whose one block wrote the contribution calls it after a block barrier).
+__device__ __forceinline__ void ring_bell(const DevChannel& ch, uint64_t s, uint32_t nbytes, Op op = kOpAllExchange) {
+  Flag* f = ch.post[slot(s)];
+  st_relaxed_sys_u32(&f->nbytes, nbytes);
+  st_relaxed_sys_u32(&f->op, op);
+  st_release_sys(&f->seq, s);
+}
+
+// The first warp of a block (all 32 lanes call it) returns once the four contributions to collective s are complete: lanes 0-5
+// poll the six arrival flags, lane 6 this rank's own post flag. No barrier: the caller orders what follows (wait_all's
+// __syncthreads, or post_grid's in a kernel that posts s + 1 only once s has arrived, ring.h's rule).
+__device__ __forceinline__ void poll_arrived(const DevChannel& ch, uint64_t s) {
+  const int lane = threadIdx.x & 31;
+  const uint64_t* f = lane < kNumWait ? &ch.wait[slot(s)][lane]->seq : lane == kNumWait ? &ch.post[slot(s)]->seq : nullptr;
+  bool ok = lane > kNumWait;
+  while (!__all_sync(0xffffffffu, ok)) {
+    if (!ok) ok = ld_acquire_sys(f) == s;
+  }
+}
+
 // Producer: every block calls this after writing its part of send_buf. The last block to arrive
 // publishes {s, nbytes, op} to the proxy. A single-block grid needs only the release store; with
 // more blocks each one fences its stores at GPU scope before counting itself in, and the last one
@@ -80,12 +101,7 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
         asm volatile("fence.acq_rel.sys;" ::: "memory");
       }
     }
-    if (last) {
-      Flag* f = ch.post[slot(s)];
-      st_relaxed_sys_u32(&f->nbytes, nbytes);
-      st_relaxed_sys_u32(&f->op, op);
-      st_release_sys(&f->seq, s);
-    }
+    if (last) ring_bell(ch, s, nbytes, op);
   }
 }
 
@@ -107,14 +123,7 @@ __device__ __forceinline__ void wait_all(const DevChannel& ch, uint64_t s, F bef
   const bool first_block = blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0;
   const bool t0 = threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0;
   if (first_block) {
-    if (threadIdx.x < 32 && threadIdx.y == 0 && threadIdx.z == 0) {
-      const int lane = threadIdx.x;
-      const uint64_t* f = lane < kNumWait ? &ch.wait[slot(s)][lane]->seq : lane == kNumWait ? &ch.post[slot(s)]->seq : nullptr;
-      bool ok = lane > kNumWait;
-      while (!__all_sync(0xffffffffu, ok)) {
-        if (!ok) ok = ld_acquire_sys(f) == s;
-      }
-    }
+    if (threadIdx.x < 32 && threadIdx.y == 0 && threadIdx.z == 0) poll_arrived(ch, s);
     __syncthreads();
     if constexpr (!std::is_same_v<F, NoHook>) {
       before_release();

@@ -10,8 +10,7 @@ namespace attn {
 
 namespace {
 
-constexpr int kHcChunk = 512;  // stream columns per CTA of the partial projection
-constexpr int kHcRows = 8;     // rows per CTA
+// kHcChunk, kHcRows: mhc_dev.cuh
 
 // partial[chunk][r][0..23] = fn[o][cols] . x[r][cols], partial[chunk][r][24] = sum x^2, over this
 // CTA's 512 columns of [k0, k1). Warp w handles outputs 3w..3w+2; lane l columns l + 32j.
@@ -194,46 +193,7 @@ __global__ void __launch_bounds__(256) hc_project_kernel(const uint16_t* x, int 
                                                          int koff, int k0, float* chunks) {
   __shared__ __align__(16) float xs[kHcRows][kHcChunk];
   pdl_trigger();
-  int chunk = blockIdx.x, r0 = blockIdx.y * kHcRows, nr = min(kHcRows, rows - r0);
-  int c0 = k0 + chunk * kHcChunk, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  float w[3][16];  // this warp's three rows of fn over the chunk
-#pragma unroll
-  for (int oo = 0; oo < 3; ++oo)
-#pragma unroll
-    for (int j = 0; j < 16; ++j) w[oo][j] = fn[(size_t)(warp * 3 + oo) * ld + c0 - koff + lane + 32 * j];
-  pdl_wait();
-  for (int i = threadIdx.x; i < nr * kHcChunk / 8; i += blockDim.x) {  // 8 columns per load
-    int rr = i / (kHcChunk / 8), c = i % (kHcChunk / 8) * 8;
-    uint4 u = *reinterpret_cast<const uint4*>(x + (size_t)(r0 + rr) * kHcDim + c0 + c);
-    const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      xs[rr][c + 2 * k] = __uint_as_float(wd[k] << 16);
-      xs[rr][c + 2 * k + 1] = __uint_as_float(wd[k] & 0xffff0000u);
-    }
-  }
-  __syncthreads();
-  float* out = chunks + (size_t)chunk * rows * 25;
-#pragma unroll
-  for (int oo = 0; oo < 3; ++oo) {
-    int o = warp * 3 + oo;
-    for (int r = 0; r < nr; ++r) {
-      float acc = 0.f;
-#pragma unroll
-      for (int j = 0; j < 16; ++j) acc = __fmaf_rn(xs[r][lane + 32 * j], w[oo][j], acc);
-      acc = warp_sum(acc);
-      if (lane == 0) out[(size_t)(r0 + r) * 25 + o] = acc;
-    }
-  }
-  if (warp == 0) {
-    for (int r = 0; r < nr; ++r) {
-      float acc = 0.f;
-#pragma unroll
-      for (int j = 0; j < 16; ++j) acc = __fmaf_rn(xs[r][lane + 32 * j], xs[r][lane + 32 * j], acc);
-      acc = warp_sum(acc);
-      if (lane == 0) out[(size_t)(r0 + r) * 25 + 24] = acc;
-    }
-  }
+  hc_project_block(xs, x, rows, fn, ld, koff, k0, chunks);  // mhc_dev.cuh: fn is loaded before the PDL wait
 }
 
 // One CTA per row: the partials summed in hc_sum_chunks_kernel's order, hc_finish_kernel's Sinkhorn on 16

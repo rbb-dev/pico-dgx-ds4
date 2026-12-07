@@ -46,4 +46,54 @@ __device__ __forceinline__ float hc_sinkhorn_warp(float mv, int lane, float sc, 
   return lane < 4 ? __fadd_rn(sg, kHcEps) : lane < 8 ? __fmul_rn(2.0f, sg) : c;
 }
 
+constexpr int kHcChunk = 512;  // stream columns per CTA of the partial projection
+constexpr int kHcRows = 8;     // rows per CTA
+
+// hc_project_kernel's work for one CTA (blockIdx.x: the chunk, blockIdx.y: the row group), 256 threads: hc_partial's chunks of
+// the stream x over columns [k0, k1), not summed (attn.h hc_project). xs: the CTA's shared memory. Shared with the FFN's posting
+// kernel (model/fused.cu k_hc_project_post), so both write the same bits.
+__device__ __forceinline__ void hc_project_block(float (*xs)[kHcChunk], const uint16_t* x, int rows, const float* fn, int ld,
+                                                 int koff, int k0, float* chunks) {
+  int chunk = blockIdx.x, r0 = blockIdx.y * kHcRows, nr = min(kHcRows, rows - r0);
+  int c0 = k0 + chunk * kHcChunk, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float w[3][16];  // this warp's three rows of fn over the chunk
+#pragma unroll
+  for (int oo = 0; oo < 3; ++oo)
+#pragma unroll
+    for (int j = 0; j < 16; ++j) w[oo][j] = fn[(size_t)(warp * 3 + oo) * ld + c0 - koff + lane + 32 * j];
+  pdl_wait();
+  for (int i = threadIdx.x; i < nr * kHcChunk / 8; i += blockDim.x) {  // 8 columns per load
+    int rr = i / (kHcChunk / 8), c = i % (kHcChunk / 8) * 8;
+    uint4 u = *reinterpret_cast<const uint4*>(x + (size_t)(r0 + rr) * kHcDim + c0 + c);
+    const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      xs[rr][c + 2 * k] = __uint_as_float(wd[k] << 16);
+      xs[rr][c + 2 * k + 1] = __uint_as_float(wd[k] & 0xffff0000u);
+    }
+  }
+  __syncthreads();
+  float* out = chunks + (size_t)chunk * rows * 25;
+#pragma unroll
+  for (int oo = 0; oo < 3; ++oo) {
+    int o = warp * 3 + oo;
+    for (int r = 0; r < nr; ++r) {
+      float acc = 0.f;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) acc = __fmaf_rn(xs[r][lane + 32 * j], w[oo][j], acc);
+      acc = warp_sum(acc);
+      if (lane == 0) out[(size_t)(r0 + r) * 25 + o] = acc;
+    }
+  }
+  if (warp == 0) {
+    for (int r = 0; r < nr; ++r) {
+      float acc = 0.f;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) acc = __fmaf_rn(xs[r][lane + 32 * j], xs[r][lane + 32 * j], acc);
+      acc = warp_sum(acc);
+      if (lane == 0) out[(size_t)(r0 + r) * 25 + 24] = acc;
+    }
+  }
+}
+
 }  // namespace attn

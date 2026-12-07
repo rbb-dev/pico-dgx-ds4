@@ -987,6 +987,22 @@ int main(int argc, char** argv) {
             "DSGB10_PF_DP_ROWS alike on every Spark", a.rank, all[0].on, all[1].on, all[2].on, all[3].on, all[0].min_rows, all[1].min_rows,
             all[2].min_rows, all[3].min_rows);
   }
+  // 3a'''. DSGB10_MIX_SPLIT alike on the four ranks. Both forms run the same collectives in the same order with the same bits, so
+  // mixed values would still run; the check keeps the four on one form, and as a host call of its own it stops a start whose ranks
+  // run binaries with and without this setting (the other binary makes another call here, and the start names both). Every rank
+  // makes this call; a value other than 0 or 1 has ended the start before it (model::mix_split_setting).
+  {
+    const int32_t mine = model::mix_split_setting();
+    int32_t all[comm::kRanks];
+    ring.allgather_host(&mine, all, sizeof mine, comm::kCallMixSplitAgree);
+    for (int r = 0; r < comm::kRanks; ++r)
+      if (all[r] != mine)
+        die("rank %d: DSGB10_MIX_SPLIT differs between the ranks (%d %d %d %d): set it alike on every Spark (or on none)", a.rank, all[0],
+            all[1], all[2], all[3]);
+    if (a.rank == 0)  // the start line names it either way
+      std::printf("model: in steps of 1..16 rows the FFN's mixes %s (DSGB10_MIX_SPLIT=%d)\n",
+                  mine ? "are posted by hc_project and finished beside it (mix_finish)" : "take a collective of their own", (int)mine);
+  }
   // 3b. --vision-weights: this rank's quarter of the image encoder (dsw_convert --vision), into device memory before the
   // store is sized, so the pool's offer is taken from what is left. The file is checked against the 266 tensors this rank
   // must hold, and the four ranks compare a digest of their files before any byte is read: a file of another rank, another

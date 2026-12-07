@@ -21,11 +21,22 @@
 // all-reduce (DSGB10_WIDE_AR), ops::allreduce_hc_bulk at 17..kMaxRows rows (96 in a 96 build), mode 1 (fp32 partials: allreduce_bulk_f32 and
 // f32_to_bf16, also in place as the engine runs it) and mode 2 (allreduce_bulk_f32_bf16), bf16 partials too, against
 // ops::allreduce_hc on the same partials, bit for bit in stream, yraw and sub, and the same bits on all four ranks.
+// posted: the FFN's mixes as a step of at most 16 rows sends them (DSGB10_MIX_SPLIT): ops::hc_project_post (hc_project, whose last block posts
+// this rank's partial sums as collective m), ops::mix_finish behind it on the side stream (m's wait, sums and Sinkhorn, consumed) and
+// the unchanged allreduce_hc (m + 1) after the join, against hc_project + mix_allreduce + allreduce_hc on the same inputs, bit for bit, laid out as the engine's step has them (a side stream
+// of high priority between two events; eager and captured; with and without sub; hc_fn whole (fn_ld 0) and as this rank's quarter
+// (fn_ld 5120, the weight file's form); one row also with the one-row launch). One box, loop mode
+// (default rows 1,2,7,8,9,12,16, as each of the four ranks), then the order with no proxy: mix_finish does not end, and so the all-reduce
+// (m + 1) is not posted, before m has arrived. --mode ring on the four boxes: the same comparison on the real ring, and the same bits on every rank.
+//   --red (loop mode): mix_finish as it would be on the number before m (the device counter put back one): passes only if the bits differ.
 // bench: graphs of --n collectives back to back, bf16 and fp32 partials alternating (attention's and
 // the FFN's), µs per collective, the variants interleaved, median of --rounds. With --mode ring on all
 // four boxes (engine/comm/run4.sh build/model/coll_tests --mode ring bench) every rank's outputs are
 // also hashed and compared.
+#include <unistd.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -269,13 +280,13 @@ struct Inputs {
   }
 };
 
-// Loop mode: the other ranks' contributions to the next collective, written where theirs would arrive.
-void prime(const comm::Ring& ring, const std::function<std::vector<uint8_t>(int)>& contribution) {
+// Loop mode: the other ranks' contributions to the next collective (ahead 2: to the one after it), written where theirs would arrive.
+void prime(const comm::Ring& ring, const std::function<std::vector<uint8_t>(int)>& contribution, int ahead = 1) {
   const comm::DevChannel& ch = ring.dev();
   sync();
   unsigned long long seq = 0;
   CUDA_CHECK(cudaMemcpy(&seq, ch.seq, sizeof seq, cudaMemcpyDeviceToHost));
-  const int slot = (int)((seq + 1) % comm::kSlots);
+  const int slot = (int)((seq + ahead) % comm::kSlots);
   for (int k = 0; k < kRanks; ++k)
     if (k != ch.rank) {
       const std::vector<uint8_t> c = contribution(k);
@@ -478,6 +489,235 @@ void test(const std::vector<int>& rows, comm::Options o) {
   }
 }
 
+// ---- posted: the FFN's mixes posted by hc_project, finished by mix_finish behind it ---------------------------
+
+// The engine's layout (Model::Impl::ffn): the main stream g_s, a side stream of high priority between two events.
+struct Side {
+  cudaStream_t sa;
+  cudaEvent_t fork, join;
+  Side() {
+    int lo = 0, hi = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, hi));
+    CUDA_CHECK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
+  }
+  Side(const Side&) = delete;
+  Side& operator=(const Side&) = delete;
+  ~Side() {
+    cudaEventDestroy(fork);
+    cudaEventDestroy(join);
+    cudaStreamDestroy(sa);
+  }
+  void begin() {
+    CUDA_CHECK(cudaEventRecord(fork, g_s));
+    CUDA_CHECK(cudaStreamWaitEvent(sa, fork, 0));
+  }
+  void end() {
+    CUDA_CHECK(cudaEventRecord(join, sa));
+    CUDA_CHECK(cudaStreamWaitEvent(g_s, join, 0));
+  }
+};
+
+unsigned long long seq_of(const comm::DevChannel& ch) {
+  sync();
+  unsigned long long v = 0;
+  CUDA_CHECK(cudaMemcpy(&v, ch.seq, sizeof v, cudaMemcpyDeviceToHost));
+  return v;
+}
+
+std::vector<uint8_t> mix_bytes(const Inputs& in, int k) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(in.psum[k].data());
+  return std::vector<uint8_t>(p, p + in.psum[k].size() * 4);
+}
+
+// fn: the whole hc_fn [24][20480] (fn_ld 0), or this rank's quarter [24][5120] (fn_ld kDim: the weight file's form, as served)
+void project_post(const comm::DevChannel& ch, const Inputs& in, int rank, Dev<float>& chunks, Side& sd, const float* fn = nullptr,
+                  int fn_ld = 0) {
+  sd.begin();
+  model::ops::hc_project_post(ch, B(in.x.p), in.R, fn ? fn : in.fn.p, rank, chunks.p, sd.sa, fn_ld);  // reduce_posted ends the side stream
+}
+// columns [5120 rank, +5120) of hc_fn, as a rank's weight file holds them ([24][5120])
+Dev<float> fn_quarter(const Inputs& in, int rank) {
+  Dev<float> q((size_t)attn::kMix * kDim);
+  CUDA_CHECK(cudaMemcpy2D(q.p, kDim * sizeof(float), in.fn.p + (size_t)rank * kDim, kHcDim * sizeof(float), kDim * sizeof(float),
+                          attn::kMix, cudaMemcpyDeviceToDevice));
+  return q;
+}
+void zero(Outs& o) {  // so that a replay that writes nothing cannot pass on the last round's values
+  for (auto p : {&Outs::stream, &Outs::yraw, &Outs::sub}) CUDA_CHECK(cudaMemsetAsync((o.*p).p, 0, (o.*p).n * 2, g_s));
+  for (auto p : {&Outs::pre, &Outs::post, &Outs::comb}) CUDA_CHECK(cudaMemsetAsync((o.*p).p, 0, (o.*p).n * 4, g_s));
+}
+// mix_finish on the side stream, the join, then the FFN's all-reduce as served (the mixes its inputs), as model.cu ffn
+void reduce_posted(const comm::DevChannel& ch, const Inputs& in, int rank, Outs& o, bool with_sub, bool hide, Side& sd) {
+  model::ops::mix_finish(ch, in.R, in.scale.p, in.base.p, o.pre.p, o.post.p, o.comb.p, sd.sa);
+  sd.end();
+  model::ops::allreduce_hc(ch, in.pf[rank].p, true, in.R, B(in.x.p), o.post.p, o.comb.p, o.pre.p, B(o.stream.p), B(o.yraw.p),
+                           with_sub ? B(o.sub.p) : nullptr, g_s, hide);
+}
+
+// DSGB10_MIX_SPLIT=0's pair. prime1 and prime2 place the other ranks' bytes for its two collectives (nothing on the real ring).
+void old_pair(const comm::DevChannel& ch, const Inputs& in, int rank, Dev<float>& chunks, Outs& o, bool with_sub, bool hide,
+              const std::function<void()>& prime1, const std::function<void()>& prime2) {
+  attn::hc_project(in.x.p, in.R, in.fn.p, rank * kDim, (rank + 1) * kDim, chunks.p, false, g_s);
+  prime1();
+  model::ops::mix_allreduce(ch, chunks.p, kChunks, in.R, in.scale.p, in.base.p, o.pre.p, o.post.p, o.comb.p, g_s);
+  prime2();
+  model::ops::allreduce_hc(ch, in.pf[rank].p, true, in.R, B(in.x.p), o.post.p, o.comb.p, o.pre.p, B(o.stream.p), B(o.yraw.p),
+                           with_sub ? B(o.sub.p) : nullptr, g_s, hide);
+  sync();
+}
+
+void same_outs(const std::string& t, const Outs& ref, const Outs& got) {
+  same(t + "pre", ref.pre, got.pre);
+  same(t + "post", ref.post, got.post);
+  same(t + "comb", ref.comb, got.comb);
+  same(t + "stream", ref.stream, got.stream);
+  same(t + "yraw", ref.yraw, got.yraw);
+  same(t + "sub", ref.sub, got.sub);  // both zero where the launch got no sub
+}
+
+// One rank in loop mode. red: one round as if the all-reduce's number were m, which must give other bits.
+RankOut posted_rank(const comm::Ring& ring, const Inputs& in, bool red) {
+  const int R = in.R, rank = ring.rank();
+  const comm::DevChannel& ch = ring.dev();
+  Side sd;
+  RankOut ro;
+  const std::string tag = "R=" + std::to_string(R) + " rank " + std::to_string(rank) + " posted: ";
+  auto p_mix = [&](int ahead) { prime(ring, [&](int k) { return mix_bytes(in, k); }, ahead); };
+  auto p_part = [&](int ahead) { prime(ring, [&](int k) { return in.contribution(k, true, false); }, ahead); };
+  for (bool hide : {false, true}) {
+    if (hide && (R != 1 || red)) continue;
+    // four rounds of each, so the two numbers fall on every one of the ring's three buffer sets; the last two replay a graph
+    Dev<float> chunks((size_t)kChunks * R * 25);
+    Outs gout(R);
+    cudaGraphExec_t ge = nullptr;
+    if (!red) {
+      cudaGraph_t g;
+      CUDA_CHECK(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
+      project_post(ch, in, rank, chunks, sd);
+      reduce_posted(ch, in, rank, gout, true, hide, sd);
+      CUDA_CHECK(cudaStreamEndCapture(g_s, &g));
+      CUDA_CHECK(cudaGraphInstantiate(&ge, g, cudaGraphInstantiateFlagUseNodePriority));
+      CUDA_CHECK(cudaGraphDestroy(g));
+    }
+    const Dev<float> fnq = fn_quarter(in, rank);
+    // rounds 0-1 eager, 2-3 the graph, 4 eager with this rank's quarter of hc_fn (fn_ld kDim, the served form)
+    for (int round = 0; round < (red ? 1 : 5); ++round) {
+      const bool graph = round == 2 || round == 3, with_sub = round != 1, quarter = round == 4;
+      const std::string t = tag + (hide ? "one-row launch, " : "") + (graph ? "captured, " : "eager, ") + (with_sub ? "" : "no sub, ") +
+                            (quarter ? "fn_ld 5120, " : "");
+      Dev<float> cref((size_t)kChunks * R * 25);
+      Outs ref(R), eout(R);
+      old_pair(ch, in, rank, cref, ref, with_sub, hide, [&] { p_mix(1); }, [&] { p_part(1); });
+      const unsigned long long s0 = seq_of(ch);
+      p_mix(1);
+      p_part(2);
+      Outs& got = graph ? gout : eout;
+      if (graph) {
+        zero(gout);
+        CUDA_CHECK(cudaMemsetAsync(chunks.p, 0, chunks.n * 4, g_s));
+        CUDA_CHECK(cudaGraphLaunch(ge, g_s));
+      } else {
+        project_post(ch, in, rank, chunks, sd, quarter ? fnq.p : nullptr, quarter ? kDim : 0);
+        if (red) {  // the counter put back one: mix_finish takes m - 1's number, the all-reduce m's
+          sync();
+          CUDA_CHECK(cudaStreamSynchronize(sd.sa));
+          const unsigned long long back = s0 - 1;
+          CUDA_CHECK(cudaMemcpy(ch.seq, &back, sizeof back, cudaMemcpyHostToDevice));
+        }
+        reduce_posted(ch, in, rank, got, with_sub, hide, sd);
+      }
+      const unsigned long long s1 = seq_of(ch);
+      if (red) {
+        const auto a = host(ref.stream), b = host(got.stream);
+        ++g_checks;
+        if (!std::memcmp(a.data(), b.data(), a.size() * 2)) {
+          ++g_fail;
+          std::printf("  %sthe RED control gave the right bits: the test cannot see mix_finish on the wrong number\n", t.c_str());
+        }
+        continue;
+      }
+      same(t + "chunks", cref, chunks);
+      same_outs(t, ref, got);
+      unsigned counters[2] = {1, 1};
+      CUDA_CHECK(cudaMemcpy(&counters[0], ch.arrive, 4, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(&counters[1], ch.depart, 4, cudaMemcpyDeviceToHost));
+      ++g_checks;
+      if (s1 != s0 + 2 || counters[0] || counters[1]) {
+        ++g_fail;
+        std::printf("  %sthe ring is out of step: number %llu -> %llu (want + 2), arrive %u, depart %u (want 0)\n", t.c_str(), s0, s1,
+                    counters[0], counters[1]);
+      }
+      if (with_sub) ro.add(got);
+    }
+    if (ge) CUDA_CHECK(cudaGraphExecDestroy(ge));
+  }
+  return ro;
+}
+
+// The ring's rule (ring.h: post s only with every rank's s - 1 arrived), with no proxy: the test sets the arrival flags itself. The
+// all-reduce's post (m + 1) must wait while m's flags are down, and go out once they are set; the bits are then `want`.
+void posted_order(const Inputs& in, comm::Options o, int rank, const std::vector<uint16_t>& want) {
+  o.mode = comm::Options::kLoopNone;
+  o.rank = rank;
+  comm::Ring ring(o);
+  const comm::DevChannel& ch = ring.dev();
+  Side sd;
+  Dev<float> chunks((size_t)kChunks * in.R * 25);
+  Outs got(in.R);
+  const unsigned long long m = seq_of(ch) + 1;
+  prime(ring, [&](int k) { return mix_bytes(in, k); }, 1);
+  prime(ring, [&](int k) { return in.contribution(k, true, false); }, 2);
+  auto rung = [&](unsigned long long s) { return __atomic_load_n(&ch.post[s % comm::kSlots]->seq, __ATOMIC_ACQUIRE) == s; };
+  auto until_posted = [&](unsigned long long s, const char* what) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!rung(s))
+      if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) die("posted, order: %s was not posted in 5 s", what);
+  };
+  auto arrive = [&](unsigned long long s) {
+    for (int k = 0; k < comm::kNumWait; ++k) __atomic_store_n(&ch.wait[s % comm::kSlots][k]->seq, (uint64_t)s, __ATOMIC_RELEASE);
+  };
+  project_post(ch, in, rank, chunks, sd);
+  reduce_posted(ch, in, rank, got, false, false, sd);
+  until_posted(m, "hc_project's collective");
+  usleep(50000);
+  ++g_checks;
+  if (rung(m + 1)) {
+    ++g_fail;
+    std::printf("  R=%d rank %d posted, order: the all-reduce was posted before the mixes had arrived\n", in.R, rank);
+  }
+  arrive(m);
+  until_posted(m + 1, "the all-reduce");
+  arrive(m + 1);
+  same("R=" + std::to_string(in.R) + " rank " + std::to_string(rank) + " posted, order: stream", want, host(got.stream));
+}
+
+void posted(const std::vector<int>& rows, comm::Options o, bool red) {
+  for (int R : rows) {
+    const int f0 = g_fail, c0 = g_checks;
+    Inputs in(R);
+    std::vector<RankOut> outs;
+    for (int rank = 0; rank < kRanks; ++rank) {
+      o.rank = rank;
+      {
+        comm::Ring ring(o);
+        outs.push_back(posted_rank(ring, in, red));
+      }
+      if (red) continue;
+      std::vector<uint16_t> want((size_t)R * kHcDim);  // bufs[0]: the first round's stream (RankOut::add)
+      std::memcpy(want.data(), outs[rank].bufs[0].data(), want.size() * 2);
+      posted_order(in, o, rank, want);
+    }
+    for (int rank = 1; rank < kRanks && !red; ++rank)
+      for (size_t b = 0; b < outs[0].bufs.size(); ++b)
+        same("R=" + std::to_string(R) + " rank " + std::to_string(rank) + " against rank 0, posted output " + std::to_string(b),
+             outs[rank].bufs[b], outs[0].bufs[b]);
+    std::printf("posted%s rows %d: %d checks, %s\n", red ? " RED" : "", R, g_checks - c0,
+                g_fail != f0 ? (red ? "THE CONTROL DID NOT DIFFER" : "DIFFERENT") : red ? "different, as it must be" : "all identical");
+  }
+}
+
 // ---- bench --------------------------------------------------------------------------------------------
 
 uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
@@ -502,7 +742,7 @@ void bench(comm::Ring& ring, const std::vector<int>& rows, int n, int rounds, bo
       const char* name;
       std::function<void(bool)> run;  // one collective: f32 = the FFN's partials
     };
-    const std::vector<V> vs = {
+    std::vector<V> vs = {
         {"comm::allreduce (no hc)",
          [&](bool f32) {
            if (f32) comm::allreduce_f32(ch, in.pf[rank].p, sumf.p, (size_t)R * kDim, g_s);
@@ -539,6 +779,21 @@ void bench(comm::Ring& ring, const std::vector<int>& rows, int n, int rounds, bo
                                      o.comb.p, g_s);
          }},
     };
+    Dev<float> pch((size_t)kChunks * R * 25);
+    if (R <= model::kDecodeRows) {  // the FFN's two ways (a pair of collectives each), on one stream
+      vs.push_back({"PAIR hc_project, mix, allreduce_hc", [&](bool) {
+                      attn::hc_project(in.x.p, R, in.fn.p, rank * kDim, (rank + 1) * kDim, pch.p, false, g_s);
+                      model::ops::mix_allreduce(ch, pch.p, kChunks, R, in.scale.p, in.base.p, o.pre.p, o.post.p, o.comb.p, g_s);
+                      model::ops::allreduce_hc(ch, in.pf[rank].p, true, R, B(in.x.p), o.post.p, o.comb.p, o.pre.p, B(o.stream.p),
+                                               B(o.yraw.p), nullptr, g_s);
+                    }});
+      vs.push_back({"PAIR hc_project_post, _finish", [&](bool) {
+                      model::ops::hc_project_post(ch, B(in.x.p), R, in.fn.p, rank, pch.p, g_s, 0);
+                      model::ops::mix_finish(ch, R, in.scale.p, in.base.p, o.pre.p, o.post.p, o.comb.p, g_s);
+                      model::ops::allreduce_hc(ch, in.pf[rank].p, true, R, B(in.x.p), o.post.p, o.comb.p, o.pre.p, B(o.stream.p),
+                                               B(o.yraw.p), nullptr, g_s);
+                    }});
+    }
     std::vector<cudaGraphExec_t> ge(vs.size());
     for (size_t v = 0; v < vs.size(); ++v) {
       cudaGraph_t g;
@@ -655,6 +910,52 @@ void wide(comm::Ring& ring, const std::vector<int>& rows) {
   }
 }
 
+// posted on the real ring: the two ways on the same inputs, bit for bit, and the same bits on every rank; rounds of both, so that each
+// meets every buffer set.
+void posted_ring(comm::Ring& ring, const std::vector<int>& rows) {
+  const comm::DevChannel& ch = ring.dev();
+  const int rank = ring.rank();
+  Side sd;
+  for (int R : rows) {
+    const int f0 = g_fail, c0 = g_checks;
+    Inputs in(R);
+    Dev<float> chunks((size_t)kChunks * R * 25);
+    uint64_t hash = 1469598103934665603ull;
+    for (int round = 0; round < 8; ++round) {
+      const std::string t = "R=" + std::to_string(R) + " rank " + std::to_string(rank) + " round " + std::to_string(round) + " posted: ";
+      const bool hide = R == 1 && round % 2;
+      Outs ref(R), got(R);
+      ring.barrier();
+      old_pair(ch, in, rank, chunks, ref, true, hide, [] {}, [] {});
+      const unsigned long long s0 = seq_of(ch);
+      ring.barrier();
+      project_post(ch, in, rank, chunks, sd);
+      reduce_posted(ch, in, rank, got, true, hide, sd);
+      const unsigned long long s1 = seq_of(ch);
+      ++g_checks;
+      if (s1 != s0 + 2) {
+        ++g_fail;
+        std::printf("  %snumber %llu -> %llu (want + 2)\n", t.c_str(), s0, s1);
+      }
+      same_outs(t, ref, got);
+      for (auto p : {&Outs::stream, &Outs::yraw, &Outs::sub}) {
+        const auto h = host(got.*p);
+        hash = fnv(h.data(), h.size() * 2, hash);
+      }
+    }
+    std::vector<uint64_t> all(kRanks);
+    ring.allgather_host(&hash, all.data(), sizeof hash);
+    for (int k = 0; k < kRanks; ++k) {
+      ++g_checks;
+      if (all[k] != hash) {
+        ++g_fail;
+        std::printf("  R=%d rank %d: the posted outputs differ from rank %d's\n", R, rank, k);
+      }
+    }
+    std::printf("rank %d posted rows %d: %d checks, %s\n", rank, R, g_checks - c0, g_fail == f0 ? "all identical" : "DIFFERENT");
+  }
+}
+
 std::vector<int> parse_list(const std::string& s) {
   std::vector<int> v;
   size_t p = 0;
@@ -675,6 +976,7 @@ int main(int argc, char** argv) {
   o.proxy_cpu = 7;  // not core 5: a running engine's proxy spins there
   std::vector<int> rows;
   int n = 80, rounds = 21;
+  bool red = false;
   std::vector<std::string> what;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -689,6 +991,7 @@ int main(int argc, char** argv) {
     } else if (a == "--rank") o.rank = std::atoi(val().c_str());
     else if (a == "--fleet") o.fleet = val();
     else if (a == "--rows") rows = parse_list(val());
+    else if (a == "--red") red = true;
     else if (a == "--n") n = std::atoi(val().c_str());
     else if (a == "--rounds") rounds = std::atoi(val().c_str());
     else if (a == "--proxy-cpu") o.proxy_cpu = std::atoi(val().c_str());
@@ -709,6 +1012,15 @@ int main(int argc, char** argv) {
       std::vector<int> def = {17, 32, 64};
       if (model::kMaxRows >= 96) def.insert(def.end(), {80, 96});  // the 96 build's wide bodies
       wide(ring, rows.empty() ? def : rows);
+    } else if (w == "posted") {
+      const std::vector<int> r = rows.empty() ? std::vector<int>{1, 2, 7, 8, 9, 12, 16} : rows;
+      if (o.mode == comm::Options::kRing) {
+        if (red) die("--red runs in loop mode (one box)");
+        comm::Ring ring(o);
+        posted_ring(ring, r);
+      } else {
+        posted(r, o, red);
+      }
     } else if (w == "bench") {
       comm::Ring ring(o);
       bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);

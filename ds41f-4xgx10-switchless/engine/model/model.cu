@@ -35,6 +35,22 @@ namespace detail {
 bool g_xbody = false;
 }
 
+// DSGB10_MIX_SPLIT (test control; unset or 1: on, 0: off, anything else ends the start): read once, every rank. Both forms run the same
+// collectives in the same order with the same bits; main.cpp still has the four agree on it, by a host call of its own, so the ranks
+// run one form and a rank whose binary lacks this setting makes another call there and the start stops naming both.
+int mix_split_setting() {
+  static const int v = [] {
+    const char* e = getenv("DSGB10_MIX_SPLIT");
+    if (!e || !e[0] || !strcmp(e, "1")) return 1;
+    if (!strcmp(e, "0")) {
+      std::fprintf(stderr, "model: DSGB10_MIX_SPLIT=0: the FFN's mixes by a collective of their own on the side stream (the test control)\n");
+      return 0;
+    }
+    die("DSGB10_MIX_SPLIT=%s: 0 or 1", e);
+  }();
+  return v;
+}
+
 // DSGB10_GSAMPLE, DSGB10_GCOUPLE (Td per depth) and DSGB10_GCOUPLE_CF (A, B): read once, every rank (main.cpp compares them)
 const ops::GSettings& gsample_settings() {
   static const ops::GSettings g = [] {
@@ -1001,8 +1017,11 @@ void Model::Impl::indexer(int L, int R, int ctx) {
 // the next sublayer's collapse (pre), both in the all-reduce ending it: each rank projects its copy of
 // the stream (columns [5120 rank, +5120)) on the side stream, and the partial sums are summed across
 // the ranks there too, off the critical path: riding the attention's all-gather (ops::mix_ranks then
-// makes the mixes), or by a small collective of their own during the FFN (ops::mix_allreduce: the FFN
-// has no collective before its all-reduce).
+// makes the mixes), or by a small collective of their own during the FFN (the FFN has no collective
+// before its all-reduce): at 1..kDecodeRows rows posted by hc_project's last block and finished by a
+// one-block kernel behind it (ops::hc_project_post, mix_finish; DSGB10_MIX_SPLIT=0: ops::mix_allreduce,
+// whose block posts only once it has an SM and so, on a rank whose experts' up kernel took them all,
+// only when an up block exits, docs/engine.md), at 17+ rows by ops::mix_allreduce.
 void Model::Impl::project(const bf16* stream, int L, int h, int R) {
   fork(sa);
   attn::hc_project(U(stream), R, lw[L].hc_fn[h], kDim * rank, kDim * (rank + 1), hc_chunks, false, sa,
@@ -1207,9 +1226,18 @@ void Model::Impl::l2pf(int win, int L, int R) {
 void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   float* next_pm = pm[(L + 1) & 1];
-  project(mid, L, 1, R);
-  ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kDim), R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb,
-                     sa);
+  // the mixes' collective (1..kDecodeRows rows): posted by hc_project's last block, finished by its own one-block kernel on the side
+  // stream (DSGB10_MIX_SPLIT); else mix_allreduce
+  const bool posted = R <= kDecodeRows && mix_split_setting();
+  if (posted) {
+    fork(sa);
+    ops::hc_project_post(ch, mid, R, w.hc_fn[1], rank, hc_chunks, sa, w.hc_ld);
+    ops::mix_finish(ch, R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb, sa);
+  } else {
+    project(mid, L, 1, R);
+    ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kDim), R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb,
+                       sa);
+  }
   if (dumps) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, nullptr, nullptr, st);
     dump(sink, L, "ffn_in", pos0, R, y, kDim * 2);
@@ -1322,7 +1350,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
-  join(sa);  // the mixes
+  join(sa);  // the mixes (posted: hc_project_post and mix_finish; nothing between takes a ring number)
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
   if (R > kDecodeRows && wide_ar()) {  // bulk all-reduce + the separate kernels (same bits)
     ops::allreduce_hc_bulk(ch, ymoe, true, wide_ar_mode(), R, mid, f_post, f_comb, next_pm, x, yraw, sub, ymoe, st);
