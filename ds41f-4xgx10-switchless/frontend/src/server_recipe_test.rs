@@ -1264,6 +1264,21 @@ async fn chat_close_reasoning_with_no_reasoning_yet() {
     assert_eq!(w["choices"][0]["message"]["content"].as_str(), Some("Hello there."), "{w}");
 }
 
+/// close_reasoning closes a continued reasoning only: with content, or in chat mode, there is no reasoning to close, and the request
+/// is refused (400) rather than answered some other way.
+#[tokio::test]
+async fn chat_close_reasoning_without_a_reasoning_is_refused() {
+    let r = rig("chatclosebad", None, false).await;
+    for (thinking, content) in [("enabled", "Restarting."), ("disabled", "")] {
+        let b = json!({"model": "m", "max_tokens": 200, "thinking": {"type": thinking}, "messages": [
+            {"role": "user", "content": "MOCK_RAW Hello there."},
+            {"role": "assistant", "content": content, "reasoning_content": "I checked it.", "prefix": true, "close_reasoning": true}]});
+        let (status, text) = post(r.addr, "/v1/chat/completions", &b, &[]).await;
+        assert_eq!(status, 400, "{thinking} {content:?}: {text}");
+        assert!(text.contains("close_reasoning closes a continued reasoning"), "{thinking} {content:?}: {text}");
+    }
+}
+
 /// Under a server that does not think by default, an effort inside chat_template_kwargs alone says how much, not whether: the
 /// request is answered without thinking, as the chat route answered it.
 #[tokio::test]

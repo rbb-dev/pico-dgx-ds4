@@ -150,7 +150,8 @@ mod tests {
     /// images, 1100 rows a frame until the encoder has said what they take; text is not counted.
     #[test]
     fn video_frames_count_against_the_rows_in_flight() {
-        use crate::server::{hold_image_rows, prepare};
+        use crate::server::hold_image_rows;
+        use crate::server::tests::{chat_images, prepared};
         let frames: Vec<Value> = (0..8).map(|i| json!({"timestamp": i as f64, "url": "data:image/jpeg;base64,AA"})).collect();
         let reply = json!({"ok": true, "videos": [{"duration": 8.0, "frames": frames}]});
         let mut parts = replacements(&reply, 1, 100).unwrap().into_iter();
@@ -161,14 +162,16 @@ mod tests {
         cfg.vision_addr = Some("127.0.0.1:18950".into());
         let budget = crate::vision::RowsInFlight::new(2 * 9 * 1100);
         let request = json!({"messages": [{"role": "user", "content": content}]});
-        let mut a = prepare(&cfg, &request).unwrap();
-        assert_eq!(a.images.len(), 9, "8 frames and the still");
+        // the chat route renders the frames and the still as nine image records, held like any request's images
+        let images = chat_images(&cfg, &request).unwrap();
+        assert_eq!(images.len(), 9, "8 frames and the still");
+        let mut a = prepared(images.len());
         assert!(hold_image_rows(&cfg, &budget, &mut a).is_ok());
         assert_eq!(budget.in_flight(), 9 * 1100);
-        let mut b = prepare(&cfg, &request).unwrap();
+        let mut b = prepared(images.len());
         assert!(hold_image_rows(&cfg, &budget, &mut b).is_ok());
         // a third clip does not fit while the two are in flight: 429 with the frames named
-        let mut c = prepare(&cfg, &request).unwrap();
+        let mut c = prepared(images.len());
         let refusal = hold_image_rows(&cfg, &budget, &mut c).unwrap_err();
         assert_eq!(refusal.status(), 429);
         assert_eq!(refusal.headers()["retry-after"], "5");

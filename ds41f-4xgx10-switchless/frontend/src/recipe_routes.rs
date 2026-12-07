@@ -976,3 +976,7 @@ async fn error_event(tx: &mpsc::Sender<Event>, api: Api, status: StatusCode, kin
         let _ = tx.send(Event::default().data("[DONE]")).await; // the chat route's stream always ends so
     }
 }
+
+#[cfg(test)]
+#[path = "recipe_routes_test.rs"]
+pub(crate) mod tests;

@@ -1,0 +1,575 @@
+//! The chat route's translation onto recipe's request (`chat_prepass`), and recipe's reading of what it writes: the thinking
+//! switches and efforts, the prefix continuation, the image count, the rendered prompt and the served name.
+//!
+//! Each test reads two things: the fields chat_prepass writes (`thinking {type}` and `reasoning_effort` as low / high / max, nothing
+//! for a request that names no switch and no effort), and what recipe makes of them (its thinking mode, its reasoning effort and the
+//! prompt it renders: "Reasoning Effort: 50 / 75 / 100" and the opened reasoning).
+
+use super::*;
+use deepseek_recipe_core::conversation::ReasoningEffort;
+
+/// The served front-end's settings: 1017 encoding, thinking off unless a request asks.
+fn cfg() -> ServerConfig {
+    ServerConfig { encoding: Encoding::V41_1017, ..super::super::tests::cfg() }
+}
+
+/// A server started with --thinking.
+fn cfg_thinking() -> ServerConfig {
+    ServerConfig { default_thinking: true, ..cfg() }
+}
+
+fn request() -> Value {
+    json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+}
+
+/// What the chat route makes of a request, up to its prompt.
+pub(crate) struct Answer {
+    /// `thinking.type` as chat_prepass wrote it; None: it wrote no switch
+    thinking: Option<String>,
+    /// `reasoning_effort` as chat_prepass wrote it
+    effort: Option<String>,
+    /// recipe's thinking mode and reasoning effort
+    thinks: bool,
+    level: Option<ReasoningEffort>,
+    prompt: String,
+    pub(crate) images: Vec<Value>,
+    extras: ChatExtras,
+    cr: ConversationRequest,
+    asked: Asked,
+}
+
+/// chat_prepass, then recipe's conversion and rendering, as `serve` runs them for the chat route.
+pub(crate) fn answer(cfg: &ServerConfig, req: &Value) -> Result<Answer, String> {
+    let mut r = req.clone();
+    let extras = chat_prepass(&mut r, cfg.max_tokens_cap, cfg.default_thinking)?;
+    let thinking = r.get("thinking").map(|t| t["type"].as_str().unwrap_or("(not a string)").to_string());
+    let effort = r.get("reasoning_effort").map(|e| e.as_str().unwrap_or("(not a string)").to_string());
+    let body = serde_json::to_vec(&r).unwrap();
+    let repair = crate::repair::LoopRepair::new(false, None);
+    let (cr, asked) = convert::<ChatCompletionRequest>(cfg, &body, &repair, Api::Chat).map_err(|e| e.2)?;
+    let (prompt, images) = render(&cr)?;
+    Ok(Answer { thinking, effort, thinks: cr.conversation.thinking_mode, level: cr.conversation.reasoning_effort, prompt, images, extras, cr, asked })
+}
+
+/// An effort budget (1-100, effort_budget's reading of what a request names) as recipe's level, the name chat_prepass writes for
+/// it, and the score recipe renders for that level: 1-62 low (50), 63-87 high (75), 88-100 max (100).
+fn level(budget: i64) -> (&'static str, ReasoningEffort, u32) {
+    match budget {
+        88..=100 => ("max", ReasoningEffort::Max, 100),
+        63..=87 => ("high", ReasoningEffort::High, 75),
+        1..=62 => ("low", ReasoningEffort::Low, 50),
+        b => panic!("no level for the budget {b}"),
+    }
+}
+
+/// Answered without thinking: recipe reads no thinking and no effort, the prompt has no effort line and does not open a reasoning.
+fn assert_chat(a: &Answer, what: &str) {
+    assert!(!a.thinks && a.level.is_none() && a.effort.is_none(), "{what}: thinks {} level {:?} written effort {:?}", a.thinks, a.level, a.effort);
+    assert!(!a.prompt.contains("Reasoning Effort:") && !a.prompt.ends_with("<think>"), "{what}: {}", a.prompt);
+}
+
+/// Answered with thinking at `budget`: recipe's level for it, that level's line in the prompt, the prompt opening the reasoning.
+fn assert_thinks(a: &Answer, budget: i64, what: &str) {
+    let (_, l, score) = level(budget);
+    assert!(a.thinks && a.level == Some(l), "{what}: thinks {} level {:?}, wants {l:?} (budget {budget})", a.thinks, a.level);
+    assert!(a.prompt.contains(&format!("Reasoning Effort: {score} ")) && a.prompt.ends_with("<think>"), "{what}: wants {score}: {}", a.prompt);
+}
+
+fn with(req: &Value, extra: Value) -> Value {
+    let mut r = req.clone();
+    r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    r
+}
+
+/// Every budget 1-100 is written as its nearest level, and recipe reads that level.
+#[test]
+fn chat_effort_budgets_map_to_recipes_levels() {
+    for b in 1..=100i64 {
+        let a = answer(&cfg(), &with(&request(), json!({"reasoning_effort": b}))).unwrap();
+        assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), Some(level(b).0)), "{b}");
+        assert_thinks(&a, b, &b.to_string());
+    }
+    for (b, name) in [(1, "low"), (62, "low"), (63, "high"), (87, "high"), (88, "max"), (100, "max")] {
+        assert_eq!(level(b).0, name, "the boundaries");
+    }
+}
+
+/// What the chat route took before, at the top level and through the aliases: the same budget, as its level.
+#[test]
+fn chat_efforts_keep_their_earlier_values() {
+    let cfg = cfg();
+    for (v, budget) in [
+        (json!("low"), 50), (json!("medium"), 75), (json!("high"), 75), (json!("xhigh"), 75), (json!("max"), 100), (json!("HIGH"), 75),
+        (json!(" Max "), 100), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30), (json!(1), 1), (json!(100), 100), (json!(0.5), 50),
+        (json!(80.0), 80), (json!("0.5"), 50), (json!("1"), 100), (json!(1.0), 100), (json!("minimal"), 1), (json!("ultra"), 95),
+    ] {
+        for field in ["top", "template", "reasoning"] {
+            let mut r = request();
+            match field {
+                "top" => r["reasoning_effort"] = v.clone(),
+                "template" => r["chat_template_kwargs"] = json!({"thinking": true, "reasoning_effort": v}),
+                _ => r["reasoning"] = json!({"effort": v}),
+            }
+            let a = answer(&cfg, &r).unwrap_or_else(|e| panic!("{field} {v}: {e}"));
+            assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), Some(level(budget).0)), "{field} {v}");
+            assert_thinks(&a, budget, &format!("{field} {v}"));
+        }
+    }
+}
+
+#[test]
+fn chat_thinking_is_off_unless_asked() {
+    // the server default: a request with no thinking field is answered in chat mode, and nothing is written for it
+    let a = answer(&cfg(), &request()).unwrap();
+    assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (None, None));
+    assert_chat(&a, "silent");
+    // a request can still ask for it: by an effort, or by a switch (at the default effort, recipe's high: 75)
+    let a = answer(&cfg(), &with(&request(), json!({"reasoning_effort": "high"}))).unwrap();
+    assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), Some("high")));
+    assert_thinks(&a, 75, "effort high");
+    let a = answer(&cfg(), &with(&request(), json!({"chat_template_kwargs": {"thinking": true}}))).unwrap();
+    assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), None));
+    assert_thinks(&a, 75, "template thinking");
+    // --thinking makes it the server-wide default, and a request can still switch it off
+    let a = answer(&cfg_thinking(), &request()).unwrap();
+    assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (None, None), "recipe applies the served default");
+    assert_thinks(&a, 75, "silent under --thinking");
+    let a = answer(&cfg_thinking(), &with(&request(), json!({"reasoning_effort": "none"}))).unwrap();
+    assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("disabled"), None));
+    assert_chat(&a, "none under --thinking");
+}
+
+#[test]
+fn chat_default_thinking_and_named_efforts() {
+    let cfg = cfg_thinking();
+    assert_thinks(&answer(&cfg, &request()).unwrap(), 75, "silent");
+    for &(name, budget) in EFFORT_LEVELS {
+        let a = answer(&cfg, &with(&request(), json!({"reasoning_effort": name}))).unwrap();
+        if name == "none" {
+            assert_eq!(a.thinking.as_deref(), Some("disabled"));
+            assert_chat(&a, name);
+        } else {
+            let budget = budget.unwrap_or(75);
+            assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), Some(level(budget).0)), "{name}");
+            assert_thinks(&a, budget, name);
+        }
+    }
+}
+
+#[test]
+fn chat_effort_validation_and_precedence() {
+    for bad in [json!("banana"), json!("hihg"), json!(""), json!(true), json!(0), json!(101), json!([]), json!({})] {
+        let r = with(&request(), json!({"reasoning_effort": bad, "chat_template_kwargs": {"thinking": false}}));
+        let error = answer(&cfg(), &r).err().expect("an invalid effort fails even with thinking off");
+        assert!(error.contains("allowed values: none, minimal, low, medium, high, xhigh, ultra, max"), "{error}");
+    }
+    let mut r = with(&request(), json!({"reasoning_effort": "none", "chat_template_kwargs": {"thinking": true, "reasoning_effort": "max"}}));
+    assert_chat(&answer(&cfg(), &r).unwrap(), "effort none against a template switch and max");
+    // an explicit off-switch wins over an effort
+    r["reasoning_effort"] = json!("minimal");
+    r["chat_template_kwargs"] = json!({"thinking": false});
+    assert_chat(&answer(&cfg(), &r).unwrap(), "template off against minimal");
+    assert_chat(&answer(&cfg_thinking(), &r).unwrap(), "template off against minimal, under --thinking");
+    r["chat_template_kwargs"] = json!({"reasoning_effort": "banana"});
+    assert!(answer(&cfg(), &r).is_err());
+}
+
+#[test]
+fn chat_thinking_field_is_honoured() {
+    for cfg in [cfg(), cfg_thinking()] {
+        // disabled switches thinking off whatever the server default, and whatever else asks for it
+        for off in [
+            json!({"thinking": {"type": "disabled"}}),
+            json!({"thinking": false}),
+            json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}),
+            json!({"thinking": {"type": "disabled"}, "chat_template_kwargs": {"thinking": true}}),
+            json!({"thinking": {"type": "disabled"}, "reasoning": {"enabled": true, "effort": "max"}}),
+            // and so does every other off-switch, against the request's own "enabled"
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}),
+            json!({"thinking": {"type": "enabled"}, "chat_template_kwargs": {"thinking": false}}),
+            json!({"thinking": true, "chat_template_kwargs": {"enable_thinking": false}}),
+            json!({"thinking": true, "reasoning": {"enabled": false}}),
+        ] {
+            let a = answer(&cfg, &with(&request(), off.clone())).unwrap();
+            assert_eq!(a.thinking.as_deref(), Some("disabled"), "{off}");
+            assert_chat(&a, &off.to_string());
+        }
+        // enabled switches it on, at the default effort or the one the request names
+        for (on, budget, written) in [
+            (json!({"thinking": {"type": "enabled"}}), 75, None),
+            (json!({"thinking": true}), 75, None),
+            (json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}), 75, None),
+            (json!({"thinking": {"type": "enabled"}, "reasoning_effort": "max"}), 100, Some("max")),
+            (json!({"thinking": {"type": "enabled"}, "chat_template_kwargs": {"reasoning_effort": 40}}), 40, Some("low")),
+        ] {
+            let a = answer(&cfg, &with(&request(), on.clone())).unwrap();
+            assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), written), "{on}");
+            assert_thinks(&a, budget, &on.to_string());
+        }
+        // no opinion: nothing written, the server default
+        for auto in [json!({"thinking": {"type": "auto"}}), json!({"thinking": {"type": "adaptive"}}), json!({"thinking": null}), json!({"thinking": {}})] {
+            let a = answer(&cfg, &with(&request(), auto.clone())).unwrap();
+            assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (None, None), "{auto}");
+            if cfg.default_thinking {
+                assert_thinks(&a, 75, &auto.to_string());
+            } else {
+                assert_chat(&a, &auto.to_string());
+            }
+        }
+        // a typo fails loudly instead of being ignored
+        for bad in [json!({"thinking": {"type": "banana"}}), json!({"thinking": "sometimes"}), json!({"thinking": 1}), json!({"thinking": {"type": true}})] {
+            let e = answer(&cfg, &with(&request(), bad.clone())).err().unwrap_or_else(|| panic!("{bad} must fail"));
+            assert!(e.contains("allowed values: enabled, disabled, auto"), "{e}");
+        }
+    }
+}
+
+/// The chat route's rule without its value checks, kept as the reference for the matrix below: whether a request thinks and the
+/// effort written into its prompt. It refuses no value and does not read `thinking`.
+fn main_rule(cfg: &ServerConfig, req: &Value) -> (bool, i64) {
+    fn effort_budget(v: Option<&Value>, default: i64) -> i64 {
+        match v {
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "low" => 50,
+                "high" | "xhigh" => 75,
+                "max" => 100,
+                t => t.parse::<f64>().ok().map_or(default, |f| effort_budget(Some(&json!(f)), default)),
+            },
+            Some(n @ Value::Number(_)) => {
+                let s = n.as_number().unwrap().to_string();
+                let f = num_f64(n).unwrap_or(f64::NAN);
+                if !s.contains(['.', 'e', 'E']) {
+                    let i = f as i64;
+                    if (1..=100).contains(&i) {
+                        i
+                    } else {
+                        default
+                    }
+                } else if (0.0..=1.0).contains(&f) {
+                    ((f * 100.0).round() as i64).clamp(1, 100)
+                } else if (1.0..=100.0).contains(&f) {
+                    f.round() as i64
+                } else {
+                    default
+                }
+            }
+            _ => default,
+        }
+    }
+    let r = req.as_object().unwrap();
+    let ctk = r.get("chat_template_kwargs").and_then(Value::as_object);
+    let reasoning = r.get("reasoning").and_then(Value::as_object);
+    let top_effort = r.get("reasoning_effort").filter(|v| !v.is_null());
+    let thinking = if let Some(v) = ctk.and_then(|c| c.get("thinking")).filter(|v| !v.is_null()) {
+        truthy(Some(v))
+    } else if let Some(v) = ctk.and_then(|c| c.get("enable_thinking")).filter(|v| !v.is_null()) {
+        truthy(Some(v))
+    } else if let Some(e) = top_effort.or_else(|| reasoning.and_then(|x| x.get("effort")).filter(|v| !v.is_null())) {
+        e.as_str() != Some("none")
+    } else if let Some(v) = reasoning.and_then(|x| x.get("enabled")).filter(|v| !v.is_null()) {
+        truthy(Some(v))
+    } else {
+        cfg.default_thinking
+    };
+    let effort_src = ctk
+        .and_then(|c| c.get("reasoning_effort"))
+        .filter(|v| !v.is_null())
+        .or(top_effort)
+        .or_else(|| reasoning.and_then(|x| x.get("effort").or_else(|| x.get("reasoning_effort"))).filter(|v| !v.is_null()));
+    (thinking, effort_budget(effort_src, cfg.default_effort))
+}
+
+/// Every combination of the fields that say whether and how much to think, each with the values main took, under each server
+/// default: the answer is main's (the same mode, main's effort as its level), with the two rules that are new and nothing else:
+///   1. an explicit off-switch always wins (main let some on-switches win over some off-switches);
+///   2. the request's own `thinking` field, which main did not read, is a switch.
+/// In recipe's fields: a request that names no switch and no effort gets nothing written (recipe's default, the server's), one
+/// that names one gets `thinking {type}`, and with thinking on and an effort named, that effort's level.
+#[test]
+fn chat_thinking_and_effort_as_on_main_for_every_combination() {
+    let field = [None, Some(json!({"type": "enabled"})), Some(json!({"type": "disabled"})), Some(json!(true)), Some(json!(false)), Some(json!({"type": "auto"}))];
+    let flags = [None, Some(true), Some(false)];
+    let template_efforts = [None, Some(json!(40)), Some(json!("none")), Some(json!("high"))];
+    let top_efforts = [
+        None, Some(Value::Null), Some(json!("none")), Some(json!("low")), Some(json!("medium")), Some(json!("high")), Some(json!("xhigh")),
+        Some(json!("max")), Some(json!("HIGH")), Some(json!(" Max ")), Some(json!(40)), Some(json!("40")), Some(json!(0.5)), Some(json!(1)),
+        Some(json!(100)), Some(json!(80.0)), Some(json!("1")),
+    ];
+    let reasonings = [
+        None, Some(json!({"enabled": true})), Some(json!({"enabled": false})), Some(json!({"effort": "high"})), Some(json!({"effort": "none"})),
+        Some(json!({"reasoning_effort": "low"})), Some(json!({"reasoning_effort": "none"})), Some(json!({"effort": null, "reasoning_effort": 30})),
+        Some(json!({"enabled": true, "effort": "max"})), Some(json!({"enabled": false, "effort": "max"})),
+    ];
+    let is_none = |v: &Value| v.as_str() == Some("none");
+    let given = |v: &Value| !v.is_null();
+    let (mut cases, mut same_as_main, mut off_won, mut field_on, mut main_chat, mut silent) = (0, 0, 0, 0, 0, 0);
+    // chat_prepass reads every budget against 75, recipe's default effort (high); --effort is not one of its inputs
+    for default_thinking in [false, true] {
+        let cfg = ServerConfig { default_thinking, default_effort: 75, ..cfg() };
+        for f in &field {
+            for t in flags {
+                for e in flags {
+                    for te in &template_efforts {
+                        for top in &top_efforts {
+                            for re in &reasonings {
+                                let mut r = request();
+                                let mut ctk = serde_json::Map::new();
+                                if let Some(t) = t {
+                                    ctk.insert("thinking".into(), json!(t));
+                                }
+                                if let Some(e) = e {
+                                    ctk.insert("enable_thinking".into(), json!(e));
+                                }
+                                if let Some(te) = te {
+                                    ctk.insert("reasoning_effort".into(), te.clone());
+                                }
+                                if !ctk.is_empty() {
+                                    r["chat_template_kwargs"] = Value::Object(ctk);
+                                }
+                                if let Some(top) = top {
+                                    r["reasoning_effort"] = top.clone();
+                                }
+                                if let Some(re) = re {
+                                    r["reasoning"] = re.clone();
+                                }
+                                // what main answered: it saw everything but the `thinking` field
+                                let (main_thinks, main_effort) = main_rule(&cfg, &r);
+                                if let Some(f) = f {
+                                    r["thinking"] = f.clone();
+                                }
+                                // the request's explicit off-switches, read off the request itself
+                                let off = matches!(f, Some(v) if *v == json!(false) || v["type"] == "disabled")
+                                    || t == Some(false)
+                                    || e == Some(false)
+                                    || te.as_ref().is_some_and(is_none)
+                                    || top.as_ref().is_some_and(is_none)
+                                    || re.as_ref().is_some_and(|re| re["enabled"] == json!(false) || is_none(&re["effort"]) || is_none(&re["reasoning_effort"]));
+                                let on_by_field = matches!(f, Some(v) if *v == json!(true) || v["type"] == "enabled");
+                                let want = !off && (main_thinks || on_by_field);
+                                // whether the request names an effort the rule reads (`reasoning.effort`, when the key is there at
+                                // all, hides `reasoning.reasoning_effort`), and whether it names a switch or an effort at all
+                                let re_effort = re.as_ref().is_some_and(|re| match re.get("effort") {
+                                    Some(v) => given(v),
+                                    None => re.get("reasoning_effort").is_some_and(given),
+                                });
+                                let effort_named = te.is_some() || top.as_ref().is_some_and(given) || re_effort;
+                                let on_named = on_by_field
+                                    || t == Some(true)
+                                    || e == Some(true)
+                                    || top.as_ref().is_some_and(given)
+                                    || re.as_ref().is_some_and(|re| re["enabled"] == json!(true) || given(&re["effort"]));
+                                let named = off || on_named || effort_named;
+                                let a = answer(&cfg, &r).unwrap_or_else(|e| panic!("main took {r}; now: {e}"));
+                                let want_thinking = named.then_some(if want { "enabled" } else { "disabled" });
+                                let want_effort = (want && effort_named).then(|| level(main_effort).0);
+                                assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (want_thinking, want_effort), "{r} (server default {default_thinking})");
+                                if want {
+                                    assert_thinks(&a, main_effort, &format!("{r}: main's effort is {main_effort}"));
+                                } else {
+                                    assert_chat(&a, &r.to_string());
+                                }
+                                // the guarantees, spelled out
+                                if !main_thinks && !on_by_field {
+                                    assert!(!a.thinks, "main answered {r} without thinking");
+                                    main_chat += 1;
+                                }
+                                if want == main_thinks {
+                                    same_as_main += 1;
+                                } else if main_thinks {
+                                    assert!(off, "{r}: thinking on main, chat now, with no off-switch in the request");
+                                    off_won += 1;
+                                } else {
+                                    assert!(on_by_field && !off, "{r}: chat on main, thinking now, without `thinking` enabled");
+                                    field_on += 1;
+                                }
+                                if f.is_none() && !off {
+                                    assert_eq!(want, main_thinks, "{r}: no off-switch and no `thinking` field");
+                                }
+                                if !named {
+                                    silent += 1;
+                                }
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 2 * 6 * 3 * 3 * 4 * 17 * 10);
+    assert_eq!(cases, same_as_main + off_won + field_on);
+    assert!(same_as_main > cases / 2 && off_won > 0 && field_on > 0 && main_chat > 0 && silent > 0, "{cases} {same_as_main} {off_won} {field_on} {main_chat} {silent}");
+}
+
+/// The intended differences from main for values, apart from the two rules above: a value that is not an effort is a 400 wherever
+/// it is sent (main fell back to the default silently), and the new names have their own value (main read `minimal` and `ultra` as
+/// unknown: the default, 75): minimal 1 is recipe's low, ultra 95 its max.
+#[test]
+fn chat_what_differs_from_main_is_a_400_or_a_new_name() {
+    let cfg = cfg();
+    for bad in [json!("banana"), json!("hihg"), json!(""), json!("0"), json!("101"), json!(0), json!(101), json!(-5), json!(true), json!([]), json!({})] {
+        for place in ["top", "template", "reasoning.effort", "reasoning.reasoning_effort"] {
+            // also next to an off-switch, and where another field's effort is the one used
+            for extra in [json!({}), json!({"thinking": false}), json!({"thinking": true, "reasoning_effort": "max"})] {
+                let mut r = request();
+                r["chat_template_kwargs"] = extra.clone();
+                match place {
+                    "top" => r["reasoning_effort"] = bad.clone(),
+                    "template" => r["chat_template_kwargs"]["reasoning_effort"] = bad.clone(),
+                    "reasoning.effort" => r["reasoning"] = json!({"effort": bad}),
+                    _ => r["reasoning"] = json!({"reasoning_effort": bad}),
+                }
+                if place == "template" && extra.get("reasoning_effort").is_some() {
+                    continue;
+                }
+                let _ = main_rule(&cfg, &r); // main answered it
+                let e = answer(&cfg, &r).err().unwrap_or_else(|| panic!("{r} must be refused"));
+                assert!(e.starts_with("invalid reasoning_effort ") && e.contains("allowed values: none, minimal, low, medium, high, xhigh, ultra, max"), "{e}");
+            }
+        }
+    }
+    for (name, now) in [("minimal", 1), ("ultra", 95)] {
+        let r = with(&request(), json!({"reasoning_effort": name}));
+        assert_eq!(main_rule(&cfg, &r), (true, 75));
+        assert_thinks(&answer(&cfg, &r).unwrap(), now, name);
+    }
+    // `none` switches off in any case and with spaces (main: only the exact lower-case word)
+    let r = with(&request(), json!({"reasoning_effort": " None "}));
+    assert!(main_rule(&cfg_thinking(), &r).0);
+    assert_chat(&answer(&cfg_thinking(), &r).unwrap(), "\" None \"");
+}
+
+#[test]
+fn chat_thinking_aliases_remain_supported() {
+    for alias in [
+        json!({"chat_template_kwargs": {"thinking": false}}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"chat_template_kwargs": {"thinking": true, "reasoning_effort": "none"}}),
+        json!({"reasoning": {"enabled": false}}),
+        json!({"reasoning": {"effort": "none"}}),
+        json!({"reasoning": {"reasoning_effort": "none"}}),
+    ] {
+        let a = answer(&cfg_thinking(), &with(&request(), alias.clone())).unwrap();
+        assert_eq!(a.thinking.as_deref(), Some("disabled"), "{alias}");
+        assert_chat(&a, &alias.to_string());
+    }
+    let mut r = with(&request(), json!({"reasoning_effort": null}));
+    let a = answer(&cfg_thinking(), &r).unwrap();
+    assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (None, None), "a null effort names nothing");
+    assert_thinks(&a, 75, "null effort under --thinking");
+    assert_chat(&answer(&cfg(), &request()).unwrap(), "silent");
+    r["reasoning"] = json!({"effort": "low"});
+    let a = answer(&cfg(), &r).unwrap();
+    assert_eq!((a.thinking.as_deref(), a.effort.as_deref()), (Some("enabled"), Some("low")));
+    assert_thinks(&a, 50, "reasoning.effort low");
+}
+
+/// DeepSeek's prefix continuation: a last assistant message with `prefix: true` and only reasoning is continued from its reasoning
+/// (the prompt is the conversation's own generation prompt, `<｜Assistant｜><think>`, then that reasoning); an unmarked last assistant
+/// message is rendered closed. `close_reasoning: true` on that message is taken out for the route (which closes the reasoning with
+/// `</think>`: server_prefix_test a_closed_reasoning_streams_the_answer_as_content, server_recipe_test chat_close_reasoning_*), only
+/// on a last assistant prefix.
+#[test]
+fn chat_prefix_continues_the_reasoning() {
+    let cfg = cfg();
+    let conv = json!([{"role": "user", "content": "Check the worker."}]);
+    let body = |extra: Option<Value>| {
+        let mut m = conv.as_array().unwrap().clone();
+        m.extend(extra);
+        json!({"model": "m", "messages": m, "thinking": {"type": "enabled"}})
+    };
+    let open = answer(&cfg, &body(None)).unwrap().prompt;
+    assert!(open.ends_with("<｜Assistant｜><think>"), "{open}");
+    let part = "The worker stopped. I should restart it.\n\nHmm, OK. Let me step back.";
+    let cont = json!({"role": "assistant", "content": "", "reasoning_content": part, "prefix": true});
+    let a = answer(&cfg, &body(Some(cont.clone()))).unwrap();
+    assert_eq!(a.prompt, format!("{open}{part}"), "continued, not closed");
+    assert!(a.thinks && matches!(a.cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ReasoningContinuation)));
+    assert!(!a.extras.close_reasoning);
+    // tool calls with a continuation: refused, never rendered some other way
+    let mut with_calls = cont.clone();
+    with_calls["tool_calls"] = json!([{"id": "c", "type": "function", "function": {"name": "run", "arguments": "{}"}}]);
+    assert!(answer(&cfg, &body(Some(with_calls))).is_err(), "a continuation with tool calls is refused");
+    // without `prefix` a last assistant message renders closed
+    let mut closed = cont.clone();
+    closed.as_object_mut().unwrap().remove("prefix");
+    assert_ne!(answer(&cfg, &body(Some(closed.clone()))).unwrap().prompt, format!("{open}{part}"));
+    // `close_reasoning`: taken out of the message; set for the route only on the last assistant prefix and only when true
+    let mut close = cont.clone();
+    close["close_reasoning"] = json!(true);
+    let a = answer(&cfg, &body(Some(close.clone()))).unwrap();
+    assert!(a.extras.close_reasoning);
+    assert_eq!(a.prompt, format!("{open}{part}"), "the route appends `</think>` after the rendering");
+    let mut close_off = cont.clone();
+    close_off["close_reasoning"] = json!(false);
+    let a = answer(&cfg, &body(Some(close_off))).unwrap();
+    assert!(!a.extras.close_reasoning);
+    assert_eq!(a.prompt, format!("{open}{part}"), "false: continued as before");
+    let mut close_unmarked = closed.clone();
+    close_unmarked["close_reasoning"] = json!(true);
+    assert!(!answer(&cfg, &body(Some(close_unmarked))).unwrap().extras.close_reasoning, "no prefix, nothing to close");
+    // with content the prefix continues the answer: the route refuses close_reasoning there (its stage is no reasoning)
+    let mut close_content = close.clone();
+    close_content["content"] = json!("Restarting.");
+    let a = answer(&cfg, &body(Some(close_content))).unwrap();
+    assert!(a.extras.close_reasoning && matches!(a.cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ContentContinuation)));
+}
+
+/// A prefix continuation by recipe's rules (DeepSeek's API's): tools in the request are refused with it; content continues the
+/// answer; a continuation in chat mode, or with nothing before it, is taken.
+#[test]
+fn chat_prefix_as_recipe_takes_it() {
+    let cfg = cfg();
+    let user = json!({"role": "user", "content": "Check the worker."});
+    let cont = json!({"role": "assistant", "content": "", "reasoning_content": "The worker stopped.", "prefix": true});
+    let tools = json!([{"type": "function", "function": {"name": "run", "description": "Run", "parameters": {"type": "object", "properties": {}}}}]);
+    let e = answer(&cfg, &json!({"model": "m", "messages": [user, cont], "tools": tools, "thinking": {"type": "enabled"}})).err().expect("tools with a prefix");
+    assert!(e.contains("Function call should not be used with prefix"), "{e}");
+    let mut content = cont.clone();
+    content["content"] = json!("Restarting.");
+    let a = answer(&cfg, &json!({"model": "m", "messages": [user, content], "thinking": {"type": "enabled"}})).unwrap();
+    assert!(a.prompt.ends_with("Restarting.") && matches!(a.cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ContentContinuation)), "{}", a.prompt);
+    let a = answer(&cfg, &json!({"model": "m", "messages": [user, cont], "thinking": {"type": "disabled"}})).unwrap();
+    assert!(!a.thinks && a.cr.parsing_options.thinking_initial_stage.is_none(), "chat mode: {}", a.prompt);
+    // nothing before it: taken (recipe renders the single turn closed, its reasoning left out)
+    assert!(answer(&cfg, &json!({"model": "m", "messages": [cont], "thinking": {"type": "enabled"}})).is_ok(), "nothing before it");
+}
+
+#[test]
+fn chat_image_count_boundary() {
+    let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+    let mut r = request();
+    r["messages"][0]["content"] = json!(vec![image.clone(); 100]);
+    assert_eq!(answer(&cfg(), &r).unwrap().images.len(), 100);
+    r["messages"][0]["content"] = json!(vec![image; 101]);
+    assert_eq!(answer(&cfg(), &r).err().unwrap(), "at most 100 images per request");
+}
+
+/// A request as the kit's clients send it (a developer message, a tool with a field the schema does not have, the effort through
+/// chat_template_kwargs, a limit over the cap, a stop string): rendered as the kit's SGLang renders it.
+#[test]
+fn chat_renders_like_the_kit() {
+    let req: Value = serde_json::from_str(
+        r#"{"model": "m", "messages": [{"role": "developer", "content": "be brief"}, {"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            "tools": [{"type": "function", "function": {"parameters": {"type": "object"}, "name": "f", "extra": 1}}],
+            "chat_template_kwargs": {"thinking": true, "reasoning_effort": "max"}, "max_tokens": 100000, "stop": "x"}"#,
+    )
+    .unwrap();
+    let a = answer(&cfg(), &req).unwrap();
+    assert!(a.prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100"), "{}", a.prompt);
+    assert!(a.prompt.contains("be brief\n\n## Tools"), "{}", a.prompt);
+    // the schema's own fields only, with recipe's empty description where the tool has none
+    assert!(a.prompt.contains("{\"name\": \"f\", \"description\": \"\", \"parameters\": {\"type\": \"object\"}}") && !a.prompt.contains("extra"), "{}", a.prompt);
+    assert!(a.prompt.ends_with("<｜User｜>hi<｜Assistant｜><think>"), "{}", a.prompt);
+    assert_eq!((a.cr.inference_options.max_tokens, a.cr.parsing_options.parse_tool_calls, a.thinks), (Some(32768), true, true));
+    assert_eq!(a.cr.parsing_options.stop_sequences, vec!["x".to_string()]);
+}
+
+/// The served name a request asks for, as the conversion carries it to the response and the weights path.
+#[test]
+fn chat_model_names_resolve_to_a_weights_path() {
+    let a = answer(&cfg(), &json!({"model": "m-ablit", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m-ablit", Some(true)));
+    let a = answer(&cfg(), &json!({"model": "other", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m", None));
+}
