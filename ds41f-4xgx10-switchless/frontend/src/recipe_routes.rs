@@ -9,8 +9,9 @@
 //! finds the same cached prefix whichever route it comes by.
 //!
 //! What this file adds, and nothing else: the served name and its ablit alias; the server's sampling defaults where a
-//! request names none (recipe would apply the official API's top_p rule); recipe's image token written as this server's
-//! placeholder, and a placeholder typed in a message neutralised as on the chat route; recipe's image sources as the media
+//! request names none (recipe would apply the official API's top_p rule); recipe's image token spelled as this checkpoint's
+//! placeholder (recipe's own special-token mapping); the rendered prompt kept with recipe's special ranges, so a control token's
+//! spelling in a client's text stays text (`TokenizerEncoder::encode_ids`'s contract); recipe's image sources as the media
 //! worker's records; the reply's text, its token counts and the engine's usage handed to recipe; each protocol's errors.
 
 use super::*;
@@ -20,16 +21,13 @@ use deepseek_recipe::request::{ConversationRequest, ConversionError, ConversionO
 use deepseek_recipe::response::{Accumulate, ProtocolResponse};
 use deepseek_recipe::stream::{ChunkGenerator, InferenceChunk, InferenceFinishReason, PromptUsage, StreamProcessor, ThinkingInitialStage};
 use deepseek_recipe_core::multimodal::ImageSource;
+use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use deepseek_recipe_encoding::dsv41::DeepseekV41Encoding;
 use deepseek_recipe_encoding::PromptEncoding;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::sync::atomic::AtomicBool;
-
-/// recipe's spelling of the image token (deepseek-recipe-core special_tokens.rs): id 129264, which this checkpoint's
-/// tokenizer spells `<｜deepseek_image｜>`, the chat route's placeholder (`IMAGE_PLACEHOLDER`).
-const RECIPE_IMAGE: &str = "<｜image｜>";
 
 /// The protocol a route speaks, for its ids and its error bodies.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -65,12 +63,12 @@ pub(super) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
         Ok(c) => c,
         Err(r) => return api_error(api, r.0, &r.1, r.2),
     };
-    let (prompt, _) = match render(&cr) {
+    let (prompt, _) = match render(&cr, &app.tok) {
         Ok(r) => r,
-        Err(e) => return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e),
+        Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
     let app2 = app.clone();
-    match tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&prompt, app2.cfg.tokenize_threads).len()).await {
+    match tokio::task::spawn_blocking(move || app2.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app2.cfg.tokenize_threads).len()).await {
         Ok(n) => (StatusCode::OK, [("content-type", "application/json")], json!({"input_tokens": n}).to_string()).into_response(),
         Err(e) => api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()),
     }
@@ -88,7 +86,8 @@ struct Asked {
 }
 
 /// recipe's conversion settings for this server: its served names, its thinking default and reply cap; a server-side
-/// web search tool (which this server does not run) is dropped from the request rather than refused.
+/// web search tool (which this server does not run) is dropped from the request rather than refused; the image token spelled as
+/// this checkpoint's tokenizer spells id 129264 (`IMAGE_PLACEHOLDER`; recipe's default spelling, `<｜image｜>`, is not in it).
 fn options(cfg: &ServerConfig) -> ConversionOptions {
     let mut names = vec![(cfg.model_name.clone(), ModelVersion::DeepseekV41Flash)];
     if cfg.ablit_alias {
@@ -101,6 +100,7 @@ fn options(cfg: &ServerConfig) -> ConversionOptions {
         .with_non_thinking_max_tokens_upper_bound(cfg.max_tokens_cap)
         .with_messages_web_search(WebSearchBehavior::Drop)
         .with_responses_web_search(WebSearchBehavior::Drop)
+        .with_special_tokens(SpecialTokensMap { image: crate::encoding::IMAGE_PLACEHOLDER.into(), ..Default::default() })
 }
 
 fn convert<T: ProtocolRequest + DeserializeOwned>(
@@ -397,42 +397,26 @@ fn mentions_json(msgs: Option<&Value>) -> bool {
     msgs.and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| text(&m["content"]).to_ascii_lowercase().contains("json")))
 }
 
-/// The prompt as recipe renders it, in this server's spelling, and the media worker's image records in prompt order.
-fn render(cr: &ConversationRequest) -> Result<(String, Vec<Value>), String> {
+/// The prompt as recipe renders it, with its special ranges, and the media worker's image records in prompt order. A range whose
+/// spelling is no added token of `tok` is refused here (500): past this, encoding the prompt cannot fail.
+fn render(cr: &ConversationRequest, tok: &crate::tokenizer::Tokenizer) -> Result<(Rendered, Vec<Value>), ApiError> {
+    let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), m);
     let rendered = DeepseekV41Encoding::new().render_conversation(&cr.conversation);
-    let prompt = respell(&rendered.prompt, &rendered.special_ranges)?;
+    let prompt = Rendered { text: rendered.prompt, ranges: rendered.special_ranges };
+    tok.check_ranges(&prompt.text, &prompt.ranges).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e))?;
     let images = rendered
         .image_sources
         .iter()
         .map(|s| match s {
             ImageSource::DataUrl { data_url, .. } => Ok(json!({"type": "image", "url": data_url})),
             ImageSource::Url { url, .. } => Ok(json!({"type": "image", "url": url})),
-            ImageSource::Bytes { path, .. } => Err(format!("{path}: an image given as bytes is not taken here; send a data URL or an http(s) URL")),
+            ImageSource::Bytes { path, .. } => Err(bad(format!("{path}: an image given as bytes is not taken here; send a data URL or an http(s) URL"))),
         })
         .collect::<Result<Vec<_>, _>>()?;
     if images.len() > crate::vision::MAX_IMAGES {
-        return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
+        return Err(bad(format!("at most {} images per request", crate::vision::MAX_IMAGES)));
     }
     Ok((prompt, images))
-}
-
-/// recipe's image token becomes this server's placeholder; the placeholder written inside a message's text becomes the
-/// harmless `<|deepseek_image|>`, as the chat route does before encoding (`neutralize_image_placeholder`), so that the
-/// placeholders the media worker's rows replace are exactly the images. `special` are recipe's special-token byte ranges.
-pub(super) fn respell(prompt: &str, special: &[std::ops::Range<usize>]) -> Result<String, String> {
-    let mut out = String::with_capacity(prompt.len() + 64);
-    let mut at = 0;
-    let plain = |s: &str, out: &mut String| out.push_str(&s.replace(crate::encoding::IMAGE_PLACEHOLDER, "<|deepseek_image|>"));
-    for r in special {
-        let (Some(before), Some(tok)) = (prompt.get(at..r.start), prompt.get(r.clone())) else {
-            return Err("the rendered prompt's special ranges do not fit it".into());
-        };
-        plain(before, &mut out);
-        out.push_str(if tok == RECIPE_IMAGE { crate::encoding::IMAGE_PLACEHOLDER } else { tok });
-        at = r.end;
-    }
-    plain(prompt.get(at..).ok_or("the rendered prompt's special ranges do not fit it")?, &mut out);
-    Ok(out)
 }
 
 /// The generation routes' key check, before the body is read (axum reads a `Bytes` body whole before the handler runs): an answer
@@ -485,15 +469,15 @@ where
         asked.dump = r;
     }
     drop(body);
-    let (mut prompt, images) = match render(&cr) {
+    let (mut prompt, images) = match render(&cr, &app.tok) {
         Ok(r) => r,
-        Err(e) => return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", e),
+        Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
     if extras.close_reasoning {
         if !matches!(cr.parsing_options.thinking_initial_stage, Some(ThinkingInitialStage::ReasoningContinuation | ThinkingInitialStage::ReasoningStart)) {
             return api_error(api, StatusCode::BAD_REQUEST, "invalid_request_error", "close_reasoning closes a continued reasoning: thinking on, the last message an assistant prefix with reasoning_content and no content");
         }
-        prompt.push_str(crate::encoding::THINK_END);
+        prompt.push_special(crate::encoding::THINK_END);
         cr.parsing_options.thinking_initial_stage = Some(ThinkingInitialStage::ContentContinuation);
     }
     // an image with no media worker to read it is refused here, before the gate, as the chat route refused it

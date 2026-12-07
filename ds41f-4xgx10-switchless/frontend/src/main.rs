@@ -93,7 +93,7 @@ fn usage() -> ! {
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
   dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
   dsfront tokenize <file>                             print ids of a file's text
-  dsfront tokbench <file>                             tokenisation throughput
+  dsfront tokbench <file>                             tokenisation throughput (a --dump-dir record: its prompt and special ranges)
   every command that tokenises takes --tokenizer PATH ({DEFAULT_TOKENIZER})"
     );
     std::process::exit(2)
@@ -632,19 +632,34 @@ fn main() {
         Some("tokbench") => {
             let path = args.get(2).unwrap_or_else(|| usage());
             let tok = load_tokenizer(&args);
-            let text = std::fs::read_to_string(path).expect("read");
-            let reference = tok.encode(&text);
+            let raw = std::fs::read_to_string(path).expect("read");
+            // a --dump-dir record: the prompt with its special ranges, as the server encodes it; any other file: plain text, no ranges
+            let (text, ranges) = match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(v) if v["prompt"].is_string() && v["special_ranges"].is_array() => {
+                    let ranges: Vec<std::ops::Range<usize>> = v["special_ranges"].as_array().unwrap().iter()
+                        .map(|r| r[0].as_u64().unwrap() as usize..r[1].as_u64().unwrap() as usize).collect();
+                    (v["prompt"].as_str().unwrap().to_string(), ranges)
+                }
+                _ => (raw, Vec::new()),
+            };
+            let reference = tok.encode_ids(&text, &ranges).unwrap_or_else(|e| panic!("{path}: {e}"));
+            println!("{:.1} MB, {} special ranges", text.len() as f64 / 1e6, ranges.len());
             for threads in [1usize, 4, 16] {
                 let t0 = Instant::now();
-                let ids = tok.encode_parallel(&text, threads);
+                let ids = tok.encode_ids_parallel(&text, &ranges, threads).expect("checked above");
                 let s = t0.elapsed().as_secs_f64();
+                let t1 = Instant::now();
+                let whole = tok.encode_parallel(&text, threads);
+                let s_whole = t1.elapsed().as_secs_f64();
                 println!(
-                    "threads {threads}: {} tokens from {:.1} MB in {:.3} s = {:.2} M tok/s{}",
+                    "threads {threads}: encode_ids_parallel {} tokens in {:.3} s = {:.2} M tok/s{}; encode_parallel (the whole text, added tokens matched) {} tokens in {:.3} s = {:.2} M tok/s",
                     ids.len(),
-                    text.len() as f64 / 1e6,
                     s,
                     ids.len() as f64 / s / 1e6,
-                    if ids == reference { "" } else { "  (DIFFERS from the single-pass encoding)" }
+                    if ids == reference { "" } else { "  (DIFFERS from the single-pass encoding)" },
+                    whole.len(),
+                    s_whole,
+                    whole.len() as f64 / s_whole / 1e6
                 );
             }
         }

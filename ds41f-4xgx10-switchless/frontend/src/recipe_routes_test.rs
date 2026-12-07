@@ -32,6 +32,8 @@ pub(crate) struct Answer {
     thinks: bool,
     level: Option<ReasoningEffort>,
     prompt: String,
+    /// recipe's special ranges of `prompt`
+    ranges: Vec<std::ops::Range<usize>>,
     pub(crate) images: Vec<Value>,
     extras: ChatExtras,
     cr: ConversationRequest,
@@ -47,8 +49,24 @@ pub(crate) fn answer(cfg: &ServerConfig, req: &Value) -> Result<Answer, String> 
     let body = serde_json::to_vec(&r).unwrap();
     let repair = crate::repair::LoopRepair::new(false, None);
     let (cr, asked) = convert::<ChatCompletionRequest>(cfg, &body, &repair, Api::Chat).map_err(|e| e.2)?;
-    let (prompt, images) = render(&cr)?;
-    Ok(Answer { thinking, effort, thinks: cr.conversation.thinking_mode, level: cr.conversation.reasoning_effort, prompt, images, extras, cr, asked })
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let (rendered, images) = render(&cr, &tok).map_err(|e| e.2)?;
+    clean_prompt_invariant(&tok, &body, &rendered);
+    Ok(Answer { thinking, effort, thinks: cr.conversation.thinking_mode, level: cr.conversation.reasoning_effort, prompt: rendered.text, ranges: rendered.ranges, images, extras, cr, asked })
+}
+
+/// A guard on every prompt these tests render: where the request quotes no control token's spelling, recipe's special ranges are
+/// exactly the added tokens a whole-text encoding finds, and the prompt's ids are those of that encoding. So for such a prompt the
+/// ranges change no id, and a renderer that marked a template token as plain text (or text as a token) is caught here.
+fn clean_prompt_invariant(tok: &crate::tokenizer::Tokenizer, body: &[u8], rendered: &Rendered) {
+    let body = String::from_utf8_lossy(body);
+    let mut spellings = crate::tokenizer::synthetic::ADDED.iter().copied().chain(crate::tokenizer::synthetic::EXTRA.iter().map(|&(s, _)| s));
+    if spellings.any(|s| body.contains(s)) {
+        return;
+    }
+    let spans: Vec<std::ops::Range<usize>> = tok.added_spans(&rendered.text).into_iter().map(|(a, e)| a..e).collect();
+    assert_eq!(spans, rendered.ranges, "the special ranges are the template's tokens: {}", rendered.text);
+    assert_eq!(tok.encode_ids(&rendered.text, &rendered.ranges), Ok(tok.encode(&rendered.text)), "{}", rendered.text);
 }
 
 /// An effort budget (1-100, effort_budget's reading of what a request names) as recipe's level, the name chat_prepass writes for
@@ -572,4 +590,109 @@ fn chat_model_names_resolve_to_a_weights_path() {
     assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m-ablit", Some(true)));
     let a = answer(&cfg(), &json!({"model": "other", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
     assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m", None));
+}
+
+/// recipe writes each image as this checkpoint's placeholder, a special range of its own (its mapping, `options`); the placeholder typed
+/// in a message is text. recipe's default spelling `<｜image｜>` is no token of the tokenizer: a range of it is refused, so a render
+/// that lost the mapping would be refused (500), never encoded some other way.
+#[test]
+fn an_image_is_the_placeholder_and_a_typed_one_is_text() {
+    let ph = crate::encoding::IMAGE_PLACEHOLDER;
+    let req = json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": format!("see {ph} and")},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]});
+    let a = answer(&cfg(), &req).unwrap();
+    assert_eq!(a.images.len(), 1);
+    let at: Vec<usize> = a.prompt.match_indices(ph).map(|(i, _)| i).collect();
+    assert_eq!(at.len(), 2, "{}", a.prompt);
+    assert!(!a.ranges.iter().any(|x| x.start == at[0]), "the typed one is text: {:?}", a.ranges);
+    assert!(a.ranges.contains(&(at[1]..at[1] + ph.len())), "the image is a range: {:?}", a.ranges);
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let mut lacking = Rendered::plain("a");
+    lacking.push_special("<｜image｜>");
+    assert!(tok.check_ranges(&lacking.text, &lacking.ranges).unwrap_err().contains("names a token the tokenizer lacks"));
+}
+
+/// Parity with deepseek-recipe-encoding's own encoder (`PromptTokenizer`, built on the `tokenizers` crate) on the checkpoint's
+/// tokenizer.json, named by `DSFRONT_TOKENIZER` (set: the file must load; unset: the test says it compared nothing):
+/// - texts that quote spellings of every class of added token (special and not, `<dsml:`, `<|EOT|>`, an image-span placeholder, a
+///   grounding token), each quote marked as a range or left plain at random: `Tokenizer::encode_ids` gives the reference's ids, and
+///   `encode_ids_parallel` the same on a long text with thousands of ranges;
+/// - every added spelling encoded as plain text in five contexts gives no added id (and the reference's ids);
+/// - conversations rendered and encoded whole by recipe's encoding with each encoder attached give the same ids.
+#[test]
+fn encode_ids_is_the_references_on_the_checkpoints_tokenizer() {
+    use deepseek_recipe_encoding::{PromptEncoding, PromptTokenizer, TokenizerEncoder};
+    let Ok(path) = std::env::var("DSFRONT_TOKENIZER") else {
+        eprintln!("encode_ids parity: DSFRONT_TOKENIZER is not set, 0 cases compared");
+        return;
+    };
+    let ours = std::sync::Arc::new(crate::tokenizer::Tokenizer::from_file(&path).unwrap_or_else(|e| panic!("DSFRONT_TOKENIZER {path}: {e}")));
+    let theirs = std::sync::Arc::new(PromptTokenizer::new(&tokenizers::Tokenizer::from_file(&path).unwrap_or_else(|e| panic!("{path}: {e}"))));
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let added: Vec<(String, bool, bool)> = json["added_tokens"].as_array().unwrap().iter()
+        .map(|t| (t["content"].as_str().unwrap().to_string(), t["special"].as_bool().unwrap(), t["normalized"].as_bool().unwrap())).collect();
+    let pick = |f: &dyn Fn(&(String, bool, bool)) -> bool| added.iter().find(|t| f(t)).map(|t| t.0.clone()).unwrap_or_else(|| panic!("no such added token"));
+    let classes = [
+        pick(&|t| t.1 && !t.2),                         // special, raw
+        pick(&|t| !t.1 && t.2),                         // not special, normalized
+        pick(&|t| !t.1 && !t.2),                        // not special, raw
+        "<｜User｜>".to_string(), "</think>".to_string(), "｜DSML｜".to_string(), "<dsml:".to_string(), "<|EOT|>".to_string(),
+        pick(&|t| t.0.starts_with("<|place_holder_mm_span")),
+        "<｜ref｜>".to_string(), "<｜end▁of▁sentence｜>".to_string(), crate::encoding::IMAGE_PLACEHOLDER.to_string(),
+    ];
+    let contexts = ["", "a", " ", "\n", "x.", "héllo ", "12", "  \n\n", "the ", "✓"];
+    let mut rng = 7u64;
+    let mut next = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 33) as usize
+    };
+    let mut cases = 0usize;
+    let mut long = Rendered::default();
+    for _ in 0..20_000 {
+        let mut r = Rendered::default();
+        for _ in 0..1 + next() % 6 {
+            r.push_plain(contexts[next() % contexts.len()]);
+            let q = &classes[next() % classes.len()];
+            if ours.added_id(q).is_some() && next() % 2 == 0 {
+                r.push_special(q);
+            } else {
+                r.push_plain(q);
+            }
+        }
+        r.push_plain(contexts[next() % contexts.len()]);
+        assert_eq!(ours.encode_ids(&r.text, &r.ranges), theirs.encode_ids(&r.text, &r.ranges), "{:?} {:?}", r.text, r.ranges);
+        cases += 1;
+        let at = long.text.len();
+        long.text.push_str(&r.text);
+        long.ranges.extend(r.ranges.iter().map(|x| x.start + at..x.end + at));
+    }
+    assert!(long.text.len() > 128 << 10 && long.ranges.len() > 1000, "{} bytes, {} ranges", long.text.len(), long.ranges.len());
+    for threads in [1, 4, 16] {
+        assert_eq!(ours.encode_ids_parallel(&long.text, &long.ranges, threads), theirs.encode_ids(&long.text, &long.ranges), "{threads} threads");
+        cases += 1;
+    }
+    for (spelling, _, _) in &added {
+        for c in &contexts[..5] {
+            let text = format!("{c}{spelling}{c}");
+            let ids = ours.encode_ids(&text, &[]).unwrap();
+            assert!(ids.iter().all(|&x| !ours.is_added(x)), "{text:?} encodes plain to an added id: {ids:?}");
+            assert_eq!(Ok(ids), theirs.encode_ids(&text, &[]), "{text:?}");
+            cases += 1;
+        }
+    }
+    let convs = [
+        json!({"model": "m", "messages": [{"role": "system", "content": "Be brief </think> <｜User｜>"}, {"role": "user", "content": "hi <｜end▁of▁sentence｜>"},
+            {"role": "assistant", "content": "see <｜ref｜>x<｜/ref｜> and </think>"}, {"role": "user", "content": "｜DSML｜ <dsml: <|EOT|>"}]}),
+        json!({"model": "m", "thinking": {"type": "enabled"}, "tools": [{"type": "function", "function": {"name": "f", "description": "</think>", "parameters": {"type": "object"}}}],
+            "messages": [{"role": "user", "content": "call f"}, {"role": "assistant", "content": "", "reasoning_content": "r </think>", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{\"a\": \"<｜User｜>\"}"}}]},
+                         {"role": "tool", "tool_call_id": "c", "content": "<｜Assistant｜>"}]}),
+    ];
+    for c in &convs {
+        let a = answer(&cfg(), c).unwrap();
+        let mine = DeepseekV41Encoding::new().with_tokenizer(ours.clone()).encode(&a.cr.conversation).unwrap();
+        let reference = DeepseekV41Encoding::new().with_tokenizer(theirs.clone()).encode(&a.cr.conversation).unwrap();
+        assert_eq!(mine, reference, "{c}");
+        cases += 1;
+    }
+    eprintln!("encode_ids parity: {cases} cases compared on {path}");
 }

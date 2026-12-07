@@ -316,20 +316,6 @@ async fn messages_errors() {
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["type"], "error", "{text}");
 }
 
-/// recipe's image token becomes the server's placeholder; the placeholder typed in a message's text does not.
-#[test]
-fn respell_images() {
-    let ph = crate::encoding::IMAGE_PLACEHOLDER;
-    let prompt = format!("<｜User｜>see {ph} and {RECIPE_IMAGE}");
-    let user = "<｜User｜>".len();
-    let at = prompt.find(RECIPE_IMAGE).unwrap();
-    let got = super::recipe_routes::respell(&prompt, &[0..user, at..at + RECIPE_IMAGE.len()]).unwrap();
-    assert_eq!(got, format!("<｜User｜>see <|deepseek_image|> and {ph}"));
-    assert_eq!(got.matches(ph).count(), 1, "one placeholder: the one image");
-    assert!(super::recipe_routes::respell(&prompt, &[0..2]).is_err(), "a range off a character boundary is refused");
-}
-
-const RECIPE_IMAGE: &str = "<｜image｜>";
 
 
 /// The engine drops every session the mock was sent (as an engine restart or an eviction would): the next turn's planned
@@ -1630,7 +1616,8 @@ async fn a_guarded_loop_ends_as_a_stop_on_every_route() {
 
 /// The next turn of a tool conversation finds what the engine computed for this one: the assistant turn sent back with its call
 /// and its reasoning (as reasoning_content, as ai-sdk sends it, or as reasoning, as the Bun client does), then the tool's result,
-/// is read from cache up to the end of the earlier prompt at least (the mock reports the longest common prefix).
+/// is read from cache up to the end of the earlier prompt at least (the mock reports the longest common prefix), and the SUBMIT names
+/// the engine's entry up to the reply's last id.
 #[tokio::test]
 async fn chat_a_tool_turn_sent_back_is_read_from_cache() {
     let r = rig("chatreuse", None, false).await;
@@ -1648,6 +1635,11 @@ async fn chat_a_tool_turn_sent_back_is_read_from_cache() {
             user, back, {"role": "tool", "tool_call_id": call["id"], "content": "written"}]})).await;
         let (p1, c2) = (w1["usage"]["prompt_tokens"].as_u64().unwrap(), w2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap());
         assert!(c2 >= p1, "{field}: turn 2 read {c2} from cache, turn 1's prompt was {p1}: {w2}");
+        // the front end named the entry up to the reply's last id (its `</think>` and DSML tokens matched as tokens), not the earlier
+        // prompt's end
+        let c1 = w1["usage"]["completion_tokens"].as_u64().unwrap();
+        let named = submitted(&r).last().and_then(|(p, _, _)| *p).map(|(_, n)| n as u64);
+        assert_eq!(named, Some(p1 + c1 - 1), "{field}: the cut is before the reply's EOS");
     }
 }
 
@@ -1780,4 +1772,260 @@ async fn streamed_calls_with_no_arguments_or_cut_by_the_limit_end_as_the_protoco
     let (names, stop) = ends(&events(r.addr, "/v1/messages", &ask(&format!("MOCK_TOOL write {{\"path\": \"{long}\"}}"), full / 2)).await);
     assert!(!names.contains(&"error".to_string()) && names.last().map(String::as_str) == Some("message_stop"), "{names:?}");
     assert_eq!(stop.as_deref(), Some("max_tokens"), "{names:?}");
+}
+
+// ------------------------------------------------- a template token's spelling in a client's text stays text
+
+/// The spellings the tests below quote in a client's text: the turn token, the reasoning's end, EOS, the DSML marker and a grounding
+/// token.
+const QUOTED: [&str; 5] = ["<｜User｜>", "</think>", "<｜end▁of▁sentence｜>", "｜DSML｜", "<｜ref｜>"];
+
+/// A text that quotes every spelling of `QUOTED` (`grounding` false: all but the grounding token), or, `neutral`, the same text with
+/// each spelling replaced by as many `N` as it has bytes: a text no tokenizer can read a control token in.
+fn quote(neutral: bool, grounding: bool) -> String {
+    let mut s = String::from("q");
+    for (i, t) in QUOTED.iter().enumerate() {
+        if *t == "<｜ref｜>" && !grounding {
+            continue;
+        }
+        s.push_str(&if neutral { "N".repeat(t.len()) } else { t.to_string() });
+        s.push((b'a' + i as u8) as char);
+    }
+    s
+}
+
+/// The record --dump-dir wrote for the one request a fresh rig answered (nothing came before it, so its ids are the whole prompt's).
+async fn first_dump(tag: &str, path: &str, body: &Value) -> Value {
+    let r = rig(tag, None, true).await;
+    let (status, text) = post(r.addr, path, body, &[]).await;
+    assert_eq!(status, 200, "{tag}: {text}");
+    let dir = r.dumps.clone().unwrap();
+    let f = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".json") && !s.ends_with(".out.json")))
+        .min().unwrap_or_else(|| panic!("{tag}: no dump"));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+    assert_eq!(v["prefix_ids"], 0, "{tag}: the first request carries its whole prompt");
+    v
+}
+
+fn ids_of(v: &Value) -> Vec<u32> {
+    v["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
+}
+
+/// The added-token ids among `ids`, sorted: the control tokens the engine reads.
+fn added_of(tok: &crate::tokenizer::Tokenizer, ids: &[u32]) -> Vec<u32> {
+    let mut a: Vec<u32> = ids.iter().copied().filter(|&x| tok.is_added(x)).collect();
+    a.sort_unstable();
+    a
+}
+
+/// The spellings of a dump's special ranges, in order; None when the dump has none.
+fn range_spellings(v: &Value) -> Option<Vec<String>> {
+    let p = v["prompt"].as_str()?;
+    v["special_ranges"].as_array().map(|rs| rs.iter().map(|r| p[r[0].as_u64().unwrap() as usize..r[1].as_u64().unwrap() as usize].to_string()).collect())
+}
+
+/// A user text, a tool result, an earlier answer, a tool description, a tool call's arguments, a system text and a json_schema that
+/// quote the template's control tokens reach the engine as the characters they are, on every route: the prompt's control tokens are
+/// exactly those of the same conversation with each quote replaced by a neutral text of its length, and the ranges recipe marked are the
+/// same. A grounding pair in an earlier answer is the model's tokens; in a user's text it is characters. Tokenised as a whole text, each
+/// quote became the control token it spells.
+#[tokio::test]
+async fn quoted_template_tokens_reach_the_engine_as_text() {
+    let tools_chat = |n: bool| json!([{"type": "function", "function": {"name": "write", "description": format!("Write {}", quote(n, true)),
+        "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": quote(n, true)}}}}}]);
+    let chat = |n: bool| json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"}, "tools": tools_chat(n), "messages": [
+        {"role": "system", "content": format!("sys {}", quote(n, true))},
+        {"role": "user", "content": format!("first {}", quote(n, true))},
+        {"role": "assistant", "content": format!("answer {} <｜ref｜>x<｜/ref｜>", quote(n, false)),
+         "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "write", "arguments": json!({"path": quote(n, true)}).to_string()}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": format!("result {}", quote(n, true))},
+        {"role": "user", "content": format!("last {}", quote(n, true))}]});
+    let schema = |n: bool| json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object", "description": quote(n, true),
+            "properties": {"a": {"type": "string"}}}}},
+        "messages": [{"role": "user", "content": format!("json please {}", quote(n, true))}]});
+    let messages = |n: bool| json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"}, "system": format!("sys {}", quote(n, true)),
+        "tools": [{"name": "write", "description": format!("Write {}", quote(n, true)), "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+        "messages": [
+            {"role": "user", "content": format!("first {}", quote(n, true))},
+            {"role": "assistant", "content": [{"type": "text", "text": format!("answer {} <｜ref｜>x<｜/ref｜>", quote(n, false))},
+                                              {"type": "tool_use", "id": "t1", "name": "write", "input": {"path": quote(n, true)}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": format!("result {}", quote(n, true))},
+                                         {"type": "text", "text": format!("last {}", quote(n, true))}]}]});
+    let responses = |n: bool| json!({"model": "m", "max_output_tokens": 50, "reasoning": {"effort": "none"}, "instructions": format!("sys {}", quote(n, true)),
+        "tools": [{"type": "function", "name": "write", "description": format!("Write {}", quote(n, true)), "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+        "input": [
+            {"role": "user", "content": format!("first {}", quote(n, true))},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": format!("answer {} <｜ref｜>x<｜/ref｜>", quote(n, false))}]},
+            {"type": "function_call", "call_id": "t1", "name": "write", "arguments": json!({"path": quote(n, true)}).to_string()},
+            {"type": "function_call_output", "call_id": "t1", "output": format!("result {}", quote(n, true))},
+            {"role": "user", "content": format!("last {}", quote(n, true))}]});
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let cases: [(&str, &str, Value, Value); 4] = [
+        ("chat", "/v1/chat/completions", chat(false), chat(true)),
+        ("schema", "/v1/chat/completions", schema(false), schema(true)),
+        ("messages", "/v1/messages", messages(false), messages(true)),
+        ("responses", "/v1/responses", responses(false), responses(true)),
+    ];
+    for (name, path, quoted, neutral) in cases {
+        let a = first_dump(&format!("quoted-{name}"), path, &quoted).await;
+        let b = first_dump(&format!("neutral-{name}"), path, &neutral).await;
+        let (ia, ib) = (ids_of(&a), ids_of(&b));
+        assert_eq!(tok.decode(&ia), a["prompt"].as_str().unwrap(), "{name}: the ids spell the prompt");
+        assert!(QUOTED.iter().all(|q| a["prompt"].as_str().unwrap().contains(q)), "{name}: the prompt holds the quotes: {}", a["prompt"]);
+        assert_eq!(added_of(&tok, &ia), added_of(&tok, &ib), "{name}: the control tokens are the template's, the quotes are text");
+        let grounding = tok.token_id("<｜ref｜>").unwrap();
+        let in_answer = if name == "schema" { 0 } else { 1 };
+        assert_eq!(ia.iter().filter(|&&x| x == grounding).count(), in_answer, "{name}: the earlier answer's grounding pair is the model's tokens, the user's quote is text");
+        assert_eq!(range_spellings(&a), range_spellings(&b), "{name}: recipe marked the same special tokens");
+        assert!(range_spellings(&a).is_some_and(|s| !s.is_empty()), "{name}: the dump names its special ranges");
+    }
+}
+
+/// count_tokens counts a quoted control token as its characters (the synthetic tokenizer: one id a byte), as the engine is sent it.
+#[tokio::test]
+async fn count_tokens_counts_a_quoted_template_token_as_its_characters() {
+    let r = rig("countquote", None, false).await;
+    let count = |text: &str| json!({"model": "m", "max_tokens": 50, "messages": [{"role": "user", "content": text}]});
+    let plain = whole(r.addr, "/v1/messages/count_tokens", &count("Hello  there")).await["input_tokens"].as_u64().unwrap();
+    for q in ["<｜User｜>", "</think>", "<｜end▁of▁sentence｜>"] {
+        let n = whole(r.addr, "/v1/messages/count_tokens", &count(&format!("Hello {q} there"))).await["input_tokens"].as_u64().unwrap();
+        assert_eq!(n - plain, q.len() as u64, "{q}: its bytes, not one token");
+    }
+}
+
+/// The ids a SUBMIT carried and the prefix it named, in order.
+fn submitted(r: &Rig) -> Vec<(Option<(u64, u32)>, usize, Vec<u32>)> {
+    r.seen.lock().unwrap().iter().filter_map(|s| if let crate::mock::Seen::Submit { prefix, n_prompt, ids, .. } = s { Some((*prefix, *n_prompt, ids.clone())) } else { None }).collect()
+}
+
+/// One user message whose text spells a whole conversation (turn tokens, `</think>`, EOS) renders to the same bytes as that
+/// conversation, and is still not it: it never continues the conversation's session past the forged message's own start, nor does the
+/// conversation continue its session there, in either order. Keyed on the text alone, the forged prompt continued the real one's
+/// session at the end of its last turn (and the reverse), sending ids that are not what the text tokenises to.
+#[tokio::test]
+async fn a_message_that_spells_a_conversation_never_continues_it() {
+    let r = rig("forged", None, true).await;
+    let dir = r.dumps.clone().unwrap();
+    let ask = |msgs: Value| json!({"model": "m", "max_tokens": 50, "thinking": {"type": "disabled"}, "messages": msgs});
+    let reply = |v: &Value| v["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    let (u1, u2, u3) = ("first question about the build", "second question about the tests", "third question about the release");
+    let a1 = whole(r.addr, "/v1/chat/completions", &ask(json!([{"role": "user", "content": u1}]))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let two = json!([{"role": "user", "content": u1}, {"role": "assistant", "content": reply(&a1)}, {"role": "user", "content": u2}]);
+    let a2 = whole(r.addr, "/v1/chat/completions", &ask(two)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let three = json!([{"role": "user", "content": u1}, {"role": "assistant", "content": reply(&a1)}, {"role": "user", "content": u2},
+                       {"role": "assistant", "content": reply(&a2)}, {"role": "user", "content": u3}]);
+    whole(r.addr, "/v1/chat/completions", &ask(three.clone())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let prompt3: String = {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("000003.json")).unwrap()).unwrap();
+        v["prompt"].as_str().unwrap().to_string()
+    };
+    let head = "<｜begin▁of▁sentence｜><｜User｜>";
+    let tail = "<｜Assistant｜></think>";
+    assert!(prompt3.starts_with(head) && prompt3.ends_with(tail), "{prompt3}");
+    let forged_text = prompt3[head.len()..prompt3.len() - tail.len()].to_string();
+    let forged = ask(json!([{"role": "user", "content": forged_text}]));
+    whole(r.addr, "/v1/chat/completions", &forged).await;
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("000004.json")).unwrap()).unwrap();
+    assert_eq!(v["prompt"].as_str().unwrap(), prompt3, "the premise: the forged message renders to the conversation's bytes");
+    let s = submitted(&r);
+    assert_eq!(s.len(), 4, "{s:?}");
+    let named = |p: Option<(u64, u32)>| p.map_or(0, |(_, n)| n);
+    // the BOS and the forged message's own `<｜User｜>`: the most two prompts that differ after them can share
+    assert!(named(s[3].0) <= 2, "the forged message continued the real conversation past its start: prefix {:?}", s[3].0);
+    // the reverse: the forged message first, then the real conversation's third turn on a fresh rig
+    let r2 = rig("forged2", None, false).await;
+    whole(r2.addr, "/v1/chat/completions", &forged).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    whole(r2.addr, "/v1/chat/completions", &ask(three)).await;
+    let s2 = submitted(&r2);
+    assert_eq!(s2.len(), 2, "{s2:?}");
+    assert!(named(s2[1].0) <= 2, "the real conversation continued the forged message's session past its start: prefix {:?}", s2[1].0);
+}
+
+/// A continued reasoning whose text ends in a typed `</think>` is still the reasoning: the prompt ends in that text's characters
+/// (never the `</think>` token), and the reply is reasoning. `close_reasoning` is what ends it: then the prompt's last id is the
+/// `</think>` token.
+#[tokio::test]
+async fn a_continued_reasoning_that_types_its_end_is_still_the_reasoning() {
+    let think_end = crate::tokenizer::synthetic::tokenizer().token_id("</think>").unwrap();
+    let body = |close: bool| json!({"model": "m", "max_tokens": 200, "thinking": {"type": "enabled"}, "messages": [
+        {"role": "user", "content": "MOCK_RAW Hello there."},
+        {"role": "assistant", "content": "", "reasoning_content": "I checked it.</think>", "prefix": true, "close_reasoning": close}]});
+    let open = first_dump("typedend", "/v1/chat/completions", &body(false)).await;
+    let ids = ids_of(&open);
+    assert!(open["prompt"].as_str().unwrap().ends_with("I checked it.</think>"), "{}", open["prompt"]);
+    assert_ne!(ids.last(), Some(&think_end), "the typed `</think>` is text, not the token");
+    let r = rig("typedend-reply", None, false).await;
+    let w = whole(r.addr, "/v1/chat/completions", &body(false)).await;
+    assert_eq!(w["choices"][0]["message"]["reasoning_content"].as_str(), Some("Hello there."), "the reply is still reasoning: {w}");
+    let closed = first_dump("typedend-closed", "/v1/chat/completions", &body(true)).await;
+    assert_eq!(ids_of(&closed).last(), Some(&think_end), "close_reasoning ends the reasoning with the token");
+}
+
+/// The next turn of a tool conversation names the engine's own entry up to the reply's last id: the reply's `</think>` and DSML tokens
+/// (and its EOS) are tokens again when the turn is sent back, so the cut falls right before the reply's EOS on every route, never back
+/// at the end of the earlier prompt. A grounding pair the model wrote is the same: its tokens come back as tokens.
+#[tokio::test]
+async fn a_tool_turn_sent_back_continues_up_to_the_replys_last_id() {
+    let r = rig("toolcut", None, false).await;
+    // the whole prompt of the last SUBMIT: the ids of the entry it named (a fork's base, sharing the tool prompt) and those it carried
+    let first = |r: &Rig| submitted(r).last().map(|(p, n, _)| p.map_or(0, |(_, k)| k as usize) + n).unwrap();
+    let named = |r: &Rig| submitted(r).last().and_then(|(p, _, _)| *p).map(|(_, n)| n as u64);
+    // chat
+    let tools = json!([{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]);
+    let user = json!({"role": "user", "content": "MOCK_TOOL write {\"path\": \"a.txt\"}"});
+    let w1 = whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "thinking": {"type": "enabled"}, "tools": tools, "messages": [user]})).await;
+    let n1 = first(&r) as u64;
+    let m = &w1["choices"][0]["message"];
+    let call = m["tool_calls"][0].clone();
+    let back = json!({"role": "assistant", "content": m["content"].clone(), "reasoning_content": m["reasoning_content"].clone(), "tool_calls": [call.clone()]});
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 400, "thinking": {"type": "enabled"}, "tools": tools, "messages": [
+        user, back, {"role": "tool", "tool_call_id": call["id"], "content": "written"}]})).await;
+    let c1 = w1["usage"]["completion_tokens"].as_u64().unwrap();
+    assert_eq!(named(&r), Some(n1 + c1 - 1), "chat: the cut is before the reply's EOS: {:?}", submitted(&r).last().map(|s| s.0));
+    // messages
+    let tools = tool();
+    let user = json!({"role": "user", "content": "MOCK_TOOL write {\"path\": \"b.txt\"}"});
+    let ask = json!({"model": "m", "max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 1024}, "tools": tools, "messages": [user]});
+    let m1 = whole(r.addr, "/v1/messages", &ask).await;
+    let n1 = first(&r) as u64;
+    let call = m1["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap_or_else(|| panic!("{m1}")).clone();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut next = ask.clone();
+    next["messages"] = json!([user, {"role": "assistant", "content": m1["content"].clone()},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "written"}]}]);
+    whole(r.addr, "/v1/messages", &next).await;
+    let c1 = m1["usage"]["output_tokens"].as_u64().unwrap();
+    assert_eq!(named(&r), Some(n1 + c1 - 1), "messages: the cut is before the reply's EOS: {:?}", submitted(&r).last().map(|s| s.0));
+    // responses
+    let tools = json!([{"type": "function", "name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]);
+    let user = json!({"role": "user", "content": "MOCK_TOOL write {\"path\": \"c.txt\"}"});
+    let v1 = whole(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 4000, "tools": tools, "input": [user]})).await;
+    let n1 = first(&r) as u64;
+    let out = v1["output"].as_array().unwrap().clone();
+    let call = out.iter().find(|o| o["type"] == "function_call").unwrap_or_else(|| panic!("{v1}")).clone();
+    let mut input = vec![user];
+    input.extend(out);
+    input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "written"}));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    whole(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 4000, "tools": tools, "input": input})).await;
+    let c1 = v1["usage"]["output_tokens"].as_u64().unwrap();
+    assert_eq!(named(&r), Some(n1 + c1 - 1), "responses: the cut is before the reply's EOS: {:?}", submitted(&r).last().map(|s| s.0));
+    // a grounding pair the model wrote
+    let ask = |msgs: Value| json!({"model": "m", "max_tokens": 200, "thinking": {"type": "disabled"}, "messages": msgs});
+    let user = json!({"role": "user", "content": "MOCK_RAW see <｜ref｜>the tower<｜/ref｜> there"});
+    let g1 = whole(r.addr, "/v1/chat/completions", &ask(json!([user]))).await;
+    let n1 = first(&r) as u64;
+    let said = g1["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    assert!(said.contains("<｜ref｜>the tower<｜/ref｜>"), "{g1}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    whole(r.addr, "/v1/chat/completions", &ask(json!([user, {"role": "assistant", "content": said}, {"role": "user", "content": "and then?"}]))).await;
+    let c1 = g1["usage"]["completion_tokens"].as_u64().unwrap();
+    assert_eq!(named(&r), Some(n1 + c1 - 1), "grounding: the cut is before the reply's EOS: {:?}", submitted(&r).last().map(|s| s.0));
 }

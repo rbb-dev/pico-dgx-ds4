@@ -95,11 +95,9 @@ pub(super) async fn worker(pixels: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
     (addr, sent)
 }
 
-/// The synthetic tokenizer with the image placeholder at the id the front-end expects (129264).
+/// The synthetic tokenizer: it holds the image placeholder at the id the front-end expects (129264).
 pub(super) fn tokenizer() -> Arc<crate::tokenizer::Tokenizer> {
-    let added = format!(r#""added_tokens":[{{"id":{},"content":{},"special":true,"normalized":false}},"#, crate::vision::IMAGE_TOKEN_ID, serde_json::to_string(crate::encoding::IMAGE_PLACEHOLDER).unwrap());
-    let json = crate::tokenizer::synthetic::json().replacen(r#""added_tokens":["#, &added, 1);
-    Arc::new(crate::tokenizer::Tokenizer::from_json(&json).expect("tokenizer"))
+    Arc::new(crate::tokenizer::synthetic::tokenizer())
 }
 
 struct Rig {
@@ -330,4 +328,24 @@ async fn a_video_on_chat_reaches_the_engine_as_its_frames() {
     assert_eq!(spans(&p[0].1).iter().map(|s| s.2).collect::<Vec<_>>(), vec![(0x9000 + 7) ^ ENGINE_ENCODER_KIND, (0x9000 + 8) ^ ENGINE_ENCODER_KIND]);
     let w = r.workers.lock().unwrap().clone();
     assert_eq!((w.len(), w[0].get("videos").is_some(), w[1].get("images").is_some()), (2, true, true), "{w:?}");
+}
+
+/// The image placeholder typed in a message is text: the engine gets one image span (the real image's rows) and the typed spelling as
+/// its 22 characters, verbatim, never rewritten to `<|deepseek_image|>` before tokenising.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typed_image_placeholder_is_text_beside_a_real_image() {
+    let r = rig("typed-ph", VisionKind::Engine).await;
+    let ph = crate::encoding::IMAGE_PLACEHOLDER;
+    let (status, a) = chat(r.addr, json!([user(&format!("before {ph} after"), &[image_url(3, 3, 1)])])).await;
+    assert_eq!(status, 200, "{a}");
+    let seen = r.seen.lock().unwrap().clone();
+    let ids = seen.into_iter().find_map(|s| if let Seen::Submit { ids, .. } = s { Some(ids) } else { None }).unwrap();
+    let rows = spans(&parts(&r)[0].1)[0].1 as usize;
+    assert_eq!(ids.iter().filter(|&&x| x == crate::vision::IMAGE_TOKEN_ID).count(), rows, "one image span");
+    let tok = tokenizer();
+    // the synthetic tokenizer has no merges: a character's ids are its bytes' one-byte tokens, which follow the added tokens
+    let typed: Vec<u32> = ph.bytes().map(|b| crate::tokenizer::synthetic::ADDED.len() as u32 + b as u32).collect();
+    assert_eq!(typed.len(), 22);
+    assert!(ids.windows(22).any(|w| w == typed.as_slice()), "the typed placeholder reaches the engine as its characters");
+    assert!(tok.decode(&ids).contains(&format!("before {ph} after")), "verbatim");
 }

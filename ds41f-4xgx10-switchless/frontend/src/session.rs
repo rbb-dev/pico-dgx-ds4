@@ -1,7 +1,8 @@
 //! Session matching for exact prefix reuse (docs/protocol.md, "Sessions and exact prefix reuse").
 //!
-//! A session keeps cut points (the places where tokenisation restarts), each as (bytes of text before it, ids before it, a hash of
-//! that text), and the epoch and history size the engine last reported. A request is matched by its text to the session that shares its
+//! A session keeps cut points (the places where tokenisation restarts: the edges of the prompt's special tokens), each as (bytes of
+//! text before it, ids before it, a hash of that text and of where its special tokens are), and the epoch and history size the engine
+//! last reported. A request is matched by its rendered prompt (`Rendered`: text and special ranges) to the session that shares its
 //! latest cut, of its own weights path (`ablit`), YaRN factor (`factor_for`) and images (`ImageKey`); the ids before that cut are the
 //! engine's own, so only the text after it is tokenised and sent, with the epoch that vouches for the cut.
 //!
@@ -10,10 +11,11 @@
 //! text, and its file is ours alone all the same: mode 0600 in a directory of mode 0700, written whole or not at all.
 
 use crate::protocol::DoneTail;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Rendered, Tokenizer};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -54,8 +56,9 @@ fn images_agree(a: &[ImageKey], b: &[ImageKey], n: usize) -> bool {
 }
 
 /// A place in a conversation where tokenisation restarts: the bytes of text before it, the ids the engine holds for that text, and
-/// the hash of the text: the first 128 bits of its SHA-256. A session is continued on a match of this hash alone, so it must be one whose
-/// collisions nobody can compute. Two texts that have a cut of the same bytes and hash share everything before it.
+/// the hash of the text with its special ranges marked (`scan`): the first 128 bits of its SHA-256. A session is continued on a match of
+/// this hash alone, so it must be one whose collisions nobody can compute. Two prompts that have a cut of the same bytes and hash have
+/// the same text and the same special ranges before it, and so the same ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cut {
     pub bytes: usize,
@@ -68,7 +71,7 @@ impl Cut {
     pub const START: Cut = Cut { bytes: 0, ids: 0, hash: 0 };
 }
 
-/// The SHA-256 state after the text up to a cut: what hashing the text after it goes on from.
+/// The SHA-256 state after the marked text up to a cut: what hashing the text after it goes on from.
 #[derive(Clone)]
 pub struct Resume(Sha256);
 
@@ -96,7 +99,7 @@ fn in_image_run(images: &[ImageKey], p: usize) -> bool {
     images.iter().any(|k| p > k.at && p < k.at + k.rows as usize * crate::encoding::IMAGE_PLACEHOLDER.len())
 }
 
-/// A cut of a prompt that has no ids yet: where an added token starts or ends, and the hash of the text up to there.
+/// A cut of a prompt that has no ids yet: where a special range starts or ends, and the hash of the marked text up to there.
 #[derive(Clone)]
 struct Edge {
     bytes: usize,
@@ -151,10 +154,10 @@ impl Session {
     }
 }
 
-/// A prompt as the table needs it, made outside the table's lock: one pass over its text finds the hash at every edge of an added
-/// token and at every index level.
+/// A prompt as the table needs it, made outside the table's lock: one pass over its text finds the hash at every edge of a special
+/// range and at every index level.
 pub struct Prompt<'a> {
-    text: &'a str,
+    rendered: &'a Rendered,
     ablit: bool,
     images: &'a [ImageKey],
     edges: Vec<Edge>,
@@ -162,10 +165,15 @@ pub struct Prompt<'a> {
 }
 
 impl<'a> Prompt<'a> {
-    pub fn new(text: &'a str, tok: &Tokenizer, ablit: bool, images: &'a [ImageKey]) -> Prompt<'a> {
-        let (mut edges, keys) = scan(text, &Resume::start(), 0, tok);
+    pub fn new(rendered: &'a Rendered, ablit: bool, images: &'a [ImageKey]) -> Prompt<'a> {
+        let (mut edges, keys) = scan(&rendered.text, &rendered.ranges, &Resume::start(), 0);
         edges.retain(|e| !in_image_run(images, e.bytes));
-        Prompt { text, ablit, images, edges, keys }
+        Prompt { rendered, ablit, images, edges, keys }
+    }
+
+    /// The ids of the prompt after byte `from` (0 or an edge), on up to `threads` threads.
+    fn ids_after(&self, from: usize, tok: &Tokenizer, threads: usize) -> Vec<u32> {
+        tok.encode_checked_parallel(&self.rendered.text[from..], &self.rendered.ranges_from(from), threads)
     }
 }
 
@@ -219,8 +227,8 @@ impl Plan {
 
 /// What a finished (or dropped) request tells the table of its prompt.
 pub struct Turn<'a> {
-    /// The prompt's whole text.
-    pub text: &'a str,
+    /// The whole prompt: its text and special ranges.
+    pub prompt: &'a Rendered,
     /// The cut the request was planned from; `Cut::START` when it carried its whole prompt.
     pub from: Cut,
     /// The hash state at `from`.
@@ -275,12 +283,14 @@ fn level_key(level: usize, h: u128) -> u128 {
     h ^ (level as u128 + 1).wrapping_mul(0x9e3779b97f4a7c15f39cc0605cedc835)
 }
 
-/// One pass over `region`, the text that follows a cut of `start_bytes` bytes whose hash state is `start`: the edges of its added
-/// tokens, as (bytes from the text's beginning, hash of the text up to there, the state there), and the prefix keys of the index levels
-/// it reaches beyond the cut, in level order.
-fn scan(region: &str, start: &Resume, start_bytes: usize, tok: &Tokenizer) -> (Vec<Edge>, Vec<u128>) {
-    let mut at_edges: Vec<usize> = tok.added_spans(region).into_iter().flat_map(|(a, e)| [a, e]).filter(|&p| p > 0).collect();
-    at_edges.sort_unstable();
+/// One pass over `region`, the text that follows a cut of `start_bytes` bytes whose hash state is `start`, with `ranges` its special
+/// ranges (offsets in the region): the edges (each range's start and end past the region's first byte: the cut itself is no new
+/// edge) as (bytes from the prompt's beginning, hash there, the state there), and the prefix keys of the index levels it reaches
+/// beyond the cut, in level order. The hash is over the marked stream: the text's bytes with one byte 0xFF (never a byte of UTF-8)
+/// before each range's bytes, so it says where the special tokens are as well as what the text is; at a range's start it is taken
+/// before that range's 0xFF.
+fn scan(region: &str, ranges: &[Range<usize>], start: &Resume, start_bytes: usize) -> (Vec<Edge>, Vec<u128>) {
+    let mut at_edges: Vec<usize> = ranges.iter().flat_map(|r| [r.start, r.end]).filter(|&p| p > 0).collect();
     at_edges.dedup();
     let mut levels: Vec<(usize, usize)> = Vec::new(); // (bytes into the region, level)
     let mut level = (0..).find(|&l| level_len(l) > start_bytes).unwrap();
@@ -290,24 +300,26 @@ fn scan(region: &str, start: &Resume, start_bytes: usize, tok: &Tokenizer) -> (V
     }
     let bytes = region.as_bytes();
     let (mut edges, mut keys) = (Vec::with_capacity(at_edges.len()), Vec::with_capacity(levels.len()));
-    let (mut h, mut at, mut i, mut j) = (start.0.clone(), 0usize, 0usize, 0usize);
+    let (mut h, mut at, mut i, mut j, mut m) = (start.0.clone(), 0usize, 0usize, 0usize, 0usize);
     loop {
-        let next = match (at_edges.get(i), levels.get(j)) {
-            (Some(&a), Some(&(b, _))) => a.min(b),
-            (Some(&a), None) => a,
-            (None, Some(&(b, _))) => b,
-            (None, None) => break,
-        };
+        let next = [at_edges.get(i).copied(), levels.get(j).map(|l| l.0), ranges.get(m).map(|r| r.start)].into_iter().flatten().min();
+        let Some(next) = next else { break };
         h.update(&bytes[at..next]);
         at = next;
-        let d = digest128(&h);
-        while at_edges.get(i) == Some(&next) {
-            edges.push(Edge { bytes: start_bytes + next, hash: d, state: h.clone() });
-            i += 1;
+        if at_edges.get(i) == Some(&next) || levels.get(j).is_some_and(|l| l.0 == next) {
+            let d = digest128(&h);
+            while at_edges.get(i) == Some(&next) {
+                edges.push(Edge { bytes: start_bytes + next, hash: d, state: h.clone() });
+                i += 1;
+            }
+            while j < levels.len() && levels[j].0 == next {
+                keys.push(level_key(levels[j].1, d));
+                j += 1;
+            }
         }
-        while j < levels.len() && levels[j].0 == next {
-            keys.push(level_key(levels[j].1, d));
-            j += 1;
+        if ranges.get(m).is_some_and(|r| r.start == next) {
+            h.update([0xFFu8]);
+            m += 1;
         }
     }
     (edges, keys)
@@ -317,14 +329,9 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Layout `DSFT0004`: each session has its cuts, keys, epoch and history size, and no text and no ids (`write_session`).
-const TABLE_MAGIC: &[u8; 8] = b"DSFT0004";
-/// `DSFT0003`: each session has its text and ids, a flags word and then a factor word (u64 each); read once, the text and ids become cuts.
-const TABLE_MAGIC_V3: &[u8; 8] = b"DSFT0003";
-/// `DSFT0002`: a flags word, no factor word; read as factor 16.
-const TABLE_MAGIC_V2: &[u8; 8] = b"DSFT0002";
-/// `DSFT0001`: no flags and no factor word; read as the plain path at factor 16.
-const TABLE_MAGIC_V1: &[u8; 8] = b"DSFT0001";
+/// Layout `DSFT0005`: each session has its cuts, keys, epoch and history size, and no text and no ids (`write_session`); its hashes
+/// are over the marked stream (`scan`). A file of any earlier layout is refused: its hashes are over text alone.
+const TABLE_MAGIC: &[u8; 8] = b"DSFT0005";
 const TABLE_FLAG_ABLIT: u64 = 1;
 /// The session's record ends with its images: u64 count, then (at, rows, hash) as three u64 each.
 const TABLE_FLAG_IMAGES: u64 = 2;
@@ -511,7 +518,7 @@ fn read_images(r: &mut Bytes) -> Result<Vec<ImageKey>, String> {
     Ok(images)
 }
 
-/// One `DSFT0004` record (`write_session`); None when the session is not taken (too old, no history, a bad shape).
+/// One record (`write_session`); None when the session is not taken (too old, no history, a bad shape).
 fn read_session(r: &mut Bytes, now: u64, max_age_s: u64) -> Result<Option<(u64, Session)>, String> {
     let (id, last_used, t_used, prompt_len, flags) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()?);
     let (factor, epoch, n_hist, n_keys, n_cuts) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()? as usize);
@@ -534,41 +541,6 @@ fn read_session(r: &mut Bytes, now: u64, max_age_s: u64) -> Result<Option<(u64, 
     }
     let ablit = flags & TABLE_FLAG_ABLIT != 0;
     Ok(Some((id, Session { cuts, prompt_len, busy: false, last_used, t_used, ablit, factor: factor as u32, images, keys, epoch, n_hist: n_hist as u32 })))
-}
-
-/// One record of a layout before `DSFT0004` (text and ids): its conversation's cuts are found in the text, which is then let go. The
-/// epoch is not known (0): the session's first request carries its whole prompt, and the DONE teaches the epoch.
-fn read_old_session(r: &mut Bytes, with_flags: bool, with_factor: bool, tok: &Tokenizer, now: u64, max_age_s: u64) -> Result<Option<(u64, Session)>, String> {
-    let (id, last_used, t_used, prompt_len, text_len) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()? as usize);
-    let flags = if with_flags { r.u64()? } else { 0 };
-    let factor = if with_factor { r.u64()? } else { 16 };
-    if !matches!(factor, 16 | 32 | 64) {
-        return Err("a bad factor".into());
-    }
-    let text = r.take(text_len)?;
-    let n_ids = r.u64()? as usize;
-    let raw = r.take(n_ids.checked_mul(4).ok_or("a bad count")?)?;
-    let ids: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    let images = if flags & TABLE_FLAG_IMAGES != 0 { read_images(r)? } else { Vec::new() };
-    let Ok(text) = std::str::from_utf8(text) else { return Ok(None) };
-    let vocab = tok.vocab_size() as u32;
-    if id == 0 || ids.is_empty() || now.saturating_sub(t_used) > max_age_s || prompt_len > text.len() || ids.iter().any(|&x| x >= vocab) {
-        return Ok(None);
-    }
-    let (marks, at) = mark_ids(&ids, |x| tok.token_bytes(x).len());
-    if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
-        return Ok(None); // another tokenizer's ids
-    }
-    if images.iter().any(|k| k.at >= text.len() || k.rows < 3) {
-        return Ok(None);
-    }
-    let (edges, keys) = scan(text, &Resume::start(), 0, tok);
-    let cuts = edges
-        .iter()
-        .filter_map(|e| token_end_in(&marks, &ids, text.len(), e.bytes, |x| tok.token_bytes(x).len()).map(|n| Cut { bytes: e.bytes, ids: n as u32, hash: e.hash }))
-        .collect();
-    let ablit = flags & TABLE_FLAG_ABLIT != 0;
-    Ok(Some((id, Session { cuts, prompt_len, busy: false, last_used, t_used, ablit, factor: factor as u32, images, keys, epoch: 0, n_hist: ids.len() as u32 })))
 }
 
 /// The 56 bytes that open a saved table.
@@ -836,21 +808,21 @@ struct Found {
 /// tokenised: the prompt is scanned first, the table picks a session under the lock, the text after its cut is tokenised outside it,
 /// and the choice is made again under the lock to commit. A choice the table has since changed is made over (after a few times,
 /// under the lock). Returns the plan and the sessions to RELEASE on the engine.
-pub fn plan_shared(table: &Mutex<SessionTable>, text: &str, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey]) -> (Plan, Vec<u64>) {
-    plan_shared_with(table, text, tok, threads, ablit, images, &mut || {})
+pub fn plan_shared(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey]) -> (Plan, Vec<u64>) {
+    plan_shared_with(table, prompt, tok, threads, ablit, images, &mut || {})
 }
 
 /// `plan_shared`, with `between` called after each choice is tokenised and before the table is locked again to commit it: the moment
 /// another request may take the session (a test's hook).
-fn plan_shared_with(table: &Mutex<SessionTable>, text: &str, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey], between: &mut dyn FnMut()) -> (Plan, Vec<u64>) {
-    let p = Prompt::new(text, tok, ablit, images);
+fn plan_shared_with(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey], between: &mut dyn FnMut()) -> (Plan, Vec<u64>) {
+    let p = Prompt::new(prompt, ablit, images);
     let (mut only, mut tries) = (None, 0);
     let mut tokenised: Option<(usize, Vec<u32>)> = None;
     for _ in 0..4 {
         let found = table.lock().unwrap().pick(&p, only);
         let from = found.best.map_or(Cut::START, |b| b.cut);
         if tokenised.as_ref().is_none_or(|(at, _)| *at != from.bytes) {
-            tokenised = Some((from.bytes, tok.encode_parallel(&p.text[from.bytes..], threads)));
+            tokenised = Some((from.bytes, p.ids_after(from.bytes, tok, threads)));
         }
         let f = factor_for(from.ids as usize + tokenised.as_ref().map_or(0, |t| t.1.len()));
         if !(found.best.is_none_or(|b| b.factor == f) || only == Some(0)) {
@@ -925,20 +897,20 @@ impl SessionTable {
         (f, n as usize)
     }
 
-    /// The table an earlier run saved at `path`, when the file is whole, ours alone (mode 0600, in a
-    /// directory of ours) and at most `max_age_s` old. The file stays where it is, whole or not, until a
-    /// save replaces it: a crash at any moment from the start on finds the last saved table. Sessions not used within `max_age_s`, or whose ids do not spell their text with
-    /// this tokenizer, are left out. Err holds the reason ("" when there is no file).
-    pub fn load(&mut self, path: &Path, tok: &Tokenizer, max_age_s: u64) -> Result<usize, String> {
+    /// The table an earlier run saved at `path`, when the file is whole, this user's alone (mode 0600, in a
+    /// directory of this user's), of this layout (`TABLE_MAGIC`) and at most `max_age_s` old. The file stays where it is, whole or not, until a
+    /// save replaces it: a crash at any moment from the start on finds the last saved table. Sessions not used within `max_age_s`
+    /// are left out. Err holds the reason ("" when there is no file).
+    pub fn load(&mut self, path: &Path, max_age_s: u64) -> Result<usize, String> {
         if let Err(e) = std::fs::symlink_metadata(path) {
             return Err(if e.kind() == std::io::ErrorKind::NotFound { String::new() } else { format!("{}: {e}", path.display()) });
         }
-        let r = self.load_file(path, tok, max_age_s);
+        let r = self.load_file(path, max_age_s);
         let _ = std::fs::remove_file(format!("{}.new", path.display()));
         r
     }
 
-    fn load_file(&mut self, path: &Path, tok: &Tokenizer, max_age_s: u64) -> Result<usize, String> {
+    fn load_file(&mut self, path: &Path, max_age_s: u64) -> Result<usize, String> {
         private_dir(path.parent().unwrap_or(Path::new(".")))?;
         let me = std::fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
         let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -948,14 +920,9 @@ impl SessionTable {
         }
         let mut f = Vec::new();
         file.read_to_end(&mut f).map_err(|e| e.to_string())?;
-        let known = [TABLE_MAGIC, TABLE_MAGIC_V3, TABLE_MAGIC_V2, TABLE_MAGIC_V1];
-        if f.len() < 56 || !known.iter().any(|m| f[..8] == m[..]) {
+        if f.len() < 56 || f[..8] != TABLE_MAGIC[..] {
             return Err("not a saved table".into());
         }
-        // Layouts before `DSFT0004` hold each conversation's text and ids: read once, they become cuts.
-        let old = &f[..8] != TABLE_MAGIC;
-        let with_flags = &f[..8] != TABLE_MAGIC_V1;
-        let with_factor = &f[..8] == TABLE_MAGIC_V3;
         let mut h = Bytes { b: &f[8..56], at: 0 };
         let (written, next_id, clock, n, body_len, hash) = (h.u64()?, h.u64()?, h.u64()?, h.u64()?, h.u64()?, h.u64()?);
         let now = unix_now();
@@ -969,8 +936,7 @@ impl SessionTable {
         let mut r = Bytes { b: body, at: 0 };
         let mut got = HashMap::new();
         for _ in 0..n {
-            let one = if old { read_old_session(&mut r, with_flags, with_factor, tok, now, max_age_s)? } else { read_session(&mut r, now, max_age_s)? };
-            if let Some((id, s)) = one {
+            if let Some((id, s)) = read_session(&mut r, now, max_age_s)? {
                 got.insert(id, s);
             }
         }
@@ -1000,7 +966,7 @@ impl SessionTable {
     /// The session of the prompt's weights path (and factor `only`, when given) that shares the most with the prompt, found from the
     /// deepest index level the prompt shares with some session: the sessions of that bucket are compared by their cuts, never by reading
     /// text. What a session shares is at least the length of the deepest level its prefix hash agrees at, and at least its latest cut
-    /// shared with the prompt; a session that shares a long text with no added token in it is still worth naming as a base (the engine
+    /// shared with the prompt; a session that shares a long text with no special token in it is still worth naming as a base (the engine
     /// finds the ids it has in common itself), though no cut of it can be named.
     fn pick(&self, p: &Prompt, only: Option<u32>) -> Found {
         // (session, its latest shared cut or `Cut::START`, the bytes it shares at least)
@@ -1076,7 +1042,7 @@ impl SessionTable {
         loop {
             let found = self.pick(p, only);
             let from = found.best.map_or(Cut::START, |b| b.cut);
-            let suffix = tok.encode_parallel(&p.text[from.bytes..], threads);
+            let suffix = p.ids_after(from.bytes, tok, threads);
             let f = factor_for(from.ids as usize + suffix.len());
             if found.best.is_none_or(|b| b.factor == f) || only == Some(0) {
                 return self.commit(&found, p, suffix, f);
@@ -1089,21 +1055,24 @@ impl SessionTable {
     /// Choose the session and the ids for a prompt of the weights path `ablit`: only sessions of
     /// that path are candidates. The chosen session is busy until `finish`, `give_up` or `abandon`. Returns the
     /// plan and the sessions to RELEASE on the engine.
-    pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
-        self.plan_images(text, tok, threads, ablit, &[])
+    pub fn plan(&mut self, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
+        self.plan_images(prompt, tok, threads, ablit, &[])
     }
 
-    /// `plan` for a prompt with images: `text` has each image's placeholder written once per row, and
+    /// `plan` for a prompt with images: `prompt` has each image's placeholder written once per row (each a special range), and
     /// `images` says where each run starts in it, how long it is and what the image is. A session whose
     /// images inside the shared text are not these (see the module comment) is no candidate.
-    pub fn plan_images(&mut self, text: &str, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey]) -> (Plan, Vec<u64>) {
-        let p = Prompt::new(text, tok, ablit, images);
+    pub fn plan_images(&mut self, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey]) -> (Plan, Vec<u64>) {
+        let p = Prompt::new(prompt, ablit, images);
         self.plan_locked(&p, tok, threads)
     }
 
     /// Record what the session holds after a request that ended in a DONE: the cuts of the prompt's new text and of the output, and
     /// the epoch and size of the history the engine reports (`tail`; none from an engine of the older protocol: the session then
-    /// names no epoch, and its next request carries its whole prompt).
+    /// names no epoch, and its next request carries its whole prompt). The output's special ranges are its added tokens, the model's
+    /// own: where the next turn renders the same token at the same place, the cut before it is shared; where it renders characters
+    /// (a token the model wrote that the template writes as text), the marked streams differ there and the next turn is read again
+    /// from the cut before it.
     pub fn finish(&mut self, session_id: u64, turn: &Turn, generated: &[u32], tail: Option<DoneTail>, tok: &Tokenizer) {
         self.changes += 1;
         self.unpin(session_id);
@@ -1111,10 +1080,19 @@ impl SessionTable {
             return;
         }
         let gen_bytes = tok.decode_bytes(generated);
-        let mut region = turn.text[turn.from.bytes..].to_string();
+        let mut region = turn.prompt.text[turn.from.bytes..].to_string();
+        let mut ranges = turn.prompt.ranges_from(turn.from.bytes);
         let mut ids = turn.suffix.to_vec();
         // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
         if let Ok(g) = std::str::from_utf8(&gen_bytes) {
+            let mut at = region.len();
+            for &id in generated {
+                let n = tok.token_bytes(id).len();
+                if n > 0 && tok.is_added(id) {
+                    ranges.push(at..at + n);
+                }
+                at += n;
+            }
             region.push_str(g);
             ids.extend_from_slice(generated);
         }
@@ -1122,7 +1100,7 @@ impl SessionTable {
         debug_assert_eq!(at, region.len());
         let total = turn.from.ids as u64 + ids.len() as u64;
         let n_hist = tail.map_or(total, |t| t.n_hist as u64);
-        let (mut edges, scanned) = scan(&region, turn.state, turn.from.bytes, tok);
+        let (mut edges, scanned) = scan(&region, &ranges, turn.state, turn.from.bytes);
         edges.retain(|e| !in_image_run(turn.images, e.bytes));
         self.leave(session_id);
         let s = self.sessions.get_mut(&session_id).unwrap();
@@ -1155,7 +1133,7 @@ impl SessionTable {
         s.n_hist = n_hist.min(u32::MAX as u64) as u32;
         // The session's factor is the larger of its own and the one its whole history needs, so the next turn matches it at the factor the engine used.
         s.factor = s.factor.max(factor_for(n_hist as usize));
-        s.prompt_len = turn.text.len();
+        s.prompt_len = turn.prompt.text.len();
         s.images = turn.images.to_vec();
         s.busy = false;
         self.enter(session_id);
@@ -1345,6 +1323,50 @@ mod tests {
         crate::tokenizer::synthetic::tokenizer()
     }
 
+    /// `text` with its special ranges where `encode` finds added tokens: the renderer's ranges for a text that quotes no spelling (every
+    /// test text here but those that build their ranges with `Rendered::push_special`).
+    fn marked(tok: &Tokenizer, text: &str) -> Rendered {
+        Rendered { text: text.to_string(), ranges: tok.added_spans(text).into_iter().map(|(a, e)| a..e).collect() }
+    }
+
+    /// The bytes of text two prompts share before their marked streams (`scan`) differ: the common prefix of their texts, cut back to
+    /// the first place below it where one has a special range starting and the other not.
+    fn stream_common(a: &Rendered, b: &Rendered) -> usize {
+        let n = common_prefix(a.text.as_bytes(), b.text.as_bytes());
+        let starts = |r: &Rendered| -> Vec<usize> { r.ranges.iter().map(|r| r.start).take_while(|&x| x < n).collect() };
+        let (sa, sb) = (starts(a), starts(b));
+        let k = sa.iter().zip(&sb).take_while(|(x, y)| x == y).count();
+        match (sa.get(k), sb.get(k)) {
+            (None, None) => n,
+            (x, y) => *x.into_iter().chain(y).min().unwrap(),
+        }
+    }
+
+    /// The marked stream `scan` hashes, up to text byte `upto`: the text with 0xFF before each range that starts below it.
+    fn marked_stream(r: &Rendered, upto: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for x in r.ranges.iter().take_while(|x| x.start < upto) {
+            out.extend_from_slice(&r.text.as_bytes()[at..x.start]);
+            out.push(0xFF);
+            at = x.start;
+        }
+        out.extend_from_slice(&r.text.as_bytes()[at..upto]);
+        out
+    }
+
+    impl SessionTable {
+        /// `plan` for a text that quotes no spelling (`marked`).
+        fn plan_text(&mut self, text: &str, tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
+            self.plan(&marked(tok, text), tok, threads, ablit)
+        }
+
+        /// `plan_images` for a text that quotes no spelling (`marked`).
+        fn plan_images_text(&mut self, text: &str, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey]) -> (Plan, Vec<u64>) {
+            self.plan_images(&marked(tok, text), tok, threads, ablit, images)
+        }
+    }
+
     /// The longest common prefix of two byte strings.
     fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -1355,7 +1377,8 @@ mod tests {
         let tok = syn();
         let ids = tok.encode(text);
         let (marks, _) = mark_ids(&ids, |x| tok.token_bytes(x).len());
-        let (edges, keys) = scan(text, &Resume::start(), 0, &tok);
+        let r = marked(&tok, text);
+        let (edges, keys) = scan(&r.text, &r.ranges, &Resume::start(), 0);
         let cuts = edges
             .iter()
             .filter_map(|e| token_end_in(&marks, &ids, text.len(), e.bytes, |x| tok.token_bytes(x).len()).map(|n| Cut { bytes: e.bytes, ids: n as u32, hash: e.hash }))
@@ -1383,19 +1406,24 @@ mod tests {
     }
 
     /// What a request carries to the engine: its suffix after `plan.from` when it names the entry (`prefix`), else the whole prompt.
-    fn carried(plan: &Plan, tok: &Tokenizer, text: &str, prefix: bool) -> (Cut, Resume, Vec<u32>) {
+    fn carried(plan: &Plan, tok: &Tokenizer, prompt: &Rendered, prefix: bool) -> (Cut, Resume, Vec<u32>) {
         if prefix || plan.from == Cut::START {
             (plan.from, plan.state.clone(), plan.suffix.clone())
         } else {
-            (Cut::START, Resume::start(), tok.encode(text))
+            (Cut::START, Resume::start(), tok.encode_ids(&prompt.text, &prompt.ranges).unwrap())
         }
     }
 
-    /// The table's finish for a planned request whose output was `reply`, with the tail an engine would report.
+    /// The table's finish for a planned request of a text that quotes no spelling (`marked`) whose output was `reply`.
     fn finish_plan(t: &mut SessionTable, tok: &Tokenizer, plan: &Plan, text: &str, reply: &[u32], images: &[ImageKey]) {
-        let (from, state, suffix) = carried(plan, tok, text, images.is_empty());
+        finish_plan_r(t, tok, plan, &marked(tok, text), reply, images);
+    }
+
+    /// The table's finish for a planned request whose output was `reply`, with the tail an engine would report.
+    fn finish_plan_r(t: &mut SessionTable, tok: &Tokenizer, plan: &Plan, prompt: &Rendered, reply: &[u32], images: &[ImageKey]) {
+        let (from, state, suffix) = carried(plan, tok, prompt, images.is_empty());
         let total = from.ids as usize + suffix.len();
-        t.finish(plan.session_id, &Turn { text, from, state: &state, suffix: &suffix, images }, reply, Some(tail_of(total, reply)), tok);
+        t.finish(plan.session_id, &Turn { prompt, from, state: &state, suffix: &suffix, images }, reply, Some(tail_of(total, reply)), tok);
     }
 
     /// One turn through the table's own steps: plan, then finish.
@@ -1404,14 +1432,16 @@ mod tests {
     }
 
     fn serve_images(t: &mut SessionTable, tok: &Tokenizer, text: &str, reply: &[u32], ablit: bool, images: &[ImageKey]) -> Plan {
-        let (plan, _) = t.plan_images(text, tok, 1, ablit, images);
-        finish_plan(t, tok, &plan, text, reply, images);
+        let prompt = marked(tok, text);
+        let (plan, _) = t.plan_images(&prompt, tok, 1, ablit, images);
+        finish_plan_r(t, tok, &plan, &prompt, reply, images);
         plan
     }
 
     /// The best match of `text` as a session id (None: none shares enough).
     fn best_of(t: &SessionTable, tok: &Tokenizer, text: &str, ablit: bool, only: Option<u32>, images: &[ImageKey]) -> Option<u64> {
-        t.pick(&Prompt::new(text, tok, ablit, images), only).best.map(|b| b.sid)
+        let prompt = marked(tok, text);
+        t.pick(&Prompt::new(&prompt, ablit, images), only).best.map(|b| b.sid)
     }
 
     // ---------------------------------------------------------------- the engine's side, as a model
@@ -1492,8 +1522,13 @@ mod tests {
             Rig { t: SessionTable::new(1 << 20, 1 << 40), tok, e: Eng::default(), version, wild, rng: seed }
         }
 
+        /// One request of a text that quotes no spelling (`marked`).
         fn turn(&mut self, text: &str, ablit: bool, images: &[ImageKey], reply: &[u32]) -> Sent {
-            let (plan, released) = self.t.plan_images(text, self.tok, 1, ablit, images);
+            self.turn_r(&marked(self.tok, text), ablit, images, reply)
+        }
+
+        fn turn_r(&mut self, prompt: &Rendered, ablit: bool, images: &[ImageKey], reply: &[u32]) -> Sent {
+            let (plan, released) = self.t.plan_images(prompt, self.tok, 1, ablit, images);
             for r in released {
                 self.e.entries.remove(&r);
             }
@@ -1504,7 +1539,7 @@ mod tests {
                 assert_eq!(s.factor, factor_for(plan.total()), "a session of another factor was continued");
             }
             let prefix = plan.prefix_mode(self.version, !images.is_empty());
-            let (from, state, ids) = carried(&plan, self.tok, text, prefix);
+            let (from, state, ids) = carried(&plan, self.tok, prompt, prefix);
             if self.wild && lcg(&mut self.rng).is_multiple_of(9) {
                 self.e.entries.remove(&src);
             }
@@ -1512,7 +1547,7 @@ mod tests {
             let (mut from, mut state, mut ids, mut gone) = (from, state, ids, false);
             if built.is_none() {
                 // PrefixGone: tokenise everything, send whole
-                (from, state, ids, gone) = (Cut::START, Resume::start(), self.tok.encode(text), true);
+                (from, state, ids, gone) = (Cut::START, Resume::start(), self.tok.encode_ids(&prompt.text, &prompt.ranges).unwrap(), true);
                 built = Some(ids.clone());
             }
             let built = built.unwrap();
@@ -1521,7 +1556,7 @@ mod tests {
             let sent_prefix = prefix && !gone;
             // a connection of version 4 has no tail
             let tail = (self.version >= 5).then_some(tail);
-            self.t.finish(plan.session_id, &Turn { text, from, state: &state, suffix: &ids, images }, reply, tail, self.tok);
+            self.t.finish(plan.session_id, &Turn { prompt, from, state: &state, suffix: &ids, images }, reply, tail, self.tok);
             Sent { plan, built, prefix: sent_prefix, gone }
         }
     }
@@ -1529,7 +1564,8 @@ mod tests {
     // ---------------------------------------------------------------- the plan that reads every session's text and ids, kept as the reference
 
     struct RefSession {
-        text: String,
+        /// the prompt and the output, with the output's added ids as special ranges (as `finish` keeps them)
+        text: Rendered,
         ids: Vec<u32>,
         prompt_len: usize,
         ablit: bool,
@@ -1553,13 +1589,13 @@ mod tests {
     }
 
     impl RefTable {
-        fn best(&self, text: &str, ablit: bool, only: Option<u32>, images: &[ImageKey]) -> Option<(usize, usize)> {
+        fn best(&self, text: &Rendered, ablit: bool, only: Option<u32>, images: &[ImageKey]) -> Option<(usize, usize)> {
             let mut top: Option<(usize, usize)> = None;
             for (i, (_, s)) in self.s.iter().enumerate() {
                 if s.ablit != ablit || only.is_some_and(|f| s.factor != f) {
                     continue;
                 }
-                let n = common_prefix(text.as_bytes(), s.text.as_bytes());
+                let n = stream_common(text, &s.text);
                 if !images_agree(&s.images, images, n) {
                     continue;
                 }
@@ -1570,7 +1606,7 @@ mod tests {
             top
         }
 
-        fn build(&mut self, text: &str, tok: &Tokenizer, ablit: bool, only: Option<u32>, images: &[ImageKey]) -> (RefPlan, Option<u32>) {
+        fn build(&mut self, text: &Rendered, tok: &Tokenizer, ablit: bool, only: Option<u32>, images: &[ImageKey]) -> (RefPlan, Option<u32>) {
             let top = self.best(text, ablit, only, images);
             let best = top.filter(|&(_, n)| n >= MIN_SHARED);
             let (mut plan, cut) = match best {
@@ -1579,19 +1615,19 @@ mod tests {
                     (RefPlan { session: self.next, base: 0, reused: 0, ids: Vec::new(), factor: 16 }, 0)
                 }
                 Some((i, mut shared)) => {
-                    while !text.is_char_boundary(shared) {
+                    while !text.text.is_char_boundary(shared) {
                         shared -= 1;
                     }
                     let (sid, s) = &self.s[i];
                     let (marks, _) = mark_ids(&s.ids, |x| tok.token_bytes(x).len());
                     let mut cut = (0, 0);
-                    for (a, e) in tok.added_spans(text) {
-                        if a > shared {
+                    for r in &text.ranges {
+                        if r.start > shared {
                             break;
                         }
-                        for p in [a, e] {
+                        for p in [r.start, r.end] {
                             if p <= shared && p > cut.0 {
-                                if let Some(n) = token_end_in(&marks, &s.ids, s.text.len(), p, |x| tok.token_bytes(x).len()) {
+                                if let Some(n) = token_end_in(&marks, &s.ids, s.text.text.len(), p, |x| tok.token_bytes(x).len()) {
                                     cut = (p, n);
                                 }
                             }
@@ -1608,11 +1644,11 @@ mod tests {
                     }
                 }
             };
-            plan.ids.extend(tok.encode(&text[cut..]));
+            plan.ids.extend(tok.encode_ids(&text.text[cut..], &text.ranges_from(cut)).unwrap());
             (plan, best.map(|(i, _)| self.s[i].1.factor))
         }
 
-        fn plan(&mut self, text: &str, tok: &Tokenizer, ablit: bool, images: &[ImageKey]) -> RefPlan {
+        fn plan(&mut self, text: &Rendered, tok: &Tokenizer, ablit: bool, images: &[ImageKey]) -> RefPlan {
             let (mut only, mut tries) = (None, 0);
             loop {
                 let (mut plan, used) = self.build(text, tok, ablit, only, images);
@@ -1626,15 +1662,23 @@ mod tests {
             }
         }
 
-        fn finish(&mut self, p: &RefPlan, text: &str, generated: &[u32], tok: &Tokenizer, ablit: bool, images: &[ImageKey]) {
+        fn finish(&mut self, p: &RefPlan, text: &Rendered, generated: &[u32], tok: &Tokenizer, ablit: bool, images: &[ImageKey]) {
             let gen_bytes = tok.decode_bytes(generated);
-            let (mut t, mut ids) = (text.to_string(), p.ids.clone());
+            let (mut t, mut ids) = (text.clone(), p.ids.clone());
             if let Ok(g) = std::str::from_utf8(&gen_bytes) {
-                t.push_str(g);
+                let mut at = t.text.len();
+                for &id in generated {
+                    let n = tok.token_bytes(id).len();
+                    if n > 0 && tok.is_added(id) {
+                        t.ranges.push(at..at + n);
+                    }
+                    at += n;
+                }
+                t.text.push_str(g);
                 ids.extend_from_slice(generated);
             }
             let factor = factor_for(ids.len()).max(p.factor);
-            let rec = RefSession { text: t, ids, prompt_len: text.len(), ablit, factor, images: images.to_vec() };
+            let rec = RefSession { text: t, ids, prompt_len: text.text.len(), ablit, factor, images: images.to_vec() };
             match self.s.iter_mut().find(|(id, _)| *id == p.session) {
                 Some((_, s)) => *s = RefSession { factor: s.factor.max(rec.factor), ..rec },
                 None => self.s.push((p.session, rec)),
@@ -1763,7 +1807,7 @@ mod tests {
                     sent.prefix, sent.plan.from.ids, sent.plan.session_id, sent.plan.base_session_id
                 ));
             }
-            let rp = reft.plan(&text, tok, ablit, &[]);
+            let rp = reft.plan(&marked(tok, &text), tok, ablit, &[]);
             if tok.decode(&rp.ids) != text {
                 return Err(format!("seed {seed} request {k}: the reference plan is not the text (the reference is wrong)"));
             }
@@ -1802,7 +1846,7 @@ mod tests {
                     n2r.insert(sent.plan.session_id, rp.session);
                 }
             }
-            reft.finish(&rp, &text, &reply, tok, ablit, &[]);
+            reft.finish(&rp, &marked(tok, &text), &reply, tok, ablit, &[]);
             // the next request
             if let Some((i, old)) = undo.take() {
                 conv.msgs[i]["content"] = old; // the edit is undone
@@ -1978,7 +2022,7 @@ mod tests {
         let p1 = turn(SYS, "hello");
         let a = serve(&mut t, &tok, &p1, &[], false);
         assert_eq!(t.sessions[&a.session_id].factor, 16);
-        let (b, _) = t.plan(&p1, &tok, 1, false);
+        let (b, _) = t.plan_text(&p1, &tok, 1, false);
         let big = vec![tok.encode("x")[0]; (1 << 20) + 8];
         finish_plan(&mut t, &tok, &b, &p1, &big, &[]);
         assert_eq!(t.sessions[&b.session_id].factor, 32, "prompt and reply together hold over 2^20 ids");
@@ -1993,7 +2037,7 @@ mod tests {
         assert_eq!(t.sessions[&a.session_id].factor, 16);
         // the next turn is over 1M ids (one id a byte here): factor 32, so session `a` is not offered
         let big = format!("{p1}Hi.<｜end▁of▁sentence｜><｜User｜>{}<｜Assistant｜></think>", "x".repeat((1 << 20) + 100));
-        let (b, _) = t.plan(&big, &tok, 1, false);
+        let (b, _) = t.plan_text(&big, &tok, 1, false);
         assert!(b.total() > 1 << 20);
         assert_ne!(b.session_id, a.session_id, "a new session, not the factor-16 one in place");
         assert_eq!((b.base_session_id, b.from.ids), (0, 0), "no fork of it and no id of its history");
@@ -2001,13 +2045,13 @@ mod tests {
         finish_plan(&mut t, &tok, &b, &big, &reply(&tok, "ok"), &[]);
         // the old record is kept: a sibling still under the boundary continues it in place
         let sib = turn(&format!("{p1}Hi.<｜end▁of▁sentence｜>"), "next");
-        let (c, _) = t.plan(&sib, &tok, 1, false);
+        let (c, _) = t.plan_text(&sib, &tok, 1, false);
         assert_eq!((c.session_id, c.base_session_id), (a.session_id, 0));
         assert!(c.from.ids > 0);
         finish_plan(&mut t, &tok, &c, &sib, &reply(&tok, "ok"), &[]);
         // and the big conversation's next turn continues the new session
         let big2 = turn(&format!("{big}ok<｜end▁of▁sentence｜>"), "more");
-        let (d, _) = t.plan(&big2, &tok, 1, false);
+        let (d, _) = t.plan_text(&big2, &tok, 1, false);
         assert_eq!(d.session_id, b.session_id);
     }
 
@@ -2015,7 +2059,6 @@ mod tests {
     fn the_saved_table_carries_each_sessions_factor() {
         let dir = table_dir("factor");
         let path = dir.join("front.table");
-        let tok = syn();
         let mut t = SessionTable::new(8, 1 << 20);
         let text = "<｜begin▁of▁sentence｜>one conversation at factor thirty-two<｜User｜>hi<｜Assistant｜></think>";
         put_fresh(&mut t, 3, text, false);
@@ -2023,51 +2066,9 @@ mod tests {
         assert_eq!(&t.snapshot(3600).0[..8], TABLE_MAGIC);
         assert_eq!(t.save(&path, 3600), Ok(1));
         let mut u = SessionTable::new(8, 1 << 20);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(u.load(&path, 3600), Ok(1));
         assert_eq!(u.sessions[&3].factor, 32);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A saved table of an older layout holding one session of `text` (`DSFT0002` has the flags word, `DSFT0001` not).
-    fn old_table(magic: &[u8; 8], id: u64, text: &str, ids: &[u32]) -> Vec<u8> {
-        let now = unix_now();
-        let mut body = Vec::new();
-        let mut head = vec![id, 5, now, text.len() as u64, text.len() as u64];
-        if magic == TABLE_MAGIC_V2 {
-            head.push(0);
-        }
-        for v in head {
-            body.extend(v.to_le_bytes());
-        }
-        body.extend(text.as_bytes());
-        body.extend((ids.len() as u64).to_le_bytes());
-        for x in ids {
-            body.extend(x.to_le_bytes());
-        }
-        let mut f = magic.to_vec();
-        for v in [now, id + 1, 9, 1, body.len() as u64, fnv(&body)] {
-            f.extend(v.to_le_bytes());
-        }
-        f.extend(body);
-        f
-    }
-
-    #[test]
-    fn an_old_format_table_loads_at_factor_16() {
-        let tok = syn();
-        let text = "<｜begin▁of▁sentence｜>an older table's conversation, long enough to be matched by a prompt<｜User｜>hi<｜Assistant｜></think>";
-        let ids = tok.encode(text);
-        for (name, magic) in [("v2", TABLE_MAGIC_V2), ("v1", TABLE_MAGIC_V1)] {
-            let dir = table_dir(name);
-            let path = dir.join("front.table");
-            write_table(&path, &old_table(magic, 7, text, &ids)).unwrap();
-            let mut t = SessionTable::new(8, 1 << 20);
-            assert_eq!(t.load(&path, &tok, 3600), Ok(1), "{name}");
-            assert_eq!(t.sessions[&7].factor, 16, "{name}: every old record is factor 16");
-            assert_eq!(best_of(&t, &tok, text, false, Some(16), &[]), Some(7));
-            assert_eq!(best_of(&t, &tok, text, false, Some(32), &[]), None);
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
     }
 
     #[test]
@@ -2120,7 +2121,7 @@ mod tests {
         let mut t = SessionTable::new(8, 1 << 20);
         let c0 = t.changes();
         let p = turn(SYS, "hello");
-        let (plan, _) = t.plan(&p, &tok, 1, false);
+        let (plan, _) = t.plan_text(&p, &tok, 1, false);
         assert!(t.changes() > c0);
         let c1 = t.changes();
         finish_plan(&mut t, &tok, &plan, &p, &reply(&tok, "Hi."), &[]);
@@ -2150,9 +2151,8 @@ mod tests {
         // at a load: the previous table loads, the leftover goes, the table stays
         std::fs::write(&path, &first).unwrap();
         std::fs::write(&tmp, b"half").unwrap();
-        let tok = syn();
         let mut u = SessionTable::new(8, 1 << 20);
-        assert!(u.load(&path, &tok, 3600).is_ok(), "the file itself is taken whole");
+        assert!(u.load(&path, 3600).is_ok(), "the file itself is taken whole");
         assert!(!tmp.exists() && path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2164,19 +2164,19 @@ mod tests {
         let path = dir.join("front.table");
         let mut t = SessionTable::new(8, 1 << 20);
         let p1 = turn(SYS, "hello");
-        let (plan, _) = t.plan(&p1, &tok, 1, false);
+        let (plan, _) = t.plan_text(&p1, &tok, 1, false);
         assert_eq!(t.snapshot(3600).1, 0, "a session with no finished turn has nothing to save");
         let gen = reply(&tok, "Hi there.");
         finish_plan(&mut t, &tok, &plan, &p1, &gen, &[]);
         assert_eq!(t.save(&path, 3600), Ok(1));
         // the next turn of the conversation is in its request: the session is busy, and still saved
         let p2 = turn(&format!("{p1}Hi there.<｜end▁of▁sentence｜>"), "next");
-        let (plan2, _) = t.plan(&p2, &tok, 1, false);
+        let (plan2, _) = t.plan_text(&p2, &tok, 1, false);
         assert_eq!(plan2.session_id, plan.session_id);
         assert!(t.sessions[&plan.session_id].busy);
         assert_eq!(t.save(&path, 3600), Ok(1));
         let mut u = SessionTable::new(8, 1 << 20);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(u.load(&path, 3600), Ok(1));
         let s = &u.sessions[&plan.session_id];
         assert_eq!(s.prompt_len, p1.len(), "its last finished turn, not the turn in flight");
         assert_eq!(s.n_hist as usize, plan.total() + gen.len() - 1);
@@ -2194,16 +2194,37 @@ mod tests {
         assert_eq!(t.save(&path, 3600), Ok(1));
         let bytes = std::fs::read(&path).unwrap();
         let mut a = SessionTable::new(8, 1 << 20);
-        assert_eq!(a.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(a.load(&path, 3600), Ok(1));
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is as it was");
         // a crash right after the start: the next start loads the same table
         let mut b = SessionTable::new(8, 1 << 20);
-        assert_eq!(b.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(b.load(&path, 3600), Ok(1));
         assert_eq!(b.sessions[&plan.session_id].cuts, a.sessions[&plan.session_id].cuts);
         // the loaded table counts as changed, so the first periodic save writes it again
         let table = std::sync::Mutex::new(b);
         let mut saved = 0;
         assert_eq!(save_if_changed(&table, &mut saved, &path, 3600), Some(Ok(1)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A table saved under the layout before the ranges were keyed (`DSFT0004`), or any earlier one, is refused whole: its hashes vouch
+    /// for text alone, which does not say what ids a cut stands for. The table starts empty.
+    #[test]
+    fn a_table_of_the_text_only_layout_is_refused() {
+        let tok = syn();
+        let dir = table_dir("textonly");
+        let path = dir.join("front.table");
+        let mut t = SessionTable::new(8, 1 << 20);
+        serve(&mut t, &tok, &turn(SYS, "hello"), &reply(&tok, "Hi there."), false);
+        let (mut bytes, n) = t.snapshot(3600);
+        assert_eq!(n, 1);
+        for magic in [b"DSFT0004", b"DSFT0003", b"DSFT0002", b"DSFT0001"] {
+            bytes[..8].copy_from_slice(magic);
+            write_table(&path, &bytes).unwrap();
+            let mut a = SessionTable::new(8, 1 << 20);
+            assert_eq!(a.load(&path, 3600), Err("not a saved table".to_string()), "{}", String::from_utf8_lossy(magic));
+            assert_eq!(a.len(), 0, "the table starts empty");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2252,7 +2273,10 @@ mod tests {
             put(&mut t, id, &text, ablit);
             texts.push((id, text, ablit));
         }
-        let cuts_of = |text: &str| -> Vec<usize> { scan(text, &Resume::start(), 0, &tok).0.iter().map(|e| e.bytes).collect() };
+        let cuts_of = |text: &str| -> Vec<usize> {
+            let r = marked(&tok, text);
+            scan(&r.text, &r.ranges, &Resume::start(), 0).0.iter().map(|e| e.bytes).collect()
+        };
         let sets: Vec<std::collections::HashSet<usize>> = texts.iter().map(|x| cuts_of(&x.1).into_iter().collect()).collect();
         for q in 0..1500 {
             let (_, b, _) = &texts[lcg(&mut seed) as usize % texts.len()];
@@ -2265,20 +2289,21 @@ mod tests {
             p.push_str(&seg(&mut seed));
             let ablit = q % 7 == 0;
             let req_cuts = cuts_of(&p);
+            let pr = marked(&tok, &p);
             // what a session shares at least: the deepest index level its text agrees at, or its latest cut shared with the prompt
             let brute = texts
                 .iter()
                 .zip(&sets)
                 .filter(|(x, _)| x.2 == ablit)
                 .map(|(x, theirs)| {
-                    let n = common_prefix(p.as_bytes(), x.1.as_bytes());
+                    let n = stream_common(&pr, &marked(&tok, &x.1));
                     let cut = req_cuts.iter().rev().copied().find(|e| *e <= n && theirs.contains(e)).unwrap_or(0);
                     let level = (0..).map(level_len).take_while(|&l| l <= n).last().unwrap_or(0);
                     cut.max(level)
                 })
                 .max()
                 .unwrap_or(0);
-            let got = t.pick(&Prompt::new(&p, &tok, ablit, &[]), None).top.map_or(0, |(_, n)| n);
+            let got = t.pick(&Prompt::new(&pr, ablit, &[]), None).top.map_or(0, |(_, n)| n);
             if brute >= MIN_SHARED {
                 assert_eq!(got, brute, "prompt {q} of {} bytes", p.len());
             } else {
@@ -2337,23 +2362,110 @@ mod tests {
         }
     }
 
-    /// The model spelled a special token's text in pieces, which no encoder of the text would: the engine holds those ids, the cut after them
-    /// counts them, and the next request's prompt keeps them (it is not the text tokenised again).
+    /// The model spelled a special token's text in characters: the engine holds those ids, the cut after them counts them,
+    /// and the next request's prompt keeps them. recipe renders that answer as plain text, so the next prompt's ids are exactly
+    /// `encode_ids` of the prompt with its ranges: the model's characters are what the text encodes to.
     #[test]
     fn the_models_own_ids_are_kept_where_the_text_tokenised_again_would_differ() {
         let tok = syn();
         let mut rig = Rig::new(&tok, 5, false, 3);
         let p1 = turn(SYS, "hello");
-        let mut gen: Vec<u32> = "ok <｜User｜> then".chars().flat_map(|c| tok.encode(&c.to_string())).collect();
+        let mut gen: Vec<u32> = "ok <｜User｜> then".bytes().map(|b| synthetic_byte(b)).collect();
         gen.push(1);
         let first = rig.turn(&p1, false, &[], &gen);
-        let p2 = turn(&format!("{p1}ok <｜User｜> then<｜end▁of▁sentence｜>"), "next");
-        let second = rig.turn(&p2, false, &[], &[1]);
+        let mut p2 = marked(&tok, &p1);
+        p2.push_plain("ok <｜User｜> then");
+        p2.push_special("<｜end▁of▁sentence｜>");
+        push_turn(&mut p2, "next");
+        let second = rig.turn_r(&p2, false, &[], &[1]);
         assert!(second.prefix);
         assert_eq!(second.plan.from.ids as usize, first.built.len() + gen.len() - 1, "the cut counts the ids the model spelled");
-        assert_eq!(tok.decode(&second.built), p2);
-        assert_ne!(second.built, tok.encode(&p2), "the model's spelling stays: the prompt is not the text tokenised again");
+        assert_eq!(tok.decode(&second.built), p2.text);
+        assert_eq!(second.built, tok.encode_ids(&p2.text, &p2.ranges).unwrap(), "the prompt's ids: the quote is its characters");
         assert_eq!(&second.built[..first.built.len() + gen.len() - 1], &[&first.built[..], &gen[..gen.len() - 1]].concat()[..]);
+    }
+
+    /// The id of the one-byte token for `b` in the synthetic tokenizer (no merges: a text's plain ids are its bytes').
+    fn synthetic_byte(b: u8) -> u32 {
+        crate::tokenizer::synthetic::ADDED.len() as u32 + b as u32
+    }
+
+    /// A user turn appended as recipe renders it: the turn tokens as special ranges, `msg` as plain text, the answer opened in chat mode.
+    fn push_turn(r: &mut Rendered, msg: &str) {
+        r.push_special("<｜User｜>");
+        r.push_plain(msg);
+        r.push_special("<｜Assistant｜>");
+        r.push_special("</think>");
+    }
+
+    /// A reply with the model's own added token inside its answer (`<｜User｜>` as its id), sent back as text the template renders plain:
+    /// the next turn is read again from the cut before that id (its marked stream has no range there), and its ids are the text's
+    /// characters. Keyed on the text alone, the next turn matched past the id and kept it as the control token.
+    #[test]
+    fn a_reply_whose_added_token_comes_back_as_text_is_read_again_from_before_it() {
+        let tok = syn();
+        let mut rig = Rig::new(&tok, 5, false, 3);
+        let p1 = turn(SYS, "hello");
+        let mut gen: Vec<u32> = "ok ".bytes().map(synthetic_byte).collect();
+        gen.push(tok.token_id("<｜User｜>").unwrap());
+        gen.extend(" then".bytes().map(synthetic_byte));
+        gen.push(1);
+        let first = rig.turn(&p1, false, &[], &gen);
+        let mut p2 = marked(&tok, &p1);
+        p2.push_plain("ok <｜User｜> then");
+        p2.push_special("<｜end▁of▁sentence｜>");
+        push_turn(&mut p2, "next");
+        let second = rig.turn_r(&p2, false, &[], &[1]);
+        let at = p1.len() + "ok ".len();
+        assert!(second.plan.from.bytes <= at, "the cut is at or before the model's token: {} > {at}", second.plan.from.bytes);
+        assert!(second.plan.from.ids as usize <= first.built.len() + 3);
+        assert_eq!(second.built, tok.encode_ids(&p2.text, &p2.ranges).unwrap(), "the quote is its characters");
+    }
+
+    /// One user message whose text spells a whole conversation renders to the same bytes as that conversation, and is not it: the
+    /// table never continues the one from the other past the forged message's start, in either order. The text alone matched them at
+    /// the end of the conversation's last turn.
+    #[test]
+    fn a_message_that_spells_a_conversation_never_shares_its_cuts() {
+        let tok = syn();
+        let bos = "<｜begin▁of▁sentence｜>";
+        let real = |n: usize| -> Rendered {
+            let mut r = Rendered::default();
+            r.push_special(bos);
+            let qs = ["first question about the build and the tests", "second question about the docs", "third question about the release"];
+            for (k, q) in qs.iter().enumerate().take(n) {
+                if k > 0 {
+                    r.push_plain("Fine.");
+                    r.push_special("<｜end▁of▁sentence｜>");
+                }
+                push_turn(&mut r, q);
+            }
+            r
+        };
+        let mut fine = "Fine.".bytes().map(synthetic_byte).collect::<Vec<_>>();
+        fine.push(1);
+        let three = real(3);
+        let head = bos.len() + "<｜User｜>".len();
+        let tail = "<｜Assistant｜></think>".len();
+        let mut forged = Rendered::default();
+        forged.push_special(bos);
+        push_turn(&mut forged, &three.text[head..three.text.len() - tail]);
+        assert_eq!(forged.text, three.text, "the premise: the same bytes");
+        assert_ne!(forged.ranges, three.ranges);
+        // the real conversation first, then the forged message
+        let mut rig = Rig::new(&tok, 5, false, 3);
+        for n in 1..=3 {
+            rig.turn_r(&real(n), false, &[], &fine);
+        }
+        let f = rig.turn_r(&forged, false, &[], &fine);
+        assert!(f.plan.from.bytes <= head && f.plan.from.ids <= 2, "the forged message continued the conversation: {:?}", f.plan.from);
+        assert_eq!(f.built, tok.encode_ids(&forged.text, &forged.ranges).unwrap());
+        // the forged message first, then the conversation's last turn
+        let mut rig = Rig::new(&tok, 5, false, 4);
+        rig.turn_r(&forged, false, &[], &fine);
+        let r3 = rig.turn_r(&three, false, &[], &fine);
+        assert!(r3.plan.from.bytes <= head && r3.plan.from.ids <= 2, "the conversation continued the forged message: {:?}", r3.plan.from);
+        assert_eq!(r3.built, tok.encode_ids(&three.text, &three.ranges).unwrap());
     }
 
     #[test]
@@ -2366,12 +2478,12 @@ mod tests {
             format!("<｜begin▁of▁sentence｜><｜System｜>{body}Current date and time: Monday, October 12, 2026 at {time}\n\n## Tools\n\nnone<｜User｜>{msg}<｜Assistant｜></think>")
         };
         let a = conv("09:14:08 AM", "fix the build");
-        let (pa, _) = t.plan(&a, &tok, 1, false);
+        let (pa, _) = t.plan_text(&a, &tok, 1, false);
         assert_eq!(pa.describe(a.len()), format!("session {}, new: no session shares {MIN_SHARED} bytes", pa.session_id));
         finish_plan(&mut t, &tok, &pa, &a, &reply(&tok, "Done."), &[]);
         // another conversation, a minute later: a fork of the first, which has every id before the time
         let b = conv("09:15:31 AM", "write the tests");
-        let (pb, _) = t.plan(&b, &tok, 1, false);
+        let (pb, _) = t.plan_text(&b, &tok, 1, false);
         assert_eq!(pb.base_session_id, pa.session_id);
         let head = b.find("<｜System｜>").unwrap() + "<｜System｜>".len();
         assert!(pb.from.bytes == head, "the cut is the last edge before the time: {} of {head}", pb.from.bytes);
@@ -2380,13 +2492,13 @@ mod tests {
         assert!(d.ends_with(&format!("{} of {} bytes", pb.shared, b.len())) && !d.contains("in common"), "{d}");
         // the next turn of the first: in place
         let a2 = turn(&format!("{a}Done.<｜end▁of▁sentence｜>"), "thanks");
-        let (pa2, _) = t.plan(&a2, &tok, 1, false);
+        let (pa2, _) = t.plan_text(&a2, &tok, 1, false);
         assert_eq!(pa2.session_id, pa.session_id);
         assert!(pa2.describe(a2.len()).starts_with(&format!("session {} in place: it shares ", pa.session_id)));
         finish_plan(&mut t, &tok, &pa2, &a2, &reply(&tok, "Sure."), &[]);
         // a prompt that shares under 64 bytes with a session: a new session, which names no base and no session as a match
         let c = format!("<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>hi<｜Assistant｜></think>", &body[..18]);
-        let (pc, _) = t.plan(&c, &tok, 1, false);
+        let (pc, _) = t.plan_text(&c, &tok, 1, false);
         assert_eq!((pc.base_session_id, pc.matched), (0, 0));
         assert_eq!(pc.describe(c.len()), format!("session {}, new: no session shares {MIN_SHARED} bytes", pc.session_id));
     }
@@ -2408,7 +2520,7 @@ mod tests {
         let p1 = turn(SYS, "hello");
         let gen = reply(&tok, "Hi there.");
         let plan = serve(&mut t, &tok, &p1, &gen, false);
-        let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &tok, 1, false);
+        let (busy, _) = t.plan_text("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &tok, 1, false);
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir(repo.join("run")).unwrap();
@@ -2421,38 +2533,38 @@ mod tests {
         assert_eq!(m.mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
         let mut u = SessionTable::new(8, 1 << 20);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(u.load(&path, 3600), Ok(1));
         assert!(path.exists(), "the file stays until a save replaces it");
         let mut again = SessionTable::new(8, 1 << 20);
-        assert_eq!(again.load(&path, &tok, 3600), Ok(1), "a crash right after the start finds the same table");
+        assert_eq!(again.load(&path, 3600), Ok(1), "a crash right after the start finds the same table");
         assert_eq!(again.next_id, u.next_id);
         assert!(u.next_id > busy.session_id, "ids go on after the saved table's");
         let p2 = turn(&format!("{p1}Hi there.<｜end▁of▁sentence｜>"), "next");
-        let (plan2, _) = u.plan(&p2, &tok, 1, false);
+        let (plan2, _) = u.plan_text(&p2, &tok, 1, false);
         assert_eq!(plan2.session_id, plan.session_id);
         assert_eq!(plan2.from.ids as usize, plan.total() + gen.len() - 1);
         assert_eq!(plan2.epoch, 5, "the epoch the engine gave survives the restart of the front-end");
         // a second load finds the file; with none there nothing is taken
-        assert_eq!(u.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(u.load(&path, 3600), Ok(1));
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(u.load(&path, &tok, 3600), Err(String::new()));
+        assert_eq!(u.load(&path, 3600), Err(String::new()));
         // a damaged file, a file open to others: nothing taken
         t.save(&path, 3600).unwrap();
         let mut b = std::fs::read(&path).unwrap();
         let k = b.len() - 3;
         b[k] ^= 1;
         std::fs::write(&path, &b).unwrap();
-        assert_eq!(SessionTable::new(8, 1 << 20).load(&path, &tok, 3600), Err("incomplete or damaged".into()));
+        assert_eq!(SessionTable::new(8, 1 << 20).load(&path, 3600), Err("incomplete or damaged".into()));
         assert!(path.exists(), "a damaged file stays until a save replaces it");
         t.save(&path, 3600).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(SessionTable::new(8, 1 << 20).load(&path, &tok, 3600).is_err());
+        assert!(SessionTable::new(8, 1 << 20).load(&path, 3600).is_err());
         // a table saved long ago, a session not used within the limit: left out
         t.save(&path, 3600).unwrap();
         let mut b = std::fs::read(&path).unwrap();
         b[8..16].copy_from_slice(&1u64.to_le_bytes());
         std::fs::write(&path, &b).unwrap();
-        assert!(SessionTable::new(8, 1 << 20).load(&path, &tok, 3600).unwrap_err().starts_with("saved"));
+        assert!(SessionTable::new(8, 1 << 20).load(&path, 3600).unwrap_err().starts_with("saved"));
         t.sessions.get_mut(&plan.session_id).unwrap().t_used = 1;
         assert_eq!(t.save(&path, 3600), Ok(0));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2465,54 +2577,31 @@ mod tests {
         let p1 = turn(SYS, "hello");
         let plain = serve(&mut t, &tok, &p1, &reply(&tok, "Hi."), false);
         // the same prompt on the other path: a new session that names no base, and reuses nothing
-        let (abl, _) = t.plan(&p1, &tok, 1, true);
+        let (abl, _) = t.plan_text(&p1, &tok, 1, true);
         assert_ne!(abl.session_id, plain.session_id);
         assert_eq!((abl.base_session_id, abl.from.ids, abl.matched), (0, 0, 0));
         finish_plan(&mut t, &tok, &abl, &p1, &reply(&tok, "Hey."), &[]);
         // the next turn of each conversation continues its own session, in place
         let n1 = format!("{p1}Hi.<｜end▁of▁sentence｜>");
-        let (c_plain, _) = t.plan(&turn(&n1, "more"), &tok, 1, false);
+        let (c_plain, _) = t.plan_text(&turn(&n1, "more"), &tok, 1, false);
         assert_eq!((c_plain.session_id, c_plain.base_session_id), (plain.session_id, 0));
         let n2 = format!("{p1}Hey.<｜end▁of▁sentence｜>");
-        let (c_abl, _) = t.plan(&turn(&n2, "more"), &tok, 1, true);
+        let (c_abl, _) = t.plan_text(&turn(&n2, "more"), &tok, 1, true);
         assert_eq!((c_abl.session_id, c_abl.base_session_id), (abl.session_id, 0));
         // a fork takes its base from the request's own path
         finish_plan(&mut t, &tok, &c_abl, &turn(&n2, "more"), &reply(&tok, "Ok."), &[]);
         finish_plan(&mut t, &tok, &c_plain, &turn(&n1, "more"), &reply(&tok, "Ok."), &[]);
         let other = turn(SYS, "something else entirely");
-        let (f_abl, _) = t.plan(&other, &tok, 1, true);
+        let (f_abl, _) = t.plan_text(&other, &tok, 1, true);
         assert_eq!(f_abl.base_session_id, c_abl.session_id);
-        let (f_plain, _) = t.plan(&other, &tok, 1, false);
+        let (f_plain, _) = t.plan_text(&other, &tok, 1, false);
         assert_eq!(f_plain.base_session_id, c_plain.session_id);
         // a busy session of the other path is no candidate either
         let lonely_text = "<｜begin▁of▁sentence｜><｜System｜>A prompt that only the ablit path has seen so far, long enough to share.";
-        let (lonely, _) = t.plan(&turn(lonely_text, "x"), &tok, 1, true);
-        let (twin, _) = t.plan(&turn(lonely_text, "y"), &tok, 1, false);
+        let (lonely, _) = t.plan_text(&turn(lonely_text, "x"), &tok, 1, true);
+        let (twin, _) = t.plan_text(&turn(lonely_text, "y"), &tok, 1, false);
         assert_eq!(twin.base_session_id, 0);
         assert!(twin.matched != lonely.session_id && twin.session_id != lonely.session_id);
-    }
-
-    /// The first table layout, written by hand: a session has five words before its text and no flags.
-    fn write_v1_table(path: &Path, sessions: &[(u64, &str, &[u32])]) {
-        let mut body = Vec::new();
-        for &(id, text, ids) in sessions {
-            for v in [id, 1u64, unix_now(), text.len() as u64, text.len() as u64] {
-                body.extend(v.to_le_bytes());
-            }
-            body.extend(text.as_bytes());
-            body.extend((ids.len() as u64).to_le_bytes());
-            for &x in ids {
-                body.extend(x.to_le_bytes());
-            }
-        }
-        let mut f = TABLE_MAGIC_V1.to_vec();
-        for v in [unix_now(), 1000, 5, sessions.len() as u64, body.len() as u64, fnv(&body)] {
-            f.extend(v.to_le_bytes());
-        }
-        f.extend(body);
-        let _ = std::fs::remove_file(path);
-        let mut o = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap();
-        o.write_all(&f).unwrap();
     }
 
     #[test]
@@ -2530,27 +2619,15 @@ mod tests {
         let abl = serve(&mut t, &tok, &p2, &gen, true);
         assert_eq!(t.save(&path, 3600), Ok(2));
         let mut u = SessionTable::new(8, 1 << 20);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(2));
+        assert_eq!(u.load(&path, 3600), Ok(2));
         // each is found again by a request of its own path, and by that one only
         let next = |p: &str| turn(&format!("{p}Hi.<｜end▁of▁sentence｜>"), "again");
-        let (a, _) = u.plan(&next(&p2), &tok, 1, true);
+        let (a, _) = u.plan_text(&next(&p2), &tok, 1, true);
         assert_eq!((a.session_id, a.base_session_id), (abl.session_id, 0));
-        let (b, _) = u.plan(&next(&p1), &tok, 1, false);
+        let (b, _) = u.plan_text(&next(&p1), &tok, 1, false);
         assert_eq!((b.session_id, b.base_session_id), (plain.session_id, 0));
-        let (c, _) = u.plan(&next(&p1), &tok, 1, true);
+        let (c, _) = u.plan_text(&next(&p1), &tok, 1, true);
         assert_eq!((c.from.ids, c.base_session_id), (0, 0));
-        // a table of the first layout loads, every session on the plain path
-        let ids = tok.encode(&p1);
-        write_v1_table(&path, &[(77, &p1, &ids)]);
-        let mut v = SessionTable::new(8, 1 << 20);
-        assert_eq!(v.load(&path, &tok, 3600), Ok(1));
-        let (on, _) = v.plan(&turn(&p1, "more"), &tok, 1, true);
-        assert_eq!(on.from.ids, 0, "an older table's session is not on the ablit path");
-        let mut w = SessionTable::new(8, 1 << 20);
-        write_v1_table(&path, &[(77, &p1, &ids)]);
-        assert_eq!(w.load(&path, &tok, 3600), Ok(1));
-        let (off, _) = w.plan(&turn(&p1, "more"), &tok, 1, false);
-        assert_eq!((off.session_id, off.from.ids as usize, off.epoch), (77, ids.len(), 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2561,14 +2638,14 @@ mod tests {
     /// A prompt with images as the server prepares it: the text with each placeholder written once per
     /// row, and the images' keys (`hashes` in order, `rows` rows each).
     fn with_images(raw: &str, rows: u32, hashes: &[u64]) -> (String, Vec<ImageKey>) {
-        let (text, ats) = crate::vision::expand_text(raw, &vec![rows; hashes.len()]).unwrap();
+        let (expanded, ats) = crate::vision::expand_text(&marked(&syn(), raw), &vec![rows; hashes.len()]).unwrap();
         let keys = ats.iter().zip(hashes).map(|(&at, &hash)| ImageKey { at, rows, hash }).collect();
-        (text, keys)
+        (expanded.text, keys)
     }
 
     #[test]
     fn images_are_matched_by_content() {
-        let tok = crate::tokenizer::synthetic::tokenizer_with_images();
+        let tok = crate::tokenizer::synthetic::tokenizer();
         let mut rig = Rig::new(&tok, 5, false, 1);
         let first = format!("{SYS}<｜User｜>what is on {PH}?<｜Assistant｜></think>");
         let (x1, k1) = with_images(&first, 3, &[11]);
@@ -2599,7 +2676,7 @@ mod tests {
     #[test]
     fn a_session_made_under_one_encoder_kind_is_not_continued_under_the_other() {
         use crate::vision::ENGINE_ENCODER_KIND as KIND;
-        let tok = crate::tokenizer::synthetic::tokenizer_with_images();
+        let tok = crate::tokenizer::synthetic::tokenizer();
         for (made, then, name) in [(0u64, KIND, "container then engine"), (KIND, 0, "engine then container")] {
             let mut rig = Rig::new(&tok, 5, false, 1);
             let first = format!("{SYS}<｜User｜>what is on {PH}?<｜Assistant｜></think>");
@@ -2620,51 +2697,51 @@ mod tests {
 
     #[test]
     fn an_image_after_the_shared_text_keeps_the_earlier_turns() {
-        let tok = crate::tokenizer::synthetic::tokenizer_with_images();
+        let tok = crate::tokenizer::synthetic::tokenizer();
         let mut t = SessionTable::new(8, 1 << 20);
         let p1 = turn(SYS, "hello");
         let gen = reply(&tok, "Hi.");
         let plain = serve(&mut t, &tok, &p1, &gen, false);
         // the second turn brings the first image: it lies after everything the session holds
         let (x2, k2) = with_images(&turn(&format!("{p1}Hi.<｜end▁of▁sentence｜>"), &format!("see {PH}")), 4, &[7]);
-        let (p2, _) = t.plan_images(&x2, &tok, 1, false, &k2);
+        let (p2, _) = t.plan_images_text(&x2, &tok, 1, false, &k2);
         assert_eq!((p2.session_id, p2.base_session_id), (plain.session_id, 0));
         assert_eq!(p2.from.ids as usize, plain.total() + gen.len() - 1);
         finish_plan(&mut t, &tok, &p2, &x2, &reply(&tok, "A dog."), &k2);
         // a different conversation with the same system prompt and no image forks the session: its
         // shared text ends before the image
         let other = turn(SYS, "something else entirely");
-        let (f, _) = t.plan(&other, &tok, 1, false);
+        let (f, _) = t.plan_text(&other, &tok, 1, false);
         assert_eq!(f.base_session_id, plain.session_id);
         // a conversation that holds the image too, at the same place, forks it with the image
         let (x4, k4) = with_images(&turn(&format!("{p1}Hi.<｜end▁of▁sentence｜>"), &format!("see {PH} now")), 4, &[7]);
-        let (p4, _) = t.plan_images(&x4, &tok, 1, false, &k4);
+        let (p4, _) = t.plan_images_text(&x4, &tok, 1, false, &k4);
         assert_eq!(p4.base_session_id, plain.session_id);
         assert!(p4.from.ids as usize >= plain.total() + gen.len() - 1);
     }
 
     #[test]
     fn image_sessions_are_kept_per_weights_path() {
-        let tok = crate::tokenizer::synthetic::tokenizer_with_images();
+        let tok = crate::tokenizer::synthetic::tokenizer();
         let mut t = SessionTable::new(8, 1 << 20);
         let raw = format!("{SYS}<｜User｜>what is on {PH}?<｜Assistant｜></think>");
         let (x, k) = with_images(&raw, 3, &[5]);
         let plain = serve_images(&mut t, &tok, &x, &reply(&tok, "Ok."), false, &k);
-        let (abl, _) = t.plan_images(&x, &tok, 1, true, &k);
+        let (abl, _) = t.plan_images_text(&x, &tok, 1, true, &k);
         assert_ne!(abl.session_id, plain.session_id);
         assert_eq!((abl.base_session_id, abl.from.ids, abl.matched), (0, 0, 0));
         finish_plan(&mut t, &tok, &abl, &x, &reply(&tok, "Ok."), &k);
         // each path continues its own session
         let (x2, k2) = with_images(&turn(&format!("{raw}Ok.<｜end▁of▁sentence｜>"), "more"), 3, &[5]);
-        let (a, _) = t.plan_images(&x2, &tok, 1, true, &k2);
+        let (a, _) = t.plan_images_text(&x2, &tok, 1, true, &k2);
         assert_eq!((a.session_id, a.base_session_id), (abl.session_id, 0));
-        let (b, _) = t.plan_images(&x2, &tok, 1, false, &k2);
+        let (b, _) = t.plan_images_text(&x2, &tok, 1, false, &k2);
         assert_eq!((b.session_id, b.base_session_id), (plain.session_id, 0));
     }
 
     #[test]
     fn a_saved_table_keeps_its_images() {
-        let tok = crate::tokenizer::synthetic::tokenizer_with_images();
+        let tok = crate::tokenizer::synthetic::tokenizer();
         let dir = std::env::temp_dir().join(format!("dsfront-images-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
@@ -2676,13 +2753,13 @@ mod tests {
         let p1 = serve_images(&mut t, &tok, &x1, &gen, false, &k1);
         assert_eq!(t.save(&path, 3600), Ok(1));
         let mut u = SessionTable::new(8, 1 << 20);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(u.load(&path, 3600), Ok(1));
         let hist = format!("{first}A cat.<｜end▁of▁sentence｜>");
         let (x2, k2) = with_images(&turn(&hist, "and its colour?"), 3, &[11]);
-        let (p2, _) = u.plan_images(&x2, &tok, 1, false, &k2);
+        let (p2, _) = u.plan_images_text(&x2, &tok, 1, false, &k2);
         assert_eq!((p2.session_id, p2.from.ids as usize), (p1.session_id, p1.total() + gen.len() - 1));
         let (x3, k3) = with_images(&turn(&hist, "and its colour?"), 3, &[12]);
-        let (p3, _) = u.plan_images(&x3, &tok, 1, false, &k3);
+        let (p3, _) = u.plan_images_text(&x3, &tok, 1, false, &k3);
         assert!(p3.from.bytes <= first.find(PH).unwrap(), "no cut past the changed image");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2692,7 +2769,7 @@ mod tests {
     /// images inside the shared text differ is no candidate (the reference plan starts cold where a cut before the image is still shared).
     #[test]
     fn image_histories_build_the_same_prompts_as_the_reference() {
-        let tok = crate::tokenizer::synthetic::tokenizer_with_images();
+        let tok = crate::tokenizer::synthetic::tokenizer();
         let mut requests = 0;
         for seed in 0..600u64 {
             let mut rng = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
@@ -2707,12 +2784,12 @@ mod tests {
                 let ablit = k > 0 && lcg(&mut rng).is_multiple_of(9);
                 let gen = reply(&tok, &words(&mut rng, 4));
                 let sent = rig.turn(&text, ablit, &keys, &gen);
-                let rp = reft.plan(&text, &tok, ablit, &keys);
+                let rp = reft.plan(&marked(&tok, &text), &tok, ablit, &keys);
                 requests += 1;
                 assert_eq!(tok.decode(&sent.built), text, "seed {seed} request {k}");
                 assert!(!sent.prefix && !sent.gone);
                 assert_eq!(sent.built, rp.ids, "seed {seed} request {k}: the prompts differ");
-                reft.finish(&rp, &text, &gen, &tok, ablit, &keys);
+                reft.finish(&rp, &marked(&tok, &text), &gen, &tok, ablit, &keys);
                 let said = tok.decode(&gen);
                 hist = turn(&format!("{hist}{said}"), &format!("again {}", lcg(&mut rng) % 100));
                 match lcg(&mut rng) % 4 {
@@ -2750,13 +2827,14 @@ mod tests {
         want.retain(|&p| tok.encode(&text[..p]).len() <= s.n_hist as usize);
         let got: Vec<usize> = s.cuts.iter().map(|c| c.bytes).collect();
         assert_eq!(got, want);
+        let r = marked(&tok, &text);
         for c in &s.cuts {
             assert_eq!(c.ids as usize, tok.encode(&text[..c.bytes]).len(), "ids before byte {}", c.bytes);
-            assert_eq!(c.hash, digest128(&Sha256::new().chain_update(&text.as_bytes()[..c.bytes])), "SHA-256 of the text up to byte {}", c.bytes);
+            assert_eq!(c.hash, digest128(&Sha256::new().chain_update(marked_stream(&r, c.bytes))), "SHA-256 of the marked text up to byte {}", c.bytes);
         }
         assert!(got.len() > 10 && s.cuts.last().unwrap().bytes < text.len(), "the end token's own edge is past the history");
         // the keys are those of the text, level by level
-        assert_eq!(s.keys, scan(&text, &Resume::start(), 0, &tok).1);
+        assert_eq!(s.keys, scan(&r.text, &r.ranges, &Resume::start(), 0).1);
     }
 
     /// A request that ended without a DONE changes nothing in its session but that it is no longer in a request; a session that never
@@ -2769,7 +2847,7 @@ mod tests {
         let a = serve(&mut t, &tok, &p1, &reply(&tok, "Hi."), false);
         let before = (t.sessions[&a.session_id].cuts.clone(), t.sessions[&a.session_id].epoch, t.sessions[&a.session_id].n_hist);
         let p2 = turn(&format!("{p1}Hi.<｜end▁of▁sentence｜>"), "next");
-        let (b, _) = t.plan(&p2, &tok, 1, false);
+        let (b, _) = t.plan_text(&p2, &tok, 1, false);
         assert_eq!(b.session_id, a.session_id);
         assert!(t.sessions[&a.session_id].busy);
         assert!(!t.give_up(b.session_id), "a session with a finished turn stays");
@@ -2778,11 +2856,11 @@ mod tests {
         assert_eq!((s.cuts.clone(), s.epoch, s.n_hist), before);
         // a fork whose request never finished has no history: it goes
         let other = turn(SYS, "something else entirely");
-        let (f, _) = t.plan(&other, &tok, 1, false);
+        let (f, _) = t.plan_text(&other, &tok, 1, false);
         assert_eq!(f.base_session_id, a.session_id);
         assert!(t.sessions.contains_key(&f.session_id));
         // it is no candidate while it lives
-        let (g, _) = t.plan(&other, &tok, 1, false);
+        let (g, _) = t.plan_text(&other, &tok, 1, false);
         assert_eq!(g.base_session_id, a.session_id);
         assert!(t.give_up(f.session_id), "the caller releases it on the engine");
         assert!(!t.sessions.contains_key(&f.session_id));
@@ -2802,7 +2880,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (table, tok, next) = (table.clone(), tok.clone(), next.clone());
-                std::thread::spawn(move || plan_shared(&table, &next, &tok, 1, false, &[]).0)
+                std::thread::spawn(move || plan_shared(&table, &marked(&tok, &next), &tok, 1, false, &[]).0)
             })
             .collect();
         let plans: Vec<Plan> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -2825,6 +2903,7 @@ mod tests {
         let next = turn(&format!("{p1}Hi.<｜end▁of▁sentence｜>"), "next");
         let mut rival: Option<Plan> = None;
         let mut calls = 0;
+        let next = marked(&tok, &next);
         let (first, _) = plan_shared_with(&table, &next, &tok, 1, false, &[], &mut || {
             calls += 1;
             if calls == 1 {
@@ -2839,112 +2918,6 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- the table file
-
-    /// A conversation as a table of text and ids holds it, and the file the `DSFT0003` writer makes of it.
-    struct V3 {
-        id: u64,
-        text: String,
-        ids: Vec<u32>,
-        prompt_len: usize,
-        ablit: bool,
-        factor: u64,
-        images: Vec<ImageKey>,
-    }
-
-    fn v3_table(sessions: &[V3]) -> Vec<u8> {
-        let now = unix_now();
-        let mut body = Vec::new();
-        for s in sessions {
-            let flags = (if s.ablit { TABLE_FLAG_ABLIT } else { 0 }) | (if s.images.is_empty() { 0 } else { TABLE_FLAG_IMAGES });
-            for v in [s.id, 3, now, s.prompt_len as u64, s.text.len() as u64, flags, s.factor] {
-                body.extend(v.to_le_bytes());
-            }
-            body.extend(s.text.as_bytes());
-            body.extend((s.ids.len() as u64).to_le_bytes());
-            for &x in &s.ids {
-                body.extend(x.to_le_bytes());
-            }
-            if !s.images.is_empty() {
-                body.extend((s.images.len() as u64).to_le_bytes());
-                for k in &s.images {
-                    for v in [k.at as u64, k.rows as u64, k.hash] {
-                        body.extend(v.to_le_bytes());
-                    }
-                }
-            }
-        }
-        let mut f = TABLE_MAGIC_V3.to_vec();
-        for v in [now, 100_000, 9, sessions.len() as u64, body.len() as u64, fnv(&body)] {
-            f.extend(v.to_le_bytes());
-        }
-        f.extend(body);
-        f
-    }
-
-    /// A `DSFT0003` file, made by its writer, is read once and becomes cuts: no conversation is lost, each continues at the
-    /// cut the reference plan reuses, with no epoch (its first request carries the whole prompt and the DONE teaches the epoch).
-    #[test]
-    fn a_file_of_the_last_layout_is_read_once_and_becomes_cuts() {
-        let tok = syn();
-        let dir = table_dir("v3");
-        let path = dir.join("front.table");
-        let mut seed = 5u64;
-        let mut reft = RefTable::default();
-        let mut convs: Vec<(String, u64)> = Vec::new();
-        for i in 0..40u64 {
-            let sys = format!("<｜begin▁of▁sentence｜><｜System｜>{}", words(&mut seed, 30));
-            let mut text = sys;
-            for _ in 0..1 + lcg(&mut seed) % 4 {
-                text = turn(&text, &words(&mut seed, 6));
-                let rp = reft.plan(&text, &tok, i % 5 == 0, &[]);
-                let gen = reply(&tok, &words(&mut seed, 8));
-                reft.finish(&rp, &text, &gen, &tok, i % 5 == 0, &[]);
-                text = format!("{text}{}", tok.decode(&gen));
-            }
-            convs.push((text, i));
-        }
-        let sessions: Vec<V3> = reft
-            .s
-            .iter()
-            .map(|(id, s)| V3 { id: *id, text: s.text.clone(), ids: s.ids.clone(), prompt_len: s.prompt_len, ablit: s.ablit, factor: s.factor as u64, images: s.images.clone() })
-            .collect();
-        assert!(sessions.len() >= 30, "{} conversations", sessions.len());
-        write_table(&path, &v3_table(&sessions)).unwrap();
-        let mut t = SessionTable::new(1000, 1 << 40);
-        assert_eq!(t.load(&path, &tok, 3600), Ok(sessions.len()), "no conversation lost");
-        for s in &sessions {
-            assert_eq!(t.sessions[&s.id].n_hist as usize, s.ids.len());
-            assert_eq!(t.sessions[&s.id].epoch, 0);
-        }
-        // each conversation's next turn goes where the reference plan sends it, reusing what the reference plan reuses (less an end id's position
-        // at the very end of an output, which is not in the engine's history)
-        for (k, (text, i)) in convs.iter().enumerate() {
-            let next = turn(&text.to_string(), &format!("next {k}"));
-            let rp = reft.plan(&next, &tok, i % 5 == 0, &[]);
-            let (np, _) = t.plan(&next, &tok, 1, i % 5 == 0);
-            assert_eq!(np.session_id, rp.session, "conversation {k}");
-            assert_eq!(np.base_session_id, rp.base);
-            assert_eq!(np.total(), rp.ids.len(), "conversation {k}: the same number of ids as the reference plan");
-            assert!(np.from.ids as usize <= rp.reused && rp.reused - np.from.ids as usize <= 1, "conversation {k}: {} of {}", np.from.ids, rp.reused);
-            assert_eq!(np.epoch, 0, "a restored session names no epoch");
-            assert!(!np.prefix_mode(5, false), "so the request carries its whole prompt");
-            t.give_up(np.session_id);
-        }
-        // saved as DSFT0004 and read back: the same sessions, cuts and epochs
-        let mut u = SessionTable::new(1000, 1 << 40);
-        let mut t2 = SessionTable::new(1000, 1 << 40);
-        t2.load(&path, &tok, 3600).unwrap();
-        t2.sessions.get_mut(&sessions[0].id).unwrap().epoch = 99;
-        assert_eq!(t2.save(&path, 3600), Ok(sessions.len()));
-        assert_eq!(&std::fs::read(&path).unwrap()[..8], b"DSFT0004");
-        assert_eq!(u.load(&path, &tok, 3600), Ok(sessions.len()));
-        for s in &sessions {
-            let (a, b) = (&t2.sessions[&s.id], &u.sessions[&s.id]);
-            assert_eq!((&a.cuts, &a.keys, a.epoch, a.n_hist, a.prompt_len, a.factor, a.ablit), (&b.cuts, &b.keys, b.epoch, b.n_hist, b.prompt_len, b.factor, b.ablit));
-        }
-        assert_eq!(u.sessions[&sessions[0].id].epoch, 99);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
     /// Two texts that differ in one byte share no edge's hash and no index level's key from that byte on, and share all of them before it:
     /// 100,000 random pairs (a sanity check of the wiring, not a proof of the hash).
@@ -2974,8 +2947,10 @@ mod tests {
             let mut other = text.clone().into_bytes();
             other[q] = if other[q] == b'x' { b'y' } else { b'x' };
             let other = String::from_utf8(other).unwrap();
-            let (ea, ka) = scan(&text, &Resume::start(), 0, &tok);
-            let (eb, kb) = scan(&other, &Resume::start(), 0, &tok);
+            let (ra, rb) = (marked(&tok, &text), marked(&tok, &other));
+            assert_eq!(ra.ranges, rb.ranges, "pair {pair}: the same special ranges");
+            let (ea, ka) = scan(&ra.text, &ra.ranges, &Resume::start(), 0);
+            let (eb, kb) = scan(&rb.text, &rb.ranges, &Resume::start(), 0);
             assert_eq!((ea.len(), ka.len()), (eb.len(), kb.len()), "pair {pair}");
             for (a, b) in ea.iter().zip(&eb) {
                 assert_eq!(a.bytes, b.bytes);
@@ -2992,7 +2967,6 @@ mod tests {
     /// The record carries the whole 128-bit hash: both halves survive a save and a load, and a hash cut to 64 bits would not match.
     #[test]
     fn the_wide_hash_survives_a_saved_table() {
-        let tok = syn();
         let dir = table_dir("wide");
         let path = dir.join("front.table");
         let mut t = SessionTable::new(8, 1 << 20);
@@ -3006,7 +2980,7 @@ mod tests {
         }
         assert_eq!(t.save(&path, 3600), Ok(1));
         let mut u = SessionTable::new(8, 1 << 20);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(1));
+        assert_eq!(u.load(&path, 3600), Ok(1));
         assert_eq!(u.sessions[&3].cuts, t.sessions[&3].cuts);
         assert_eq!(u.sessions[&3].keys, t.sessions[&3].keys);
         assert!(u.sessions[&3].cuts.iter().all(|c| c.hash >> 64 != 0));
@@ -3014,53 +2988,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Hashing speed on a 16 MB rendered prompt (median of 5): run with `-- --ignored --nocapture` in a release build.
+    /// Hashing speed on a 16 MB rendered prompt with its special ranges as the renderer gives them (median of 5): run with
+    /// `-- --ignored --nocapture` in a release build. The added-token scan of the text is timed beside it: what finding the edges in the
+    /// text would cost if the ranges did not come with the prompt.
     #[test]
     #[ignore]
     fn hash_speed() {
         let tok = syn();
         let mut rng = 5u64;
-        let mut text = String::from("<｜begin▁of▁sentence｜>");
-        while text.len() < 16 << 20 {
-            text.push_str("<｜User｜>");
-            text.push_str(&words(&mut rng, 40));
-            text.push_str("<｜Assistant｜></think>");
-            text.push_str(&words(&mut rng, 80));
-            text.push_str("<｜end▁of▁sentence｜>");
+        let mut r = Rendered::default();
+        r.push_special("<｜begin▁of▁sentence｜>");
+        while r.text.len() < 16 << 20 {
+            r.push_special("<｜User｜>");
+            r.push_plain(&words(&mut rng, 40));
+            r.push_special("<｜Assistant｜>");
+            r.push_special("</think>");
+            r.push_plain(&words(&mut rng, 80));
+            r.push_special("<｜end▁of▁sentence｜>");
         }
         let mut raw = Vec::new();
         let mut scans = Vec::new();
         let mut spans = Vec::new();
         for _ in 0..5 {
             let t = Instant::now();
-            std::hint::black_box(tok.added_spans(&text).len());
+            std::hint::black_box(tok.added_spans(&r.text).len());
             spans.push(t.elapsed().as_secs_f64());
             let t = Instant::now();
             let mut h = Sha256::new();
-            h.update(text.as_bytes());
+            h.update(r.text.as_bytes());
             std::hint::black_box(digest128(&h));
             raw.push(t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let p = Prompt::new(&text, &tok, false, &[]);
+            let p = Prompt::new(&r, false, &[]);
             std::hint::black_box(p.edges.len());
             scans.push(t.elapsed().as_secs_f64());
         }
         raw.sort_by(|a, b| a.partial_cmp(b).unwrap());
         scans.sort_by(|a, b| a.partial_cmp(b).unwrap());
         spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let mb = text.len() as f64 / 1e6;
+        let mb = r.text.len() as f64 / 1e6;
         eprintln!(
-            "hash speed: {mb:.1} MB; SHA-256 alone {:.0} MB/s; the added-token scan alone {:.0} MB/s; Prompt::new (scan, hash at {} edges with their states) {:.0} MB/s",
+            "hash speed: {mb:.1} MB, {} ranges; SHA-256 alone {:.0} MB/s; the added-token scan of the text {:.0} MB/s; Prompt::new (marked hash at {} edges with their states) {:.0} MB/s",
+            r.ranges.len(),
             mb / raw[2],
             mb / spans[2],
-            Prompt::new(&text, &tok, false, &[]).edges.len(),
+            Prompt::new(&r, false, &[]).edges.len(),
             mb / scans[2]
         );
     }
 
     #[test]
     fn a_damaged_cut_table_is_refused_whole() {
-        let tok = syn();
         let dir = table_dir("badcuts");
         let path = dir.join("front.table");
         let mut t = SessionTable::new(8, 1 << 20);
@@ -3068,7 +3046,7 @@ mod tests {
         // cuts out of order: the record is well formed (its hash is right) and is not taken
         t.sessions.get_mut(&3).unwrap().cuts.reverse();
         assert_eq!(t.save(&path, 3600), Ok(1));
-        assert_eq!(SessionTable::new(8, 1 << 20).load(&path, &tok, 3600), Ok(0), "a session whose cuts are out of order is left out");
+        assert_eq!(SessionTable::new(8, 1 << 20).load(&path, 3600), Ok(0), "a session whose cuts are out of order is left out");
         // a count that cannot fit in the file
         let mut body = Vec::new();
         write_session(&mut body, 3, &t.sessions[&3]);
@@ -3080,7 +3058,7 @@ mod tests {
         }
         f.extend(&body);
         write_table(&path, &f).unwrap();
-        assert!(SessionTable::new(8, 1 << 20).load(&path, &tok, 3600).is_err());
+        assert!(SessionTable::new(8, 1 << 20).load(&path, 3600).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3201,12 +3179,12 @@ mod tests {
         let mut t = SessionTable::new(1000, 1 << 40);
         t.set_byte_limits(limit, 0);
         let busy_text = format!("<｜begin▁of▁sentence｜>the busy conversation {}", "z".repeat(10_000));
-        let (busy, _) = t.plan(&busy_text, &tok, 1, false);
+        let (busy, _) = t.plan_text(&busy_text, &tok, 1, false);
         let mut made = Vec::new();
         for i in 0..12 {
             // a session is taken in by the plan that starts it, which is where the limit is kept; its record grows at its finish
             let text = format!("<｜begin▁of▁sentence｜>session number {i:05} {}", "<｜User｜>q".repeat(1000));
-            let (p, _) = t.plan(&text, &tok, 1, false);
+            let (p, _) = t.plan_text(&text, &tok, 1, false);
             assert!(t.bytes() <= limit, "after session {i}: {} bytes", t.bytes());
             finish_plan(&mut t, &tok, &p, &text, &[], &[]);
             made.push(p.session_id);
@@ -3239,16 +3217,16 @@ mod tests {
             }
             // the table is full (4 of 4) and the base is its least recently used session: the fork makes a fifth
             let b = conv("09:15:31 AM", "write the tests");
-            let (pb, released) = t.plan(&b, &tok, 1, false);
+            let (pb, released) = t.plan_text(&b, &tok, 1, false);
             assert_eq!(pb.base_session_id, base, "a fork of the first conversation");
             let own = !released.contains(&base);
             // while the fork waits for a slot, another conversation starts
             let c = "<｜begin▁of▁sentence｜>another conversation entirely".to_string();
-            let (pc, released) = t.plan(&c, &tok, 1, false);
+            let (pc, released) = t.plan_text(&c, &tok, 1, false);
             let other = own && !released.contains(&base);
             finish_plan(&mut t, &tok, &pb, &b, &reply(&tok, "Tests."), &[]);
             finish_plan(&mut t, &tok, &pc, &c, &reply(&tok, "Yes."), &[]);
-            let (_, released) = t.plan("<｜begin▁of▁sentence｜>a third conversation, later", &tok, 1, false);
+            let (_, released) = t.plan_text("<｜begin▁of▁sentence｜>a third conversation, later", &tok, 1, false);
             let after = other && released == vec![base];
             (own, other, after, t.pins.is_empty() && t.forks.is_empty())
         };
@@ -3262,9 +3240,9 @@ mod tests {
             for i in 0..2 {
                 add(&mut t, &tok, i, 4);
             }
-            let (pb, released) = t.plan(&conv("09:15:31 AM", "write the tests"), &tok, 1, false);
+            let (pb, released) = t.plan_text(&conv("09:15:31 AM", "write the tests"), &tok, 1, false);
             assert!(released.is_empty() && pb.base_session_id == base, "4 of 4 with the fork: nothing goes yet");
-            let (_, released) = t.plan("<｜begin▁of▁sentence｜>another conversation entirely", &tok, 1, false);
+            let (_, released) = t.plan_text("<｜begin▁of▁sentence｜>another conversation entirely", &tok, 1, false);
             !released.contains(&base)
         };
         assert!(later(false), "the rule: another plan leaves the base while the fork waits");
@@ -3273,8 +3251,8 @@ mod tests {
         let mut t = SessionTable::new(8, 1 << 30);
         let a = conv("09:14:08 AM", "fix the build");
         serve(&mut t, &tok, &a, &reply(&tok, "Done."), false);
-        let (p1, _) = t.plan(&conv("09:15:31 AM", "write the tests"), &tok, 1, false);
-        let (p2, _) = t.plan(&conv("09:16:02 AM", "and the docs"), &tok, 1, false);
+        let (p1, _) = t.plan_text(&conv("09:15:31 AM", "write the tests"), &tok, 1, false);
+        let (p2, _) = t.plan_text(&conv("09:16:02 AM", "and the docs"), &tok, 1, false);
         assert!(p1.base_session_id != 0 && p2.base_session_id == p1.base_session_id, "two forks of one base");
         assert_eq!(t.pins.get(&p1.base_session_id), Some(&2));
         t.give_up(p1.session_id);
@@ -3325,7 +3303,7 @@ mod tests {
         let tok = syn();
         let mut t = SessionTable::new(1000, 1 << 40);
         let ids: Vec<u64> = (0..8).map(|i| add(&mut t, &tok, i, 1000)).collect();
-        let (busy, _) = t.plan(&format!("<｜begin▁of▁sentence｜>busy and old {}", "<｜User｜>b".repeat(500)), &tok, 1, false);
+        let (busy, _) = t.plan_text(&format!("<｜begin▁of▁sentence｜>busy and old {}", "<｜User｜>b".repeat(500)), &tok, 1, false);
         t.sessions.get_mut(&busy.session_id).unwrap().last_used = 0;
         let one = t.sessions[&ids[0]].bytes();
         let mut g = Governor::default();
@@ -3415,7 +3393,7 @@ mod tests {
         t.set_image_bytes(10_000_000);
         assert_eq!(t.bytes() - t.sessions.values().map(|s| s.bytes()).sum::<usize>(), 60_000, "counted up to the limit");
         let text = format!("<｜begin▁of▁sentence｜>session number 99999 {}", "k".repeat(4_000));
-        t.plan(&text, &tok, 1, false);
+        t.plan_text(&text, &tok, 1, false);
         assert!(t.len() < held && t.bytes() <= 150_000, "the rows' share pushed sessions out: {} of {held}", t.len());
     }
 
@@ -3451,7 +3429,6 @@ mod tests {
 
     #[test]
     fn the_saved_file_is_the_one_the_whole_table_snapshot_makes() {
-        let tok = syn();
         let dir = table_dir("bytes");
         let path = dir.join("front.table");
         let table = std::sync::Mutex::new(SessionTable::new(1000, 1 << 40));
@@ -3472,7 +3449,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         // the reader takes it
         let mut u = SessionTable::new(1000, 1 << 40);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(23));
+        assert_eq!(u.load(&path, 3600), Ok(23));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3494,7 +3471,6 @@ mod tests {
 
     #[test]
     fn a_session_changed_between_batches_is_saved_as_it_is_then_and_a_dropped_one_is_left_out() {
-        let tok = syn();
         let dir = table_dir("between");
         let path = dir.join("front.table");
         let table = std::sync::Mutex::new(SessionTable::new(1000, 1 << 40));
@@ -3512,7 +3488,7 @@ mod tests {
         assert_eq!(n, 19);
         assert_ne!(table.lock().unwrap().changes(), at, "the change is seen by the next periodic save");
         let mut u = SessionTable::new(1000, 1 << 40);
-        assert_eq!(u.load(&path, &tok, 3600), Ok(n), "a whole file that loads");
+        assert_eq!(u.load(&path, 3600), Ok(n), "a whole file that loads");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -6,10 +6,11 @@
 //!
 //! A request with the ABLIT flag gets `[ablit] ` before its answer, so a test sees the flag arrive.
 //!
-//! Script, from the decoded prompt: reasoning if the prompt ends in `<think>`; then, for the last
-//! user turn, `MOCK_TOOL <name> <json args>` → that tool call, one call for each such word in the turn (if tools are in the prompt),
-//! `MOCK_RAW <text>` → exactly that text, then EOS (a malformed or hand-made reply), `MOCK_LOOP` → a repeating sentence, `MOCK_THINK_LOOP` → a thinking reply that loops in its reasoning and answers once
-//! the prompt ends the reasoning (`MOCK_THINK_LOOP_TWICE`: the answer loops too; `MOCK_THINK_LOOP_GONE`: the cancelled run's
+//! Script, from the prompt's ids: reasoning if the prompt ends in the `<think>` token; then, for the last user turn (the text
+//! after the last `<｜User｜>` token, up to the next `<｜Assistant｜>` token: a spelling of either in a message is text), `MOCK_TOOL <name> <json args>` → that tool call, one call for each such word in the turn (if tools are in the prompt),
+//! `MOCK_RAW <text>` → exactly that text, then EOS (a malformed or hand-made reply), `MOCK_LOOP` → a repeating sentence, `MOCK_THINK_LOOP` → a reply that loops in its reasoning while the prompt is inside one (its
+//! last `<think>` token has no `</think>` token after it: a new thinking turn or a continued reasoning) and answers once the prompt ends
+//! the reasoning (`MOCK_THINK_LOOP_TWICE`: the answer loops too; `MOCK_THINK_LOOP_GONE`: the cancelled run's
 //! conversation is dropped after its DONE; `MOCK_THINK_LOOP_SPELLED`: the loop writes `</think>` out in plain tokens), `MOCK_LONG <n>` → n numbered filler words, `MOCK_SPELLED` → an answer quoting a
 //! tool-call block in plain tokens, `MOCK_VALUE_SPELLS_CLOSER` → a real `write` call whose string value spells a parameter's closer
 //! in plain tokens (if tools are in the prompt), a tool result → a reply quoting it, anything else → a reply quoting the user;
@@ -53,9 +54,9 @@ pub enum Seen {
     Closed,
     /// the version a front-end's HELLO said
     Hello(u32),
-    /// a SUBMIT: the session and its base, the prefix it named (epoch, ids), the ids it carried, whether it had images, its flags,
-    /// seed, top_p and temperature (in thousandths)
-    Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, images: bool, flags: u32, seed: u64, top_p_milli: u32, temperature_milli: u32 },
+    /// a SUBMIT: the session and its base, the prefix it named (epoch, ids), how many ids it carried and the ids themselves, whether it
+    /// had images, its flags, seed, top_p and temperature (in thousandths)
+    Submit { session: u64, base: u64, prefix: Option<(u64, u32)>, n_prompt: usize, ids: Vec<u32>, images: bool, flags: u32, seed: u64, top_p_milli: u32, temperature_milli: u32 },
     /// the image part of a SUBMIT that had one, byte for byte, and whether it was pixels (FLAG_PIXELS) or rows
     Images { pixels: bool, part: Vec<u8> },
 }
@@ -169,6 +170,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
                     base: s.base_session_id,
                     prefix: s.prefix,
                     n_prompt: s.prompt.len(),
+                    ids: s.prompt.clone(),
                     images: s.images.is_some(),
                     flags: s.flags,
                     seed: s.seed,
@@ -462,8 +464,7 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
     let t_first = Instant::now();
     done.prefill_us = (t_first - t0).as_micros() as u64;
 
-    let prompt_text = cfg.tok.decode(&s.prompt);
-    let mut script = script(&prompt_text);
+    let mut script = script(&s.prompt, &cfg.tok);
     if ablit && !script.endless {
         script.body.insert_str(0, "[ablit] ");
     }
@@ -560,13 +561,25 @@ fn snippet(s: &str, n: usize) -> String {
     t.replace('\n', " ")
 }
 
-fn script(prompt: &str) -> Script {
-    let thinking = prompt.ends_with(THINK_START);
+fn script(ids: &[u32], tok: &Tokenizer) -> Script {
+    let prompt = tok.decode(ids);
+    let id = |s: &str| tok.token_id(s);
+    let (think_start, think_end) = (id(THINK_START), id(THINK_END));
+    let thinking = think_start.is_some() && ids.last().copied() == think_start;
+    let in_reasoning = match ids.iter().rposition(|&x| Some(x) == think_start) {
+        Some(p) => !ids[p..].iter().any(|&x| Some(x) == think_end),
+        None => false,
+    };
     let has_tools = prompt.contains("## Tools\n\nYou have access to a set of tools");
-    let last_user = prompt.rfind(USER_SP).map_or("", |p| {
-        let seg = &prompt[p + USER_SP.len()..];
-        seg.find(ASSISTANT_SP).map_or(seg, |e| &seg[..e])
-    });
+    let last_user = match ids.iter().rposition(|&x| Some(x) == id(USER_SP)) {
+        Some(p) => {
+            let seg = &ids[p + 1..];
+            let end = seg.iter().position(|&x| Some(x) == id(ASSISTANT_SP)).unwrap_or(seg.len());
+            tok.decode(&seg[..end])
+        }
+        None => String::new(),
+    };
+    let last_user = last_user.as_str();
     let tool_result = last_user.find("<tool_result>").map(|a| {
         let r = &last_user[a + "<tool_result>".len()..];
         r.find("</tool_result>").map_or(r, |e| &r[..e])
@@ -610,9 +623,9 @@ fn script(prompt: &str) -> Script {
         text.push_str(&format!("This is how a call looks:\n\n{}\nAnd the answer goes on after it.", call.trim_start()));
         plain = Some(text.clone());
     } else if last_user.contains("MOCK_THINK_LOOP") {
-        // Loop Repair's test: a thinking reply loops inside its reasoning (no `</think>`); a prompt that already ends the reasoning
+        // Loop Repair's test: a reply inside a reasoning loops there (no `</think>`); a prompt that already ends the reasoning
         // (the repair's follow-up) gets an answer
-        if thinking {
+        if in_reasoning {
             prefix.clear();
             prefix.push_str("Mock reasoning: the check is done. ");
             if last_user.contains("MOCK_THINK_LOOP_SPELLED") {

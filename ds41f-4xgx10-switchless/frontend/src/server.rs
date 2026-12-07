@@ -12,7 +12,7 @@ use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::protocol::{DoneReason, Submit, FLAG_ABLIT, FLAG_KEEP, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::{Cut, ImageKey, Resume, SessionTable, Turn};
-use crate::tokenizer::{StreamDecoder, Tokenizer};
+use crate::tokenizer::{Rendered, StreamDecoder, Tokenizer};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -211,7 +211,7 @@ impl App {
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
     /// conversations: what happened, for the log.
     pub fn load_sessions(&self, path: &std::path::Path, max_age_s: u64) -> String {
-        match self.sessions.lock().unwrap().load(path, &self.tok, max_age_s) {
+        match self.sessions.lock().unwrap().load(path, max_age_s) {
             Ok(n) => format!("session table: {n} sessions from {}", path.display()),
             Err(e) if e.is_empty() => format!("session table: none saved at {}", path.display()),
             Err(e) => format!("session table: none taken ({e})"),
@@ -539,11 +539,11 @@ impl Drop for Planned {
 }
 
 /// `plan_shared` on a blocking thread, the sessions it evicts released on the engine there; the plan comes with its `Planned`.
-async fn plan_owned(app: &Arc<App>, text: String, ablit: bool, keys: Vec<ImageKey>) -> Result<(crate::session::Plan, Planned), ApiError> {
+async fn plan_owned(app: &Arc<App>, prompt: Rendered, ablit: bool, keys: Vec<ImageKey>) -> Result<(crate::session::Plan, Planned), ApiError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let app2 = app.clone();
     tokio::task::spawn_blocking(move || {
-        let (plan, released) = crate::session::plan_shared(&app2.sessions, &text, &app2.tok, app2.cfg.tokenize_threads, ablit, &keys);
+        let (plan, released) = crate::session::plan_shared(&app2.sessions, &prompt, &app2.tok, app2.cfg.tokenize_threads, ablit, &keys);
         for s in released {
             app2.engine.release(s);
         }
@@ -572,7 +572,9 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
-    pub prompt: String,
+    /// The prompt as recipe rendered it: its text and its special ranges (the rest of the text is plain, a control token's spelling
+    /// in it is its characters).
+    pub prompt: Rendered,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -753,7 +755,9 @@ struct Gen {
     _pass: Pass,
     req_id: u64,
     session_id: u64,
-    prompt_text: String,
+    /// The prompt as it went (a request with images: its placeholders expanded, one per row), for the session table and for
+    /// tokenising it whole again.
+    prompt: Rendered,
     /// `Prepared::reasoning_first`
     reasoning_first: bool,
     /// The prompt's images, for the session table (empty for text).
@@ -1115,7 +1119,7 @@ impl Gen {
                         // a repaired reply is one turn: the prompt, the ids before the repair, `</think>`, the answer's ids
                         let generated: Vec<u32> = if self.repaired { self.held.iter().chain(&self.ids).copied().collect() } else { Vec::new() };
                         let generated = if self.repaired { &generated } else { &self.ids };
-                        let turn = Turn { text: &self.prompt_text, from: self.from, state: &self.state, suffix: &self.suffix, images: &self.images };
+                        let turn = Turn { prompt: &self.prompt, from: self.from, state: &self.state, suffix: &self.suffix, images: &self.images };
                         self.app.sessions.lock().unwrap().finish(self.session_id, &turn, generated, d.tail, &self.app.tok);
                     }
                     let cached = self.cached_before.unwrap_or(d.cached_tokens);
@@ -1203,8 +1207,8 @@ impl Gen {
         let Some(r) = self.retry.take() else {
             return Err(GenError::server("the engine lost a prefix this request did not name".into()));
         };
-        let (app, text) = (self.app.clone(), self.prompt_text.clone());
-        let ids = tokio::task::spawn_blocking(move || app.tok.encode_parallel(&text, app.cfg.tokenize_threads))
+        let (app, prompt) = (self.app.clone(), self.prompt.clone());
+        let ids = tokio::task::spawn_blocking(move || app.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app.cfg.tokenize_threads))
             .await
             .map_err(|e| GenError::server(e.to_string()))?;
         let Some(max_new) = reply_room(r.ctx, ids.len(), r.max_tokens) else {
@@ -1301,8 +1305,10 @@ impl Gen {
                     self.suffix.clone()
                 } else {
                     // a request that continued an entry holds only its suffix: the whole prompt is tokenised, as `resend` does
-                    let (app, text) = (self.app.clone(), self.prompt_text.clone());
-                    let w = tokio::task::spawn_blocking(move || app.tok.encode_parallel(&text, app.cfg.tokenize_threads)).await.map_err(|e| e.to_string())?;
+                    let (app, prompt) = (self.app.clone(), self.prompt.clone());
+                    let w = tokio::task::spawn_blocking(move || app.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app.cfg.tokenize_threads))
+                        .await
+                        .map_err(|e| e.to_string())?;
                     whole_prompt = Some(w.clone());
                     w
                 };
@@ -1382,10 +1388,11 @@ impl Gen {
 /// end; further back it would compute again from a snapshot, or from 0.
 const RESUME_SLACK: usize = 64;
 
-/// Where a reply's parser starts: in the answer when the prompt already ends the reasoning (`</think>`: chat mode, or a continued
-/// reasoning closed with `close_reasoning`), else where the request's mode starts it.
-fn parser_start(prompt: &str, mode: ThinkingMode) -> ThinkingMode {
-    if prompt.ends_with(crate::encoding::THINK_END) { ThinkingMode::Chat } else { mode }
+/// Where a reply's parser starts: in the reasoning when the reply starts there (`Prepared::reasoning_first`: recipe's stage, a new
+/// thinking turn or a continued reasoning, whatever its text ends with), else in the answer (chat mode, a continued answer, a
+/// reasoning closed with `close_reasoning`).
+fn parser_start(reasoning_first: bool) -> ThinkingMode {
+    if reasoning_first { ThinkingMode::Thinking } else { ThinkingMode::Chat }
 }
 
 impl Drop for Gen {
@@ -1415,7 +1422,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     }
     let (plan, planned) = plan_owned(app, p.prompt.clone(), ablit, Vec::new()).await?;
     let ctx = info.max_context as usize;
-    let describe = plan.describe(p.prompt.len());
+    let describe = plan.describe(p.prompt.text.len());
     let (session_id, base_session_id, epoch, hint) = (plan.session_id, plan.base_session_id, plan.epoch, plan.from.ids);
     // A request that continues an entry the engine holds carries only the text after it; any other carries its whole prompt.
     let prefix = plan.prefix_mode(info.version, false);
@@ -1471,7 +1478,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         _pass: pass,
         req_id,
         session_id,
-        prompt_text: p.prompt.clone(),
+        prompt: p.prompt.clone(),
         reasoning_first: p.reasoning_first,
         images: Vec::new(),
         from,
@@ -1483,7 +1490,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(parser_start(&p.prompt, p.mode), p.tools),
+        parser: StreamParser::with_tools(parser_start(p.reasoning_first), p.tools),
         repair,
         stops: p.stops.clone(),
         repairing: false,
@@ -1511,9 +1518,9 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
 }
 
 /// The whole prompt's ids, tokenised outside the table's lock.
-async fn whole_ids(app: &Arc<App>, text: &str) -> Result<Vec<u32>, ApiError> {
-    let (app, text) = (app.clone(), text.to_string());
-    tokio::task::spawn_blocking(move || app.tok.encode_parallel(&text, app.cfg.tokenize_threads))
+async fn whole_ids(app: &Arc<App>, prompt: &Rendered) -> Result<Vec<u32>, ApiError> {
+    let (app, prompt) = (app.clone(), prompt.clone());
+    tokio::task::spawn_blocking(move || app.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app.cfg.tokenize_threads))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))
 }
@@ -1566,7 +1573,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         app.sessions.lock().unwrap().set_image_bytes(app.image_rows.image_bytes());
     }
     let ctx = info.max_context as usize;
-    let describe = plan.describe(text.len());
+    let describe = plan.describe(text.text.len());
     let (session_id, base_session_id, hint) = (plan.session_id, plan.base_session_id, plan.from.ids);
     // The image spans are positions in the whole prompt, so a request with images carries its whole prompt.
     let ids = if plan.from == Cut::START { plan.suffix } else { whole_ids(app, &text).await? };
@@ -1603,7 +1610,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let meta = ReqMeta { key_label: p.key_label.clone(), ablit, prompt_tokens: ids.len() as u32, endpoint: ENDPOINT, priority: PRIORITY };
     let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
     let payload = crate::vision::payload(&starts, enc); // the encoder's buffer itself, not a copy
-    let start = parser_start(&text, p.mode);
+    let start = parser_start(p.reasoning_first);
     // Loop Repair: a reply that starts in its reasoning keeps its images until the reasoning ends, for a follow-up (which carries them)
     let repair_images = (app.repair.on() && start == ThinkingMode::Thinking).then(|| payload.clone());
     let submit = Submit { prompt: ids.clone(), images: Some(payload), ..template };
@@ -1620,7 +1627,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         _pass: pass,
         req_id,
         session_id,
-        prompt_text: text,
+        prompt: text,
         reasoning_first: p.reasoning_first,
         images: keys,
         from: Cut::START,
@@ -1663,8 +1670,13 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
 /// The request's record, with --dump-dir.
 fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     if let Some(dir) = &app.cfg.dump_dir {
-        // the ids the request carried: with a prefix, the text after the engine's own `prefix_ids` ids
-        let rec = json!({"request": req, "prompt": p.prompt, "ids": gen.suffix, "prefix_ids": gen.from.ids, "session": gen.session_id, "req_id": gen.req_id});
+        // the prompt as recipe rendered it and its special ranges; the ids the request carried (with a prefix, the text after the engine's
+        // own `prefix_ids` ids, which stand for `sent`'s first `prefix_bytes` bytes); `sent` is the prompt they spell (a request with images:
+        // its placeholders expanded, one per row)
+        let ranges = |r: &Rendered| -> Vec<[usize; 2]> { r.ranges.iter().map(|x| [x.start, x.end]).collect() };
+        let rec = json!({"request": req, "prompt": p.prompt.text, "special_ranges": ranges(&p.prompt), "ids": gen.suffix, "prefix_ids": gen.from.ids,
+            "sent": {"prompt": gen.prompt.text, "special_ranges": ranges(&gen.prompt), "prefix_bytes": gen.from.bytes},
+            "session": gen.session_id, "req_id": gen.req_id});
         if let Err(e) = std::fs::write(dir.join(format!("{:06}.json", gen.req_id)), rec.to_string()) {
             eprintln!("dump: {e}");
         }
@@ -1790,7 +1802,7 @@ pub(crate) mod tests {
     /// A request's Prepared as the image limits read it: `images` image records (a text request: none).
     pub(crate) fn prepared(images: usize) -> Prepared {
         Prepared {
-            prompt: String::new(),
+            prompt: Rendered::default(),
             mode: ThinkingMode::Chat,
             tools: false,
             stream: false,

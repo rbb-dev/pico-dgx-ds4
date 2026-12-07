@@ -483,26 +483,32 @@ fn span_table_len(n: usize) -> usize {
     4 + 16 * n
 }
 
-/// The prompt's text with each placeholder written once per row of its image (so that the text spells the
-/// expanded ids), and where each image's run starts in the result (byte offsets).
-pub fn expand_text(text: &str, rows: &[u32]) -> Result<(String, Vec<usize>), String> {
+/// The prompt with each image's placeholder written once per row of its image, each a special range of its own (so that the prompt
+/// encodes to the expanded ids), and where each image's run starts in the result (byte offsets). The images are the special ranges
+/// that spell the placeholder; the same spelling typed in a message is plain text and is left as it is.
+pub fn expand_text(prompt: &crate::tokenizer::Rendered, rows: &[u32]) -> Result<(crate::tokenizer::Rendered, Vec<usize>), String> {
     let ph = crate::encoding::IMAGE_PLACEHOLDER;
-    let n = text.matches(ph).count();
+    let text = &prompt.text;
+    let n = prompt.ranges.iter().filter(|r| text.get((*r).clone()) == Some(ph)).count();
     if n != rows.len() {
         return Err(format!("the prompt has {n} image placeholders for {} images", rows.len()));
     }
-    let mut out = String::with_capacity(text.len());
+    let mut out = crate::tokenizer::Rendered { text: String::with_capacity(text.len()), ranges: Vec::with_capacity(prompt.ranges.len()) };
     let mut ats = Vec::with_capacity(n);
     let mut last = 0;
-    for (k, (i, _)) in text.match_indices(ph).enumerate() {
-        out.push_str(&text[last..i]);
-        ats.push(out.len());
-        for _ in 0..rows[k] {
-            out.push_str(ph);
+    for r in &prompt.ranges {
+        out.push_plain(&text[last..r.start]);
+        if &text[r.clone()] == ph {
+            ats.push(out.text.len());
+            for _ in 0..rows[ats.len() - 1] {
+                out.push_special(ph);
+            }
+        } else {
+            out.push_special(&text[r.clone()]);
         }
-        last = i + ph.len();
+        last = r.end;
     }
-    out.push_str(&text[last..]);
+    out.push_plain(&text[last..]);
     Ok((out, ats))
 }
 
@@ -802,10 +808,19 @@ pub(crate) mod tests {
     #[test]
     fn expands_text_and_finds_spans() {
         let ph = crate::encoding::IMAGE_PLACEHOLDER;
-        let (t, at) = expand_text(&format!("a{ph}b{ph}"), &[3, 4]).unwrap();
-        assert_eq!(t, format!("a{}b{}", ph.repeat(3), ph.repeat(4)));
-        assert_eq!(at, vec![1, 1 + 3 * ph.len() + 1]);
-        assert!(expand_text(ph, &[3, 3]).is_err());
+        let mut p = crate::tokenizer::Rendered::plain("a");
+        p.push_special(ph);
+        p.push_plain(&format!("b{ph}c")); // typed in a message: text, not an image
+        p.push_special(ph);
+        let (t, at) = expand_text(&p, &[3, 4]).unwrap();
+        assert_eq!(t.text, format!("a{}b{ph}c{}", ph.repeat(3), ph.repeat(4)));
+        let b = 1 + 3 * ph.len() + 1 + ph.len() + 1;
+        assert_eq!(at, vec![1, b]);
+        let n = ph.len();
+        let want: Vec<_> = (0..3).map(|k| 1 + k * n..1 + (k + 1) * n).chain((0..4).map(|k| b + k * n..b + (k + 1) * n)).collect();
+        assert_eq!(t.ranges, want, "one range a row; the typed spelling is none");
+        assert!(expand_text(&p, &[3, 3, 3]).is_err(), "the typed spelling is no image");
+        assert!(expand_text(&crate::tokenizer::Rendered::plain(ph), &[3]).is_err());
         let ids = [0, 5, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, 6, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, 7];
         assert_eq!(span_starts(&ids, &[3, 4]).unwrap(), vec![2, 6]);
         assert!(span_starts(&ids, &[3, 3]).is_err());

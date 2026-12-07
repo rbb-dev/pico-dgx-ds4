@@ -27,6 +27,10 @@ deepseek-recipe = "=0.2.0"
 deepseek-recipe-core = "=0.2.0"
 deepseek-recipe-encoding = "=0.2.0"
 
+[dev-dependencies]
+# the parity test against deepseek-recipe-encoding's own encoder, which is built on this crate (the version recipe builds with)
+tokenizers = "=0.23.2"
+
 [profile.release]
 opt-level = 3
 debug = 1

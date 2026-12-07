@@ -465,3 +465,62 @@ async fn a_continued_answer_that_loops_is_not_repaired() {
     assert_eq!(r.app.repair.json()["repaired"], 0, "{v}");
     assert_eq!(v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0), 0, "{v}");
 }
+
+/// The follow-up that goes whole after the engine lost the conversation tokenises the prompt again: a quoted `</think>` in the user's
+/// text stays its characters there, so the follow-up holds as many `</think>` tokens as the same conversation with a neutral text in
+/// the quote's place (the template's and the one the repair appends). Tokenised as a whole text, the quote became one more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follow_up_sent_whole_keeps_a_quoted_template_token_as_text() {
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let think_end = tok.token_id("</think>").unwrap();
+    let mut counts = Vec::new();
+    for (tag, quote) in [("gone-quoted", "</think>"), ("gone-neutral", "NNNNNNNN")] {
+        let r = rig(tag, true).await;
+        let turn = |msgs: Value| json!({"messages": msgs, "thinking": {"type": "enabled"}, "max_tokens": 2000});
+        let (_, body) = post(r.addr, "/v1/chat/completions", turn(json!([{"role": "user", "content": "MOCK_RAW hello"}]))).await;
+        let first: Value = serde_json::from_str(&body).unwrap();
+        let said = reasoning_and_answer(&first).1;
+        let (status, body) = post(r.addr, "/v1/chat/completions", turn(json!([{"role": "user", "content": "MOCK_RAW hello"},
+            {"role": "assistant", "content": said}, {"role": "user", "content": format!("MOCK_THINK_LOOP_GONE {quote} x")}]))).await;
+        assert!(status.contains("200"), "{tag}: {status} {body}");
+        assert_eq!(r.app.repair.json()["repaired"], 1, "{tag}: {body}");
+        let s = submits(&r);
+        assert_eq!(s.len(), 4, "{tag}: {s:?}");
+        let Seen::Submit { prefix: None, ids, .. } = &s[3] else { panic!("{tag}: the follow-up goes whole: {s:?}") };
+        counts.push(ids.iter().filter(|&&x| x == think_end).count());
+        if quote == "</think>" {
+            assert!(tok.decode(ids).contains("MOCK_THINK_LOOP_GONE </think> x"), "{tag}");
+        }
+    }
+    assert_eq!(counts[0], counts[1], "the quote is its characters in the follow-up: {counts:?}");
+}
+
+/// A continued reasoning whose text ends in a typed `</think>` is still the reasoning: its loop is a reasoning loop, which Loop Repair
+/// closes, and the model answers; the typed `</think>` never ends the reasoning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_reasoning_that_types_its_end_is_repaired() {
+    let r = rig("typedend", true).await;
+    let (status, body) = post(r.addr, "/v1/chat/completions", json!({"messages": [{"role": "user", "content": "MOCK_THINK_LOOP"},
+        {"role": "assistant", "content": "", "reasoning_content": "Checking the worker. </think>", "prefix": true}],
+        "thinking": {"type": "enabled"}, "max_tokens": 2000})).await;
+    assert!(status.contains("200"), "{status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(r.app.repair.json()["repaired"], 1, "{v}");
+    let (reasoning, answer) = reasoning_and_answer(&v);
+    assert!(reasoning.contains("The final answer."), "{v}");
+    assert_eq!(answer, ANSWER, "{v}");
+}
+
+/// A continued answer with an image in thinking mode: its reply is the answer from its first id, so a loop in it is ended by
+/// the guard and never repaired, as for text; the request keeps no copy of its images for a repair that cannot come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_answer_with_an_image_that_loops_is_not_repaired() {
+    let r = rig_with("contloop-image", true, true, Some(VisionKind::Engine), TOKEN_DELAY).await;
+    let (status, body) = post(r.addr, "/v1/chat/completions", json!({"messages": [user_with_image("MOCK_LOOP"),
+        {"role": "assistant", "content": "Sure: ", "prefix": true}], "thinking": {"type": "enabled"}, "max_tokens": 2000})).await;
+    assert!(status.contains("200"), "{status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+    assert_eq!(r.app.repair.json()["repaired"], 0, "{v}");
+    assert_eq!(v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0), 0, "{v}");
+}

@@ -407,7 +407,12 @@ async fn a_turn_refused_before_the_engine_keeps_the_conversation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plan_whose_request_was_dropped_is_given_up() {
     let r = rig("dropped", VERSION_PREFIX).await;
-    let text = format!("<｜begin▁of▁sentence｜><｜User｜>{U1}<｜Assistant｜></think>");
+    let mut text = Rendered::default();
+    text.push_special("<｜begin▁of▁sentence｜>");
+    text.push_special("<｜User｜>");
+    text.push_plain(U1);
+    text.push_special("<｜Assistant｜>");
+    text.push_special("</think>");
     // polled once (the plan starts on its blocking thread), then dropped before the plan comes back
     let _ = tokio::time::timeout(Duration::ZERO, plan_owned(&r.app, text.clone(), false, Vec::new())).await;
     tokio::time::sleep(Duration::from_millis(500)).await; // the plan of a short prompt is made in milliseconds
@@ -436,3 +441,28 @@ async fn a_client_that_leaves_during_planning_leaves_no_session_busy() {
     assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 0, "no session is left in a request");
 }
 
+
+/// A prompt sent again whole after `PrefixGone` carries a quoted `</think>` as its characters: the same control tokens and the same
+/// length as the conversation with the quote replaced by a neutral text of its length. Tokenised again as a whole text, the quote
+/// became the `</think>` token in the resent prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_sent_again_whole_keeps_a_quoted_template_token_as_text() {
+    let mut resent = Vec::new();
+    for (tag, quote) in [("gone-quoted", "</think>"), ("gone-neutral", "NNNNNNNN")] {
+        let r = rig(tag, VERSION_PREFIX).await;
+        let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+        let sid = submits(&r)[0].0;
+        r.app.engine.release(sid);
+        chat(r.addr, json!([{"role": "user", "content": U1}, {"role": "assistant", "content": reply_of(&a)},
+                             {"role": "user", "content": format!("and the second {quote} question")}])).await;
+        let seen = r.seen.lock().unwrap().clone();
+        let ids: Vec<Vec<u32>> = seen.into_iter().filter_map(|s| if let Seen::Submit { ids, .. } = s { Some(ids) } else { None }).collect();
+        assert_eq!(ids.len(), 3, "{tag}: the first turn, the prefix request, the whole one");
+        resent.push(ids[2].clone());
+    }
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    let think_end = tok.token_id("</think>").unwrap();
+    let count = |v: &[u32]| v.iter().filter(|&&x| x == think_end).count();
+    assert_eq!((count(&resent[0]), resent[0].len()), (count(&resent[1]), resent[1].len()), "the quote is its characters in the resent prompt");
+    assert!(tok.decode(&resent[0]).contains("and the second </think> question"));
+}
