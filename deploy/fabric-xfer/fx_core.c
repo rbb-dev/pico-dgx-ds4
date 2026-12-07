@@ -699,6 +699,7 @@ fx_node *fx_queue_pop(fx_queue *q)
     return n;
 }
 
+static void tl_release(void);  /* the thread's read buffer (tl_get), freed when a pool thread ends */
 struct tp_job { struct tp_job *next; void (*fn)(void *); void *arg; };
 struct fx_tp {
     pthread_mutex_t mu; pthread_cond_t cv; struct tp_job *head, *tail; int stop, n; pthread_t *th;
@@ -710,7 +711,7 @@ static void *tp_main(void *a)
         pthread_mutex_lock(&tp->mu);
         while (!tp->head && !tp->stop) pthread_cond_wait(&tp->cv, &tp->mu);
         struct tp_job *j = tp->head;
-        if (!j) { pthread_mutex_unlock(&tp->mu); return NULL; }
+        if (!j) { pthread_mutex_unlock(&tp->mu); tl_release(); return NULL; }
         tp->head = j->next;
         if (!tp->head) tp->tail = NULL;
         pthread_mutex_unlock(&tp->mu);
@@ -882,6 +883,7 @@ static void *tl_get(size_t n)
     }
     return tl_buf;
 }
+static void tl_release(void) { free(tl_buf); tl_buf = NULL; tl_size = 0; }
 
 typedef struct {
     pthread_mutex_t mu; pthread_cond_t cv; int remaining, failed; char err[FX_ERRLEN];
