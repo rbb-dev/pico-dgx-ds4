@@ -55,6 +55,25 @@ pub struct EngineClient {
     inner: Arc<Inner>,
 }
 
+/// The one front end of an engine socket: an exclusive lock on `<socket>.front.lock`, held while the returned file is open. The engine
+/// takes one front-end connection and a new one replaces the old, so two front ends on one socket would replace each other every
+/// reconnect (each in-flight request of both lost); the second is refused here instead.
+pub fn claim_socket(socket: &std::path::Path) -> Result<std::fs::File, String> {
+    let mut p = socket.as_os_str().to_owned();
+    p.push(".front.lock");
+    let path = PathBuf::from(p);
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "another front end serves the engine socket {} (it holds {}): stop it first, or give this one its own --engine-socket",
+            socket.display(),
+            path.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 impl EngineClient {
     /// Start connecting to the engine socket (in the background, forever).
     pub fn start(path: PathBuf) -> EngineClient {
@@ -322,4 +341,19 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         }
     }
     result
+}
+
+#[cfg(test)]
+mod claim_test {
+    /// One front end a socket: a second claim of the same socket is refused while the first is held, and given back when it ends.
+    #[test]
+    fn a_second_front_end_on_one_socket_is_refused() {
+        let sock = std::env::temp_dir().join(format!("dsfront-claim-{}.sock", std::process::id()));
+        let first = super::claim_socket(&sock).expect("the first front end");
+        let e = super::claim_socket(&sock).expect_err("a second front end on the same socket");
+        assert!(e.contains("another front end"), "{e}");
+        drop(first);
+        assert!(super::claim_socket(&sock).is_ok(), "free again once the first ends");
+        let _ = std::fs::remove_file(sock.with_extension("sock.front.lock"));
+    }
 }

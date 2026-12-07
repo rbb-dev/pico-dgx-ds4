@@ -88,6 +88,10 @@ type Sessions = Arc<Mutex<HashMap<u64, Entry>>>;
 static EPOCHS: AtomicU64 = AtomicU64::new(1000);
 
 pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
+    // a socket something answers on is a live engine's (a mock started without --socket takes the default path): never removed
+    if std::os::unix::net::UnixStream::connect(&cfg.socket).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, format!("{} is in use (a running engine?): the mock does not take it", cfg.socket.display())));
+    }
     let _ = std::fs::remove_file(&cfg.socket);
     let listener = UnixListener::bind(&cfg.socket)?;
     {
@@ -599,3 +603,32 @@ fn script(prompt: &str) -> Script {
     }
     Script { prefix, body: text, endless, forget }
 }
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    /// A mock started on a path a live engine listens on (the default path, a mock started without --socket) refuses it and
+    /// leaves the socket in place, so the live front end's next reconnect still reaches the engine.
+    #[tokio::test]
+    async fn a_mock_never_takes_a_live_engines_socket() {
+        let path = std::env::temp_dir().join(format!("dsfront-mock-live-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let live = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let cfg = MockConfig {
+            socket: path.clone(),
+            tok: Arc::new(crate::tokenizer::synthetic::tokenizer()),
+            delay: Duration::ZERO,
+            prefill_tok_per_s: 0.0,
+            max_context: 1 << 20,
+            version: crate::protocol::VERSION_PREFIX,
+            seen: None,
+        };
+        let r = tokio::time::timeout(Duration::from_secs(2), run(cfg)).await;
+        assert!(matches!(r, Ok(Err(ref e)) if e.kind() == std::io::ErrorKind::AddrInUse), "the mock refuses the live socket: {r:?}");
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok(), "the live engine's socket is still there");
+        drop(live);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+

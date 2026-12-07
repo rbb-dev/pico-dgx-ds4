@@ -206,6 +206,10 @@ fn serve(args: &[String]) {
     let tok = std::sync::Arc::new(load_tokenizer(args));
     let socket = opt(args, "--engine-socket").unwrap_or_else(|| dsfront::protocol::DEFAULT_SOCKET.into());
     let prefix = !args.iter().any(|a| a == "--no-prefix");
+    let _claim = dsfront::engine::claim_socket(std::path::Path::new(&socket)).unwrap_or_else(|e| {
+        eprintln!("dsfront: {e}");
+        std::process::exit(2);
+    });
     runtime().block_on(async move {
         let engine = dsfront::engine::EngineClient::start_with(socket.into(), prefix);
         let app = App::new(cfg, tok, engine);
