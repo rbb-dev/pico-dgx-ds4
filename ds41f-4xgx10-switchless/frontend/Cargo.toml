@@ -31,3 +31,8 @@ opt-level = 3
 debug = 1
 codegen-units = 4
 lto = "thin"
+
+# deepseek-recipe 0.2.0 built from vendor/deepseek-recipe: the published crate with the fixes vendor/deepseek-recipe/PATCHES.md lists
+# (each with its source and its test)
+[patch.crates-io]
+deepseek-recipe = { path = "vendor/deepseek-recipe" }
