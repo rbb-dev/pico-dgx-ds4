@@ -512,6 +512,32 @@ operand forms (`4`). The same units, rows, MMAs and sums: the same bits. [`docs/
   Replies identical (216 of 216), every text equal at 17, 21, 24 and 32 sessions.
 - Test: `test_kernels rg` and `headrg` at 65, 80, 81 and 96 rows, `spec_batch_test`, `wide_test.sh`.
 
+**The experts' up kernel takes its tasks from a queue in steps of 2 to 16 rows.** The up kernel's 48 blocks took fixed shares of the
+tasks. When the FFN's small mix exchange took an SM before the up kernel had all 48, one block started only when another ended and
+then did its share alone, and the experts ended up to 170 µs late (on one Spark, in 15 to 42 % of the layers at 9 to 16 rows). Now
+past the first wave a block takes the next task when it is free, so a late block finds little left. [`docs/engine.md`](docs/engine.md#the-step)
+- Setting: `DSGB10_MOE_QUEUE=0` turns it off (a test control); on by default.
+- Measured: the kernel alone with one SM held for its length (16 rows), fixed shares 149 µs longer, the queue 3 to 5 µs. On four
+  Sparks with the same greedy texts at 1, 2, 4 and 8 users: 0.35 to 1.28 ms less a step at every row count from 9 to 16 rows, 0.46 ms
+  less on average at 2 to 16 rows; Token Generation 115.0 / 150.0 / 206.2 / 276.5 to 115.5 / 151.3 / 209.0 / 277.1 t/s. Outputs
+  bit-identical.
+- Test: `test_kernels nmoe` (the queue against fixed shares on the engine's kernels at 2 to 16 rows, also in a replayed graph, with a
+  control that must differ); `TK_NARROW=1` times it beside a held SM.
+
+**The FFN's mixes are posted by `hc_project` and finished behind it.** In steps of 1 to 16 rows `hc_project`'s last block sums this
+Spark's part of the mixes and posts it with no wait, and a one-block kernel behind it on the side stream waits for the other Sparks'
+and works the mixes out; the FFN's all-reduce is unchanged. Before, the one-block exchange posted only once it had an SM, which on a
+Spark whose experts' up kernel held them all came only when an up block ended, while the other Sparks' exchange blocks held an SM
+their own up kernel wanted for that whole time. The finishing kernel still waits on its SM, but only for the spread of the four Sparks'
+`hc_project` ends (typically 20 to 30 µs); with the queue above, a block whose SM it holds costs little. [`docs/engine.md`](docs/engine.md#the-step)
+- Setting: `DSGB10_MIX_SPLIT=0` turns it off (a test control; every Spark must have the same value, and the start checks it).
+- Measured on four Sparks: the pair alone within 0.5 µs of the old exchange; with the queue above and the same greedy texts at 1, 2, 4
+  and 8 users, steps 0.07 ms longer on average at 1 to 16 rows (by step size -0.25 to +0.45 ms); Token Generation 115.3 / 151.0 /
+  208.7 / 276.9 t/s.
+  Outputs bit-identical.
+- Test: `coll_tests posted` (the posted pair against the old one, bit for bit, at 1 to 16 rows, on one Spark and on four, with a
+  control that must differ).
+
 ## Drafting
 
 Every drafted token is checked by the model before it counts, so the output is the model's own. [`docs/batching.md`](docs/batching.md)

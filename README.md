@@ -1340,14 +1340,18 @@ cannot compare equal (a wrong scale byte differs in 99.99 % of outputs).
 - `engine/server/tests/*.cpp` (host, no GPU): `pool_rules_test`, `reclaim_test`, `resv_test`, `admit_test`, `mem_watch_test`,
   `split_pace_test`, `interleave_test`, `turns_test` (the turn rule and the decoders' step), `served_test` (the served variables), `prefix_test`, `ids_file_test`, `pixels_test`, `vit_sched_test`, `tenant_test`, `rows_loan_test` (the lent prefill set's policy).
 - `engine/model/tests/`: `chunks_test.cpp`, `vmm_test.cpp` (host), `vmm_probe.cu` (GPU), `store_core_test.cpp` (the store's
-  bookkeeping, replayed against traces recorded on the Sparks), `lend_test.cpp`, `quarter_test.cu`.
+  bookkeeping, replayed against traces recorded on the Sparks), `lend_test.cpp`, `quarter_test.cu`, `coll_tests.cu posted` (the FFN's
+  posted mixes against `hc_project` + `mix_allreduce`, bit for bit, at 1 to 16 rows, on one Spark and on four, with a control that
+  must differ).
 - `engine/vision/tests/`: the split image encoder against the unsplit run, byte for byte.
 - `engine/kernels/tests/bench_kernels.cu`: `bench_kernels upws` (env `PF_UPK`, `PF_M`, `PF_ROUNDS`) times the up kernel's
   shapes against `k_moe_up_p` after comparing the whole MoE's output with it bit for bit.
 - `engine/kernels/tests/test_kernels.cu`: `rg` (the exact shared steps' row-group kernels against 8-row calls, bit for bit, at 9
   to 64 rows, each up-kernel form against form 0, timed), `upx` (the whole-word e2m1 expansion against the two halves on every
   32-bit word, with a control), `TK_ONEROW=1` with `rg` (the single request's MoE timed, `TIME-1`, and hashed at 1 to 8 rows,
-  `HASH-1`, with a control). `engine/kernels/tests/mma_pad_probe.cu`: which padding bits of the e2m1 byte the e4m3 x e2m1 MMA
+  `HASH-1`, with a control), `nmoe` (the experts of steps of 2 to 16 rows as the engine launches them: the task queue against fixed
+  shares, also in a replayed graph, and the 9-16-row kernels against 8-row calls, each with a control; `TK_NARROW=1` times them
+  beside a held SM). `engine/kernels/tests/mma_pad_probe.cu`: which padding bits of the e2m1 byte the e4m3 x e2m1 MMA
   reads (on GB10 bits 1:0 change the product, bits 7:6 do not).
 - `engine/tools/sass_pdl_check.py` (target `sass_pdl_check`, needs `cuobjdump`): fails a build in which a kernel launched by
   programmatic dependent launch reads its predecessor's output before its wait; `sass_pdl_check_test` is its host test on SASS

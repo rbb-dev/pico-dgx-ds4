@@ -154,7 +154,8 @@ per layer L = 0..39:
         yraw = hc_pre(mid, a_pre)
   FFN
     sa: hc_project of this rank's copy of mid · mix_allreduce (one block: the partials of the four
-        ranks added in rank order, sinkhorn) -> next pre_mix, f_post, f_comb
+        ranks added in rank order, sinkhorn) -> next pre_mix, f_post, f_comb; at 1-16 rows
+        hc_project_post (its last block posts the partials) · mix_finish (one block: the same sums)
     ffn_norm + router logits (all 384, bf16) in one launch; its CTA 0 also quantises the input
     moe_routed: top-6 with bias, the shared expert and 6 routed experts, this rank's 576 columns
     allreduce_hc: fp32 sum -> hc_post into x · yraw = hc_pre(x, next pre_mix)
@@ -172,9 +173,35 @@ partial sums are added in rank order, so every rank gets the same bits. The atte
 all-gather; the FFN has no collective before its all-reduce, so its take a one-block collective of
 their own on `sa`.
 
+**The FFN's mixes are posted by `hc_project` and finished behind it** (steps of 1 to 16 rows; `DSGB10_MIX_SPLIT=0` is the test
+control). `hc_project`'s last block to finish sums this rank's chunks in chunk order and posts them, with no wait
+(`ops::hc_project_post`); a one-block kernel right behind it on `sa` waits for the other ranks' sums, works out the mixes and
+consumes the collective (`ops::mix_finish`, `mix_allreduce`'s second half). The FFN's all-reduce is unchanged, and so are the bits
+(`coll_tests posted`). Every rank posts as soon as its own `hc_project` ends. A one-block collective posts only once it has an SM:
+when its block takes one before the experts' up kernel has all 48, it spins there until the other ranks post, and a rank whose up
+kernel took every SM posts only when an up block ends, so the first rank's up kernel runs on 47 SMs for the other's whole up
+kernel. Consuming the mixes inside the FFN's all-reduce instead would put their Sinkhorn on the path whenever that all-reduce's
+bytes come first. `mix_finish`'s one block still waits on its SM, but for the spread of the four ranks' `hc_project` ends (typically
+20 to 30 µs), not for another rank's whole up kernel; with the task queue below, a block whose SM it holds costs little. Steps of
+17 rows or more keep `mix_allreduce`.
+- Measured on four Sparks: the pair alone within 0.5 µs of the old collective at 1, 9 and 16 rows; in serving, with the same greedy
+  texts at 1, 2, 4 and 8 users, steps 0.07 ms longer on average at 1 to 16 rows (by step size -0.25 to +0.45 ms). Outputs
+  bit-identical.
+
+**The experts' up kernel takes its tasks from a queue in steps of 2 to 16 rows** (`MoeCfg::dyn`; `DSGB10_MOE_QUEUE=0` is the
+test control: fixed shares). Past the first wave a block takes the next task when it is free. With fixed shares (block b: tasks b,
+b + 48, ...) a block whose SM is taken when the kernel starts (by the mix collective above, or any other kernel that keeps one)
+does its 1/48 of the tasks alone once the other 47 have ended; with the queue it finds only its first task left. A task's output
+does not depend on the block that runs it, so the bits are the same. At one row the queue measures the same as fixed shares (see
+"What remains" below) and stays off there.
+- Measured, the kernel alone on one Spark with one SM held for its length (16 rows, 40 and 54 experts): fixed shares 149 µs
+  longer, the queue 3 to 5 µs; with no SM held the queue is 2 to 3 µs faster (`TK_NARROW=1 test_kernels "" nmoe`).
+- Measured on four Sparks, the same greedy texts at 1, 2, 4 and 8 users: 0.35 to 1.28 ms less a step at every row count from 9 to
+  16 rows, 0.46 ms less on average at 2 to 16 rows; steps of 17 rows or more unchanged. Outputs bit-identical.
+
 **Collectives.** Per decode step: 40 × (allgather_attn + 2 allreduce_hc), 4 for the two Engram
-layers, and the sampling: 125 on the main stream, in the same order on every rank, plus 40
-`mix_allreduce` on `sa`, each forked after the attention's all-reduce and joined before the FFN's,
+layers, and the sampling: 125 on the main stream, in the same order on every rank, plus 40 on `sa`
+(`mix_allreduce`; at 1 to 16 rows `hc_project_post`'s post, consumed by `mix_finish`), each forked after the attention's all-reduce and joined before the FFN's,
 so nothing else takes a sequence number in between. They are kernels over the ring's device
 channel ([ring.md](ring.md)): at most 48 blocks when they wait (the all-reduce has 40; a mix
 collective has ended before it starts), sizes in multiples of 16 bytes.
@@ -3695,7 +3722,8 @@ step, and identical to the run with the 1 GiB cache):
     - A task queue (`MoeCfg::dyn`: past the first wave a task goes to whichever CTA is free)
       measured the same as the static schedule (bench_chain at one row 18.685 → 18.685 and
       18.427 → 18.411 ms; `k_moe_up` ends 125.4 against 125.6 µs after the gate over 600 layers).
-      It stays behind the option, off, tested bit-exact at 1–8 rows.
+      It stays behind the option, off, tested bit-exact at 1–8 rows. In steps of 2 to 16 rows it is on, where the mix
+      collective can hold an SM for another rank's whole up kernel ([The step](#the-step)).
 - **Mixes: done.** Each rank projects its 5,120 columns and the partial sums are added across the
   ranks off the path ([The step](#the-step)): exclusive time 0.30 → 0.01 ms at k = 1 and 0.9 → 0.3
   ms at k = 6, hc_fn reads 157 → 39 MB per step, the decode loop 0.34 ms faster. The 0.5 MB a
