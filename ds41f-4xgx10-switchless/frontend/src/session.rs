@@ -1300,6 +1300,12 @@ impl SessionTable {
         (self.bytes(), self.sessions.len(), self.sessions.values().map(|s| s.n_hist as usize).sum())
     }
 
+    /// How many sessions are in a request now (tests).
+    #[cfg(test)]
+    pub fn busy_count(&self) -> usize {
+        self.sessions.values().filter(|s| s.busy).count()
+    }
+
     pub fn len(&self) -> usize {
         self.sessions.len()
     }

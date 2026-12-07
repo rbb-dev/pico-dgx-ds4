@@ -112,14 +112,16 @@ pub const DEFAULT_FRONT_IMAGE_MIB: usize = 400;
 /// cap adds a margin of 10 % over the sum of the three.
 pub const FRONT_BASE_MIB: usize = 107;
 
-/// The session table's bound that follows from the one memory cap `--front-mib`: the cap is (base + table +
-/// image rows in flight) x 1.1, so the table is the cap over 1.1, less the base and the image rows. 0 (no cap): 0 (no bound). Never
-/// less than 16 MiB, so that a small cap bounds the table instead of switching its bound off.
+/// The session table's bound that follows from the one memory cap `--front-mib`: the cap is (base + table) x 1.1, and the
+/// table's bound holds the image rows in flight too (counted up to `--front-image-mib`, `SessionTable::set_image_bytes`), so the
+/// table is the cap over 1.1 less the base: with every image byte in flight the sessions keep the bound less `image_mib`. 0 (no
+/// cap): 0 (no bound). Never less than 16 MiB more than the image rows, so that a small cap bounds the table instead of switching
+/// its bound off.
 pub fn table_mib_from_front(front_mib: usize, image_mib: usize) -> usize {
     if front_mib == 0 {
         return 0;
     }
-    (front_mib * 10 / 11).saturating_sub(FRONT_BASE_MIB + image_mib).max(16)
+    (front_mib * 10 / 11).saturating_sub(FRONT_BASE_MIB).max(image_mib + 16)
 }
 /// How often the process's memory is read against `front_mib`.
 pub const FRONT_WATCH_EVERY: Duration = Duration::from_secs(10);
@@ -495,6 +497,54 @@ fn models_body(names: &[String], max_len: Option<u32>) -> Value {
         .map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "dsgb10", "root": id, "max_model_len": max_len}))
         .collect();
     json!({"object": "list", "data": data})
+}
+
+/// A request refused before its SUBMIT reached the engine: the engine's copy of the conversation is as it was, so the session is
+/// given up (out of the request, kept if it has finished a turn), never abandoned (abandoning forgets a conversation the engine still
+/// holds, so its next turn would be read again from the start). A session that never finished a turn (a fork, a new conversation) is
+/// dropped by `give_up`; the engine never had it, so nothing is released.
+fn unsent(app: &App, session_id: u64) {
+    app.sessions.lock().unwrap().give_up(session_id);
+}
+
+/// The session a request planned, from its plan to its SUBMIT. A request that ends in between (an error, or a client that leaves
+/// while its prompt is tokenised: hyper drops the handler) gives the session up when this is dropped, once (`unsent`); it never stays
+/// in a request forever (never evicted, never continued in place, a fork's base pinned). `sent` hands the session to the request.
+/// Made on the planning thread and sent with the plan, so a plan nobody reads (the request gone before or after the plan was put in
+/// the channel) is given up when the channel drops it.
+struct Planned {
+    app: Arc<App>,
+    session_id: u64,
+    armed: bool,
+}
+
+impl Planned {
+    fn sent(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Planned {
+    fn drop(&mut self) {
+        if self.armed {
+            unsent(&self.app, self.session_id);
+        }
+    }
+}
+
+/// `plan_shared` on a blocking thread, the sessions it evicts released on the engine there; the plan comes with its `Planned`.
+async fn plan_owned(app: &Arc<App>, text: String, ablit: bool, keys: Vec<ImageKey>) -> Result<(crate::session::Plan, Planned), ApiError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app2 = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let (plan, released) = crate::session::plan_shared(&app2.sessions, &text, &app2.tok, app2.cfg.tokenize_threads, ablit, &keys);
+        for s in released {
+            app2.engine.release(s);
+        }
+        let planned = Planned { app: app2.clone(), session_id: plan.session_id, armed: true };
+        let _ = tx.send((plan, planned)); // a request already gone: the pair is dropped here, and `planned` gives the session up
+    });
+    rx.await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), format!("the plan was not made: {e}")))
 }
 
 /// The room left for output of a prompt of `prompt_len` ids in a window of `ctx` (the engine's HELLO value), under the
@@ -1409,16 +1459,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         t.keep_for(info.keep_positions, info.max_context);
         t.set_image_bytes(app.image_rows.image_bytes());
     }
-    let (plan, released) = {
-        let app2 = app.clone();
-        let text = p.prompt.clone();
-        tokio::task::spawn_blocking(move || crate::session::plan_shared(&app2.sessions, &text, &app2.tok, app2.cfg.tokenize_threads, ablit, &[]))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
-    };
-    for s in released {
-        app.engine.release(s);
-    }
+    let (plan, planned) = plan_owned(app, p.prompt.clone(), ablit, Vec::new()).await?;
     let ctx = info.max_context as usize;
     let describe = plan.describe(p.prompt.len());
     let (session_id, base_session_id, epoch, hint) = (plan.session_id, plan.base_session_id, plan.epoch, plan.from.ids);
@@ -1427,7 +1468,6 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (from, state, ids) = if prefix || plan.from == Cut::START { (plan.from, plan.state, plan.suffix) } else { (Cut::START, Resume::start(), whole_ids(app, &p.prompt).await?) };
     let n_prompt = from.ids as usize + ids.len();
     let Some(max_new) = reply_room(ctx, n_prompt, p.max_tokens) else {
-        app.sessions.lock().unwrap().abandon(session_id);
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
@@ -1463,11 +1503,11 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
     let submit = Submit { prompt: ids.clone(), prefix: prefix.then_some((epoch, from.ids)), ..template };
     let (req_id, rx) = match app.engine.submit(submit, meta) {
-        Ok(x) => x,
-        Err(e) => {
-            app.sessions.lock().unwrap().abandon(session_id);
-            return Err(unavailable(e));
+        Ok(x) => {
+            planned.sent();
+            x
         }
+        Err(e) => return Err(unavailable(e)), // `planned` gives the session up
     };
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
     eprintln!("req {req_id} plan: {describe}");
@@ -1551,12 +1591,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         t.keep_for(info.keep_positions, info.max_context);
         t.set_image_bytes(app.image_rows.image_bytes());
     }
-    let (plan, released) = {
-        let (app2, text, keys) = (app.clone(), text.clone(), keys.clone());
-        tokio::task::spawn_blocking(move || crate::session::plan_shared(&app2.sessions, &text, &app2.tok, app2.cfg.tokenize_threads, ablit, &keys))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
-    };
+    let (plan, planned) = plan_owned(app, text.clone(), ablit, keys.clone()).await?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
     // the encoder has said what the images really take: hold that, not the estimate
     if let Some(held) = &p.rows_held {
@@ -1569,25 +1604,15 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         // the table's cap sees the pixels now held
         app.sessions.lock().unwrap().set_image_bytes(app.image_rows.image_bytes());
     }
-    for s in released {
-        app.engine.release(s);
-    }
     let ctx = info.max_context as usize;
     let describe = plan.describe(text.len());
     let (session_id, base_session_id, hint) = (plan.session_id, plan.base_session_id, plan.from.ids);
     // The image spans are positions in the whole prompt, so a request with images carries its whole prompt.
     let ids = if plan.from == Cut::START { plan.suffix } else { whole_ids(app, &text).await? };
     let Some(max_new) = reply_room(ctx, ids.len(), p.max_tokens) else {
-        app.sessions.lock().unwrap().abandon(session_id);
         return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
     };
-    let starts = match crate::vision::span_starts(&ids, &enc.rows) {
-        Ok(s) => s,
-        Err(e) => {
-            app.sessions.lock().unwrap().abandon(session_id);
-            return Err(bad(e));
-        }
-    };
+    let starts = crate::vision::span_starts(&ids, &enc.rows).map_err(bad)?;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
@@ -1622,11 +1647,11 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let repair_images = (app.repair.on() && start == ThinkingMode::Thinking).then(|| payload.clone());
     let submit = Submit { prompt: ids.clone(), images: Some(payload), ..template };
     let (req_id, rx) = match app.engine.submit(submit, meta) {
-        Ok(x) => x,
-        Err(e) => {
-            app.sessions.lock().unwrap().abandon(session_id);
-            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
+        Ok(x) => {
+            planned.sent();
+            x
         }
+        Err(e) => return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e)), // `planned` gives the session up
     };
     eprintln!("req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; plan: {describe}");
     Ok(Gen {
@@ -2380,10 +2405,22 @@ pub(crate) mod tests {
 
     #[test]
     fn the_table_bound_follows_the_one_memory_cap() {
-        assert_eq!(table_mib_from_front(840, 400), 256, "840 MiB: the formula's example, 30M tokens at 8.8 B a token");
+        // the bound holds the image rows in flight (set_image_bytes counts them against it): with all 400 MiB of them in flight the
+        // sessions keep 256, the formula's example (30M tokens at 8.8 B a token); taking the rows out here as well counted them twice
+        assert_eq!(table_mib_from_front(840, 400), 656, "840 MiB: 256 for the sessions with every image byte in flight");
         assert_eq!(table_mib_from_front(0, 400), 0, "no cap, no derived bound");
-        assert_eq!(table_mib_from_front(300, 400), 16, "a cap under the base and the image rows still bounds the table");
-        assert_eq!(table_mib_from_front(1100, 400), 493);
+        assert_eq!(table_mib_from_front(300, 400), 416, "a cap under the base and the image rows still leaves the sessions 16 MiB");
+        assert_eq!(table_mib_from_front(1100, 400), 893);
+    }
+
+    #[test]
+    fn images_in_flight_do_not_push_out_sessions_the_cap_leaves_room_for() {
+        // the live flags (--front-mib 840, the default 400 MiB of image rows): 250 MiB of sessions and 250 MiB of images in
+        // flight fit (107 + 500) x 1.1 = 668 MiB < 840, so nothing may be evicted
+        let mut t = crate::session::SessionTable::new(1 << 20, 1 << 40);
+        t.set_byte_limits(table_mib_from_front(840, 400) << 20, 400 << 20);
+        t.set_image_bytes(250 << 20);
+        assert!(t.bytes() + (250 << 20) <= table_mib_from_front(840, 400) << 20, "room for 250 MiB of sessions beside the images");
     }
 
     #[test]

@@ -32,6 +32,11 @@ async fn rig(tag: &str, mock_version: u32) -> Rig {
 
 /// `rig`, with `prefix` false as `--no-prefix` is: the front-end says version 4 whatever the engine speaks.
 async fn rig_with(tag: &str, mock_version: u32, prefix: bool) -> Rig {
+    rig_full(tag, mock_version, prefix, 1 << 20).await
+}
+
+/// `rig_with`, the mock engine's window `max_context` tokens.
+async fn rig_full(tag: &str, mock_version: u32, prefix: bool, max_context: u32) -> Rig {
     let tok = Arc::new(crate::tokenizer::synthetic::tokenizer());
     let path = std::env::temp_dir().join(format!("dsfront-prefix-{}-{tag}.sock", std::process::id()));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -40,7 +45,7 @@ async fn rig_with(tag: &str, mock_version: u32, prefix: bool) -> Rig {
         tok: tok.clone(),
         delay: Duration::ZERO,
         prefill_tok_per_s: 0.0,
-        max_context: 1 << 20,
+        max_context,
         version: mock_version,
         seen: Some(seen.clone()),
     };
@@ -73,6 +78,20 @@ async fn post(addr: std::net::SocketAddr, body: Value) -> Value {
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     assert!(head.starts_with("HTTP/1.1 200"), "{text}");
     serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
+}
+
+/// A whole chat request body; the answer's status line and body, whatever the status.
+async fn post_any(addr: std::net::SocketAddr, body: Value) -> (String, String) {
+    let body = body.to_string();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut got)).await.expect("no answer within 20 s").unwrap();
+    let text = String::from_utf8_lossy(&got).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    (head.lines().next().unwrap_or_default().to_string(), body.to_string())
 }
 
 fn reply_of(v: &Value) -> String {
@@ -361,3 +380,59 @@ async fn a_closed_reasoning_streams_the_answer_as_content() {
     let m = &v["choices"][0]["message"];
     assert_eq!(m["reasoning_content"].as_str(), Some("Hello there."), "continued: the reply is still reasoning: {v}");
 }
+
+/// A turn refused before it reaches the engine (its prompt does not fit the window) changes nothing the engine holds, so the
+/// conversation is kept: the next turn that fits continues it in place, its prefix named, not read again from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_refused_before_the_engine_keeps_the_conversation() {
+    let r = rig_full("refused", VERSION_PREFIX, true, 2_000).await;
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let long: String = (0..4_000).map(|i| format!("w{i} ")).collect();
+    let (status, body) = post_any(r.addr, json!({"max_tokens": 300, "messages":
+        [{"role": "user", "content": U1}, {"role": "assistant", "content": reply_of(&a)}, {"role": "user", "content": long}]})).await;
+    assert!(status.starts_with("HTTP/1.1 400"), "a prompt over the window is the client's error: {status} {body}");
+    assert_eq!(submits(&r).len(), 1, "the refused turn never reached the engine");
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    assert_eq!(reply_of(&b), format!("Mock reply to: {U2}"));
+    let s = submits(&r);
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert_eq!(s[1].0, s[0].0, "the same session as the first turn");
+    assert!(s[1].2.is_some(), "the next turn continues the kept conversation, its prefix named: {s:?}");
+}
+
+/// A request dropped while its plan is made (a client that leaves while its prompt is tokenised: hyper drops the handler) leaves no
+/// session in a request, whether the request was gone before the plan was put in the channel or after (the pair is dropped unread).
+/// Without the give-up (control: plan_shared awaited directly) the session stays in a request: never evicted, never continued in
+/// place. A plan left unread in the channel is given up too, not only a plan whose send failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_whose_request_was_dropped_is_given_up() {
+    let r = rig("dropped", VERSION_PREFIX).await;
+    let text = format!("<｜begin▁of▁sentence｜><｜User｜>{U1}<｜Assistant｜></think>");
+    // polled once (the plan starts on its blocking thread), then dropped before the plan comes back
+    let _ = tokio::time::timeout(Duration::ZERO, plan_owned(&r.app, text.clone(), false, Vec::new())).await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // the plan of a short prompt is made in milliseconds
+    assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 0, "no session is left in a request");
+    // the same for a plan dropped after it came back, before its SUBMIT (the guard)
+    let (_plan, planned) = plan_owned(&r.app, text, false, Vec::new()).await.ok().expect("the plan is made");
+    assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 1);
+    drop(planned);
+    assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 0, "the guard gave the session up");
+}
+
+/// End to end: a non-streaming client that hangs up while its (long) prompt is planned leaves no session in a request. hyper drops
+/// the handler when the client leaves, and the guard gives up the session the plan marked busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_leaves_during_planning_leaves_no_session_busy() {
+    let r = rig("leaves", VERSION_PREFIX).await;
+    let long: String = (0..400_000).map(|i| format!("w{i} ")).collect(); // planning (tokenising) takes a while
+    let body = json!({"messages": [{"role": "user", "content": long}], "max_tokens": 5}).to_string();
+    let mut s = TcpStream::connect(r.addr).await.unwrap();
+    let head = format!("POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await; // the request is being planned
+    drop(s); // the client leaves
+    tokio::time::sleep(Duration::from_secs(8)).await; // the plan ends; nothing is waiting for it
+    assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 0, "no session is left in a request");
+}
+
