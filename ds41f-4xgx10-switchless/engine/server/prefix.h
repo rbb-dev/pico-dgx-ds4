@@ -125,7 +125,7 @@ struct KeptRec {
   uint64_t ids_sum = 0;   // the ids file's sum (its header's), 0 when ids_n is 0
   uint64_t ids_seq = 0;   // the ids file's seq (<handle>.<seq>.ids), 0 when ids_n is 0
   std::vector<int32_t> enc_snaps;
-  int32_t pe_enc = -1;       // the encoder's snapshot before its last prompt's end (Session::pe_enc)
+  int32_t pe_enc = -1;       // the snapshot its last prompt sent again restarts from (Session::pe_enc)
   std::vector<KeptImg> img;  // the images in its history (Session::img), in order: without them a restart reuses it only up to the first
 #ifdef PICO_OLD_RULES
   std::vector<int32_t> ids;  // without the rule: the record carries every history

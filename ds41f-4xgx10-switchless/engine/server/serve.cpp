@@ -60,6 +60,7 @@
 #include "server/turns.h"
 #include "server/wait_note.h"
 #include "server/win_snaps.h"
+#include "server/resend.h"
 #include "server/vit_sched.h"
 
 #include <poll.h>
@@ -541,9 +542,10 @@ struct Session {
   uint64_t used = 0;           // LRU clock
   uint64_t ids_used = 0;       // the LRU clock when a request last read it (as its own or as a fork's base): which ids stay in memory
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
-  // CED: the encoder's snapshot 128 positions before its last prompt's end, when that prompt's length is even (-1: none). A request
-  // that sends the prompt again restarts at most at its length - 1, an odd position, which no window snapshot gives (one keeps no
-  // carry); the decoder's rings hold only the replay's 128 positions, so this one is the latest it can restart from.
+  // The snapshot a request that sends its last prompt again restarts from, when that prompt's length n is even (-1: none; resend.h):
+  // it has n - 1 ids in common, an odd position, which no window snapshot gives (one keeps no carry). When the prompt ran every layer:
+  // at its own restart point for a turn of fewer than 128 new positions (a prompt that edits those restarts there too), else at
+  // n - 2; with CED else the encoder's snapshot at n - 128 (the decoder's rings hold only the replay's 128 positions).
   int pe_enc = -1;
   int fork_snap = winsnaps::kNone;  // its fork point (win_snaps.h), whether or not the store still holds the snapshot; not kept over a restart
   int lo = 0, clo = 0, w = 0;  // the live state's exact ranges (the comment at the top)
@@ -560,7 +562,7 @@ struct Session {
 // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
 // whole or not at all): a header, then each session (prefix.h's KeptRec): id, handle, restart ranges, LRU clock and time,
 // factor and owner, epoch, the count and sum of its ids file (the ids are in that file, not here), encoder-only snapshots.
-// format 4: each session holds the epoch, the ids file's name (the ids are in that file), its images and its encoder snapshot at the
+// format 4: each session holds the epoch, the ids file's name (the ids are in that file), its images and the snapshot its last prompt
 // last prompt's end
 constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '4'};
 struct SrvHeader {
@@ -1552,9 +1554,8 @@ class Server {
     if (live) consider(ring((int)s.hist.size(), s.lo, s.clo, s.w, s.dec_lo), kLive, -1);
     if (info.end_pos >= 0) consider(ring(info.end_pos, s.end_lo, s.end_clo, s.end_w, s.end_dec_lo), kEnd, -1);
     for (const int sn : info.snaps) {
-      const int q = sn & 1 ? sn - 1 : sn;
-      if (q <= p && usable(q, std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) == s.enc_snaps.end()))
-        consider(q, kSnap, sn);
+      const int q = resend::from_snap(sn, p, n, std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) != s.enc_snaps.end(), o_.ced);
+      if (q >= 0) consider(q, kSnap, sn);
     }
     return best;
   }
@@ -2844,37 +2845,41 @@ class Server {
     return true;
   }
 
-  // CED: the encoder's snapshot at e = n - 128 for a first run's prompt of even length n (Session::pe_enc). Sent again, the prompt
-  // has n - 1 positions in common with the history: an odd restart point needs the ratio-2 carry, which a window snapshot does not
-  // keep, and n - 2 needs the decoder's ring at n - 129, which the replay never wrote. From e the request runs a CED turn of 128
-  // positions (the encoder from e, the decoder replayed over [n - 128, n)), the same turn the cold prompt ends with. Taken from the
-  // working ring, which still holds [e - 128, e) of the encoder's layers when nothing below e - 128 is missing (lo) or overwritten
-  // (w); it holds no valid decoder rows, so it is an encoder snapshot (Session::enc_snaps). One at e that the session holds already
-  // (a multiple of snap_every the prefill took) is only kept. The previous prompt's one goes in the same command, as pe_snap's does,
-  // unless the session keeps it for another reason (its fork point, a multiple of snap_every).
-  void pe_enc_snap(const Flight& f, Session* S, int s, int n) {
-    constexpr int kRows = 128;  // positions a window snapshot holds; the working ring holds twice as many
-    const int e = n - kReplay;
-    const bool want = o_.ced && n % 2 == 0 && e >= kRows && e - kRows >= std::max(S->lo, S->w - 2 * kRows);
+  // The snapshot a first run's prompt of even length n leaves for the same prompt sent again (Session::pe_enc, resend.h's rule): a
+  // snapshot of every layer at the run's restart point q or at n - 2, or the encoder's at n - 128. Taken from the working ring when
+  // the session does not hold one there; the ring holds no valid decoder rows below n - 128 after a CED run, so that one is an
+  // encoder snapshot (Session::enc_snaps). Read before pe_snap's command, which keeps the previous prompt's end snapshot when it is
+  // this point (a short turn that restarted from it).
+  resend::Point resend_point(const Flight& f, const Reader& r, const Session& S, int n) const {
+    const std::vector<int> held = m_.state_info(S.h).snaps;
+    const int q = f.q;
+    const bool q_full = std::find(held.begin(), held.end(), q) != held.end() &&
+                        std::find(S.enc_snaps.begin(), S.enc_snaps.end(), q) == S.enc_snaps.end();
+    return resend::point(n, q, r.ced, o_.ced, S.lo, S.w, S.dec_lo, q_full);
+  }
+  // The point in place of the previous prompt's: one the session holds already (a multiple of snap_every the prefill took, the run's
+  // restart point) is only kept. The previous one goes in the same command, as pe_snap's does, unless the session keeps it for
+  // another reason (its fork point, a multiple of snap_every, the snapshot at this prompt's end).
+  void pe_enc_snap(const Flight& f, Session* S, int s, const resend::Point& rp) {
     const int old = S->pe_enc;
     S->pe_enc = -1;
-    if (old < 0 && !want) return;
+    if (old < 0 && rp.at < 0) return;
     const std::vector<int> held = m_.state_info(S->h).snaps;
     auto has = [&](int x) { return std::find(held.begin(), held.end(), x) != held.end(); };
     Cmd c{};
     c.op = kCmdState;
     c.slot = s;
-    if (old >= 0 && !(want && old == e) && old != S->pe_snap && old != S->fork_snap && old % o_.snap_every != 0 && has(old)) {
+    if (old >= 0 && old != rp.at && old != S->pe_snap && old != S->fork_snap && old % o_.snap_every != 0 && has(old)) {
       c.ops[c.n_ops++] = {kStDropSnap, S->h, old, 0};
       S->enc_snaps.erase(std::remove(S->enc_snaps.begin(), S->enc_snaps.end(), old), S->enc_snaps.end());
     }
-    if (want) {
-      if (!has(e)) {
-        c.ops[c.n_ops++] = {kStSnap, S->h, e, 0};
+    if (rp.at >= 0) {
+      if (!has(rp.at)) {
+        c.ops[c.n_ops++] = {kStSnap, S->h, rp.at, 0};
         room_for_bookmarks(1, {}, f.rq.h.session_id, bk(f.rq.h, f.fac));
-        if (std::find(S->enc_snaps.begin(), S->enc_snaps.end(), e) == S->enc_snaps.end()) S->enc_snaps.push_back(e);
+        if (rp.enc && std::find(S->enc_snaps.begin(), S->enc_snaps.end(), rp.at) == S->enc_snaps.end()) S->enc_snaps.push_back(rp.at);
       }
-      S->pe_enc = e;
+      S->pe_enc = rp.at;
     }
     if (c.n_ops) issue(c);
   }
@@ -2923,17 +2928,18 @@ class Server {
     tu.tail_ms = 1e3 * (now_s() - t_first);
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
     // not what was generated after it (an agent dropping the reasoning, say) restarts there
+    const resend::Point rp = resume ? resend::Point{} : resend_point(f, r, *S, n);
     if (!resume && n >= 128 && n % o_.snap_every != 0 && n != S->pe_snap) {
       Cmd c{};
       c.op = kCmdState;
       c.slot = s;
-      if (S->pe_snap >= 0) c.ops[c.n_ops++] = {kStDropSnap, S->h, S->pe_snap, 0};
+      if (S->pe_snap >= 0 && S->pe_snap != rp.at) c.ops[c.n_ops++] = {kStDropSnap, S->h, S->pe_snap, 0};
       c.ops[c.n_ops++] = {kStSnap, S->h, n, 0};
       S->pe_snap = n;
       room_for_bookmarks(1, {}, h.session_id, bk(h, f.fac));
       issue(c);
     }
-    if (!resume) pe_enc_snap(f, S, s, n);
+    if (!resume) pe_enc_snap(f, S, s, rp);
     if (stop_id(f, tok0)) return ended(f, fe::kStop);
     if ((int)f.out.size() >= (int)h.max_new_tokens) return ended(f, fe::kLength);
     return true;
