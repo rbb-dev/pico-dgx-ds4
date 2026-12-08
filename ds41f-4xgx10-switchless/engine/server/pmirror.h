@@ -25,10 +25,14 @@
 // (one host all-gather of 16 bytes a rank). Where any rank's does not, the whole prompt goes, on every rank alike: a mirror
 // out of step costs the bytes, never a wrong history.
 //
-// DSGB10_COPY_DELTA=2 is the audit: rank 0 decides as with 1, the whole prompt goes as with 0, and every rank reads its mirror back
-// from the device and compares it with the prompt below the position 1 would have sent from (one line a rank a request).
+// DSGB10_COPY_DELTA=2 is the audit, a test setting: everything 1 does (the tail goes and is set on 1's device path), then on every
+// rank the state that path left (the mirror's length, its tokens, a hash of its table, read back from the device) is compared with a
+// reference: the whole prompt (a second payload) set from 0 the way 0 sets it, read back the same way. One pmirror-audit line a rank
+// a tail (tokens_plan, audit_tail, audit_line); the reference's state is the one the request goes on with.
 //
 // Only rank 0 reads the variable; the other ranks follow the command (Cmd::mir_*), so its value need not be set on them.
+// Built with -DPICO_PMAUDIT_V1 tokens_plan is 8aa2c0d's (the audit sent the whole prompt, so 1's device path never ran under it, and
+// nothing compared the length or the table): tests/pmaudit_test.cpp's cases marked RED fail.
 // Built with -DPICO_OLD_PMIRROR send_from is the rule of before (the whole prompt whenever copy drafting is on) and the test's
 // cases that count the tokens sent fail. Built with -DPICO_PMIRROR_NAIVE the records are not read (the prompt goes from the end
 // of what it shares with the session's history, whatever the slot's mirror holds) and the cases that compare the ranks' mirrors
@@ -37,6 +41,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace pmirror {
@@ -168,6 +173,107 @@ inline int first_diff(const int32_t* a, const int32_t* b, int n) {
   int i = 0;
   while (i < n && a[i] == b[i]) ++i;
   return i;
+}
+
+// ---- one rank's kCmdTokens (cmd.cpp tokens_first, tokens_set, tokens_audit) ----------------------------------------------------
+// What every rank does with the payload, from the command's fields and the ranks' answers (agreed: every rank's record agrees with
+// mir_base; false when the command names none). The same on every rank, so the payloads that follow are the same collectives.
+struct Plan {
+  int from = 0;        // the payload is the prompt's positions [from, pos0 + n)
+  bool tail = false;   // a tail onto a mirror that holds the rest: Model::set_tokens' mirror_whole (1's device path)
+  bool audit = false;  // DSGB10_COPY_DELTA=2 on that tail: the whole prompt follows as a second payload and audit_tail runs
+};
+inline Plan tokens_plan(int pos0, uint64_t mir_base, int32_t mir_audit, bool agreed) {
+  Plan p;
+  p.from = pos0;
+  if (!mir_base) return p;  // the tokens as ever: switch off, copy drafting off, or a prompt that goes whole
+#ifdef PICO_PMAUDIT_V1
+  if (!agreed || mir_audit) p.from = 0;  // 8aa2c0d: the audit sent the whole prompt and set it plainly
+  p.tail = p.from > 0;
+#else
+  if (!agreed) p.from = 0;  // a rank's record differs: the whole prompt, set plainly
+  p.tail = p.from > 0;
+  p.audit = p.tail && mir_audit != 0;
+#endif
+  return p;
+}
+
+// FNV-1a, 64 bits, over n bytes (the audit's hashes of a mirror and of a table).
+inline uint64_t fnv(const void* p, size_t n) {
+  uint64_t h = 1469598103934665603ull;
+  const uint8_t* b = static_cast<const uint8_t*>(p);
+  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+
+// A slot's copy mirror as a rank's device holds it (Model::mirror_state): its length, its first positions, its table's words.
+struct Mirror {
+  bool on = false;  // the slot has a mirror (copy drafting on, a unit with a cap)
+  int32_t len = 0;
+  std::vector<int32_t> tok;
+  std::vector<uint32_t> tab;
+};
+struct Look {
+  bool on = false;
+  int32_t len = 0, n = 0;  // n: the mirror's positions read (the prompt's, at most the mirror's cap)
+  uint64_t tok = 0, tab = 0;
+  size_t words = 0;
+};
+inline Look look(const Mirror& m) {
+  Look l;
+  l.on = m.on, l.len = m.len, l.n = (int32_t)m.tok.size(), l.words = m.tab.size();
+  l.tok = fnv(m.tok.data(), m.tok.size() * 4), l.tab = fnv(m.tab.data(), m.tab.size() * 4);
+  return l;
+}
+// The audit of one rank: `tail` the state 1's device path left, `ref` the whole prompt's set from 0 (0's path) on the same device.
+struct Audit {
+  Look tail, ref;
+  int at = 0;                  // the first position the tail's mirror is not the prompt's (tail.n: none)
+  int32_t held = 0, want = 0;  // what the mirror and the prompt hold there
+  bool empty() const { return !tail.on || tail.n <= 0; }
+  bool equal() const {
+    return !empty() && ref.on && at == tail.n && tail.len == ref.len && tail.n == ref.n && tail.tok == ref.tok &&
+           tail.words == ref.words && tail.tab == ref.tab;
+  }
+};
+// Dev: void set(int pos0, int n, const int32_t* t, bool whole) (Model::set_tokens); Mirror read(int n) (Model::mirror_state).
+// Called right after the tail's own set; `whole` is the prompt's n positions (-1 at images), as 0 would have sent them.
+template <class Dev>
+Audit audit_tail(Dev& d, const int32_t* whole, int n) {
+  Audit a;
+  {
+    const Mirror x = d.read(n);
+    a.tail = look(x);
+    a.at = first_diff(x.tok.data(), whole, a.tail.n);
+    if (a.at < a.tail.n) a.held = x.tok[a.at], a.want = whole[a.at];
+  }
+  d.set(0, n, whole, false);  // the reference, and the state the request goes on with: the switch off's set
+  a.ref = look(d.read(n));
+  return a;
+}
+// The audit's line (pm_check.py and tests/pmirror_ab.py read it): "pmirror-audit: req Q rank R slot S: a tail from P: the mirror" then
+// "'s first N positions equal ..." (N > 0), "... DIFFERS ..." or "... EMPTY ...".
+// (Q: rank 0's request id, the one its "serve: req Q pmirror:" line names; the workers have it from the audit's payload.)
+inline int audit_line(char* buf, size_t cap, uint64_t req, int rank, int slot, int pos0, const Audit& a) {
+  const int k =
+      std::snprintf(buf, cap, "pmirror-audit: req %llu rank %d slot %d: a tail from %d: the mirror", (unsigned long long)req, rank, slot, pos0);
+  if (k < 0 || (size_t)k >= cap) return k;
+  char* b = buf + k;
+  const size_t c = cap - (size_t)k;
+  if (a.empty())
+    return k + std::snprintf(b, c, " holds no position to compare (EMPTY: copy drafting off or no mirror on this rank)");
+  if (a.equal())
+    return k + std::snprintf(b, c, "'s first %d positions equal the prompt's; length %d, mirror %016llx, table %016llx (%zu words): the "
+                                   "same as the whole prompt's set from 0",
+                             a.tail.n, a.tail.len, (unsigned long long)a.tail.tok, (unsigned long long)a.tail.tab, a.tail.words);
+  if (a.at < a.tail.n)
+    return k + std::snprintf(b, c, " DIFFERS at position %d (it holds %d, the prompt %d); length %d / %d, table %016llx / %016llx (the "
+                                   "tail's / the whole prompt's set)",
+                             a.at, a.held, a.want, a.tail.len, a.ref.len, (unsigned long long)a.tail.tab, (unsigned long long)a.ref.tab);
+  return k + std::snprintf(b, c, " DIFFERS from the whole prompt's set though its %d positions equal the prompt's: length %d / %d, "
+                                 "mirror %016llx / %016llx, table %016llx / %016llx (%zu / %zu words) (the tail's / the whole prompt's)",
+                           a.tail.n, a.tail.len, a.ref.len, (unsigned long long)a.tail.tok, (unsigned long long)a.ref.tok,
+                           (unsigned long long)a.tail.tab, (unsigned long long)a.ref.tab, a.tail.words, a.ref.words);
 }
 
 }  // namespace pmirror

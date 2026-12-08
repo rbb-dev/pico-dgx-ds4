@@ -434,6 +434,16 @@ class Model {
   // The first n tokens of the current slot's copy mirror (fewer when it holds fewer positions; none without copy drafting), read
   // back from the device after the stream's queued work. A test instrument (DSGB10_COPY_DELTA=2): it waits for the device.
   std::vector<int32_t> mirror_tokens(int n);
+  // The current slot's copy mirror as the device holds it, after the stream's queued work: its length, its first n tokens (fewer
+  // past its cap) and its table's words; on = false without copy drafting or a mirror. A test instrument (DSGB10_COPY_DELTA=2,
+  // server/pmirror.h audit_tail): it waits for the device. Host code only (model/mirror_state.cpp).
+  struct MirrorState {
+    bool on = false;
+    int32_t len = 0;
+    std::vector<int32_t> tok;
+    std::vector<uint32_t> tab;
+  };
+  MirrorState mirror_state(int n);
   // Vision (docs/vision.md): image spans [lo[i], hi[i]) of the current slot's sequence, whose rows are flight `key`'s in the
   // store (image_take, image_fill): used by its prefill chunks until set_images(0, ...) (which leaves the rows where they
   // are): the rows replace the embeddings there, the span routes with ffn.gate.bias_vl and Engram leaves it alone. The

@@ -731,8 +731,9 @@ class Server {
                     "(the whole prompt when the slot held another history, or a rank's record of it differs); each rank makes the mirror's "
                     "table from its own mirror as the whole prompt makes it\n", pmirror::kEnv);
       else if (pm_mode_ == pmirror::kAudit)
-        std::printf("serve: %s=2 (the audit, a test setting): the whole prompt goes as with 0, and every rank reads its copy mirror back and "
-                    "compares it with the prompt below the position 1 would send from: one pmirror-audit line a rank a request\n", pmirror::kEnv);
+        std::printf("serve: %s=2 (the audit, a test setting): the prompt goes and is set as with 1; after a tail every rank reads its copy "
+                    "mirror back (length, tokens, table hash), sets the whole prompt from 0 as 0 does and compares the two: one "
+                    "pmirror-audit line a rank a tail\n", pmirror::kEnv);
     }
 #ifdef DSGB10_TEST_FAULTS
     if (const char* g = std::getenv("DSGB10_LOAN_GATE")) {  // the same values as CONFIG test_loan_gate: 0 the build's rule, 1 not asked for, 2 the old gate
@@ -2676,18 +2677,26 @@ class Server {
       m_.mark(1);
       if (fork_base_ >= 0) split_note(fork_base_), fork_base_ = -1;  // the fork's setup is done: its base, left alone above the fork point, is split again
       const double t_tok = now_s();
-      // c.pos0; 0 when the command names a set (mir_base) and a rank's record of the slot differs, or for the audit: the whole prompt
+      // c.pos0; 0 when the command names a set (mir_base) and a rank's record of the slot differs: the whole prompt
       const TokensFirst tf = tokens_first(ring_, c, pm_, 0);
       std::vector<int32_t> t(prompt.begin() + tf.from, prompt.end());
       for (const fe::ImageSpan& sp : f.rq.spans)  // vision: image positions are dead to Engram (-1)
         for (int k = std::max<int>(sp.start, tf.from); k < (int)(sp.start + sp.rows); ++k) t[k - tf.from] = -1;
       bcast_payload(ring_, t.data(), t.size() * 4, 0);
-      tokens_set(m_, c, tf, t.data(), pm_, 0);
+      tokens_set(m_, c, tf, t.data(), pm_);
+      double t_aud = 0;  // DSGB10_COPY_DELTA=2: the time line is the tail's path alone, the audit below is not in it
+      if (tf.audit) {    // the whole prompt, as 0 sends it, for every rank's reference set (cmd.h tokens_audit)
+        t_aud = now_s();
+        std::vector<int32_t> whole(prompt.begin(), prompt.end());
+        for (const fe::ImageSpan& sp : f.rq.spans)
+          for (int k = std::max<int>(sp.start, 0); k < (int)(sp.start + sp.rows) && k < (int)whole.size(); ++k) whole[k] = -1;
+        tokens_audit(ring_, m_, c, tf, whole.data(), h.req_id, pm_, 0);
+      }
       pm_img_[s] = std::move(img);
       S->tok_gen = c.mir_gen;  // 0 without DSGB10_COPY_DELTA: no later request finds this history in a mirror
       if (g_log_detail && ask.copy)  // one line a set with any setting, so two settings' times are read from the same line
         std::printf("serve: req %llu pmirror: slot %d, prompt %d, restart %d: tokens sent from %d (%d ids) in %.3f ms%s\n",
-                    (unsigned long long)h.req_id, s, n, q, tf.from, n - tf.from, 1e3 * (now_s() - t_tok),
+                    (unsigned long long)h.req_id, s, n, q, tf.from, n - tf.from, 1e3 * ((tf.audit ? t_aud : now_s()) - t_tok),
                     c.mir_base && !tf.agreed ? "; a rank's record of the slot differed" : c.mir_audit ? "; the audit" : "");
       if (!f.rq.spans.empty()) images(f, s, sid, base);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));

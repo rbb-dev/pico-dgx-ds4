@@ -308,7 +308,7 @@ void mirror_note(pmirror::Book& b, const std::vector<BatchEntry>& e) {
 TokensFirst tokens_first(comm::Ring& ring, const Cmd& c, const pmirror::Book& b, int rank) {
   TokensFirst f;
   f.from = c.pos0;
-  if (!c.mir_base) return f;
+  if (!c.mir_base) return f;  // the tokens as ever (pmirror::tokens_plan's first case): no all-gather, no tail, no audit
   pmirror::Vote all[4];
   const pmirror::Vote mine = pmirror::vote(b.get(b.cur), c.mir_base, c.pos0);
   ring.allgather_host(&mine, all, sizeof mine, comm::kCallMirror);
@@ -319,24 +319,46 @@ TokensFirst tokens_first(comm::Ring& ring, const Cmd& c, const pmirror::Book& b,
         std::printf("pmirror: slot %d: the prompt's tail from %d is for mirrors that hold set %llu; rank %d's record is set %llu, %d "
                     "positions: the whole prompt goes\n",
                     b.cur, c.pos0, (unsigned long long)c.mir_base, r, (unsigned long long)all[r].gen, all[r].len);
-  if (!f.agreed || c.mir_audit) f.from = 0;
+  const pmirror::Plan p = pmirror::tokens_plan(c.pos0, c.mir_base, c.mir_audit, f.agreed);
+  f.from = p.from, f.tail = p.tail, f.audit = p.audit;
   return f;
 }
 
-void tokens_set(model::Model& m, const Cmd& c, const TokensFirst& f, const int32_t* t, pmirror::Book& b, int rank) {
+void tokens_set(model::Model& m, const Cmd& c, const TokensFirst& f, const int32_t* t, pmirror::Book& b) {
   const int n = c.pos0 + c.n - f.from;
-  if (c.mir_audit && f.agreed) {  // t is the whole prompt: this rank's mirror below c.pos0 must be its first c.pos0 tokens already
-    const std::vector<int32_t> have = m.mirror_tokens(c.pos0);
-    const int k = (int)have.size(), d = pmirror::first_diff(have.data(), t, k);
-    if (d == k)
-      std::printf("pmirror-audit: rank %d slot %d: a tail from %d: the mirror's first %d positions equal the prompt's\n", rank, b.cur,
-                  c.pos0, k);
-    else
-      std::printf("pmirror-audit: rank %d slot %d: a tail from %d: the mirror DIFFERS at position %d (it holds %d, the prompt %d)\n",
-                  rank, b.cur, c.pos0, d, have[d], t[d]);
-  }
-  m.set_tokens(f.from, n, t, c.mir_base != 0 && f.from > 0);
+  m.set_tokens(f.from, n, t, f.tail);
   b.set(b.cur, c.mir_gen, f.from + n);
+}
+
+namespace {
+struct ModelMirror {  // pmirror::audit_tail's device: this rank's model, the current slot
+  model::Model& m;
+  void set(int pos0, int n, const int32_t* t, bool whole) { m.set_tokens(pos0, n, t, whole); }
+  pmirror::Mirror read(int n) {
+    model::Model::MirrorState s = m.mirror_state(n);
+    pmirror::Mirror x;
+    x.on = s.on, x.len = s.len, x.tok = std::move(s.tok), x.tab = std::move(s.tab);
+    return x;
+  }
+};
+}  // namespace
+
+void tokens_audit(comm::Ring& ring, model::Model& m, const Cmd& c, const TokensFirst& f, const int32_t* whole, uint64_t req,
+                  const pmirror::Book& b, int rank) {
+  if (!f.audit) return;
+  const int end = c.pos0 + c.n;
+  std::vector<int32_t> w(2 + (size_t)end);  // [0, 2): rank 0's request id (the audit line names it on every rank), then the prompt
+  if (rank == 0) {
+    std::memcpy(w.data(), &req, sizeof req);
+    std::copy(whole, whole + end, w.begin() + 2);
+  }
+  bcast_payload(ring, w.data(), w.size() * 4, rank);
+  std::memcpy(&req, w.data(), sizeof req);
+  ModelMirror d{m};
+  const pmirror::Audit a = pmirror::audit_tail(d, w.data() + 2, end);
+  char line[640];
+  pmirror::audit_line(line, sizeof line, req, rank, b.cur, c.pos0, a);
+  std::printf("%s\n", line);
 }
 
 model::Ctl to_ctl(const Cmd& c) {
@@ -1234,7 +1256,8 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       const TokensFirst f = tokens_first(ring, c, mirrors, rank);  // c.pos0; 0 when the whole prompt goes (pmirror.h)
       std::vector<int32_t> t(c.pos0 + c.n - f.from);
       bcast_payload(ring, t.data(), t.size() * 4, rank);
-      tokens_set(m, c, f, t.data(), mirrors, rank);
+      tokens_set(m, c, f, t.data(), mirrors);
+      tokens_audit(ring, m, c, f, nullptr, 0, mirrors, rank);  // DSGB10_COPY_DELTA=2 on a tail only
     } else if (c.op == kCmdImages) {
       if (c.n <= 0) {
         m.set_images(0, nullptr, nullptr, 0);

@@ -112,6 +112,11 @@ add_executable(resend_point_test tests/resend_point_test.cpp)
 # pmirror.h: the prompt's tokens under copy drafting with DSGB10_PMIRROR: what rank 0 sends, the ranks' records, a record out of step (host only)
 add_executable(pmirror_test tests/pmirror_test.cpp)
 
+# pmirror.h's audit (DSGB10_COPY_DELTA=2): the tail's path then every rank's length, mirror and table against the whole prompt's set from
+# 0, on host copy units run as copy.cu runs them, with faults of the tail's path; -DPICO_PMAUDIT_V1 (8aa2c0d's audit) fails the RED cases
+add_executable(pmaudit_test tests/pmaudit_test.cpp)
+target_include_directories(pmaudit_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # wait_note.h: what a request that waits for memory says and when; frames.h's kWait frame and the versions that get it (host only)
 add_executable(wait_note_test tests/wait_note_test.cpp)
 

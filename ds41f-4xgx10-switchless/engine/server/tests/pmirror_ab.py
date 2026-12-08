@@ -24,20 +24,24 @@ has rows to propose. A tokens file shorter than N is used in pieces, in a seeded
   2. the same with DSGB10_COPY_DELTA=1 in rank 0's environment  -> on.json, on.log
   3. the same with DSGB10_COPY_DELTA=2 (the audit)              -> audit.json, audit.log (every rank's log, or the one that holds them all)
   4. pmirror_ab.py compare off.json on.json ; pmirror_ab.py compare off.json audit.json
-     pmirror_ab.py log off.log ; pmirror_ab.py log on.log ; pmirror_ab.py log audit.log
+     pmirror_ab.py log --mode off off.log ; pmirror_ab.py log --mode on on.log ; pmirror_ab.py log --mode audit audit.log [more ranks' logs]
 
 Pass:
   - compare: every reply BIT-EQUAL (ids, every token's logprob and its top two), sha256 equal, in both comparisons;
   - log on.log: turn 2, turn 3, again, edit, fork turn 2 and sampled sent a tail (from > 0); no line says a rank's record differed;
-  - log audit.log: every pmirror-audit line says "equal", on all four ranks, and there are four a request that would send a tail;
-    none says DIFFERS. This is the proof on the device that each rank's mirror held the prompt below the position sent from, so
-    the mirror and its table, and with them the copy proposals, are the whole prompt's;
+  - log audit.log: the audit engine sent tails (as 1 does: the audit runs 1's device path), every one marked "; the audit", and on
+    each of the four ranks exactly one pmirror-audit line a tail, from the same position, saying "equal" over a nonzero number of
+    positions: after the tail's set the mirror is the prompt and the length, the mirror's hash and the table's hash are those of
+    the whole prompt's set from 0 on the same device. FAIL on a missing line or tail, a 0-position line, EMPTY, DIFFERS, a rank's
+    record that differed, or an audited set that sent the whole prompt (an engine before the audit ran 1's path). This is the proof
+    on the device that the tail's path leaves the mirror and its table, and with them the copy proposals, as the whole prompt's;
   - the time: "tokens sent ... in X ms" of the same turn, off against on, at each size (the whole prompt's 4 bytes a token through
     the host all-gather against the tail's and one 16-byte all-gather).
-Controls: off.log's lines all say "from 0" under copy drafting (the instrument prints the old path); a second run of step 1
+Controls: off.log's lines all say "from 0" under copy drafting (the instrument prints the old path; log --mode off fails otherwise); a second run of step 1
 compared with the first says BIT-EQUAL (the test's own repeatability; if it does not, the comparison above proves nothing).
 """
 import argparse
+import collections
 import hashlib
 import json
 import os
@@ -141,35 +145,90 @@ def compare(a):
 
 
 SET = re.compile(r'serve: req (\d+) pmirror: slot (\d+), prompt (\d+), restart (\d+): tokens sent from (\d+) \((\d+) ids\) in ([0-9.]+) ms(.*)')
-AUDIT = re.compile(r'pmirror-audit: rank (\d+) slot (\d+): a tail from (\d+): the mirror(.*)')
+AUDIT = re.compile(r'pmirror-audit: (?:req (\d+) )?rank (\d+) slot (\d+): a tail from (\d+): the mirror(.*)')  # req: since H9
+FIRST = re.compile(r"the mirror's first (\d+) positions equal")
 
 
 def log(a):
-    sets, equal, differs, votes = [], [0] * 4, [], 0
-    for line in open(a.files[0], errors='replace'):
-        m = SET.search(line)
-        if m:
-            sets.append(m)
-            continue
-        m = AUDIT.search(line)
-        if m:
-            if 'DIFFERS' in m.group(4):
-                differs.append(line.strip())
-            elif int(m.group(1)) < 4:
-                equal[int(m.group(1))] += 1
-        elif 'pmirror: slot' in line and 'the whole prompt goes' in line:
-            votes += 1
-            print(line.strip())
+    """One engine's log (rank 0's, and the other ranks' when they are kept apart: every file is read) judged for its setting."""
+    sets, votes, aud = [], [], {}
+    for path in a.files:
+        for line in open(path, errors='replace'):
+            m = SET.search(line)
+            if m:
+                sets.append(m)
+                continue
+            m = AUDIT.search(line)
+            if m:
+                f = FIRST.search(line)
+                rest = m.group(5)
+                kind = 'DIFFERS' if 'DIFFERS' in rest else 'EMPTY' if 'EMPTY' in rest else 'equal' if f else 'unread'
+                req = int(m.group(1)) if m.group(1) is not None else -1  # -1: a line that names no request (an engine before H9)
+                aud.setdefault(int(m.group(2)), []).append(((req, int(m.group(4))), kind, int(f.group(1)) if f else 0, line.strip()))
+            elif 'pmirror: slot' in line and 'the whole prompt goes' in line:
+                votes.append(line.strip())
     print('%8s %10s %10s %10s %10s %9s' % ('req', 'prompt', 'restart', 'from', 'ids sent', 'ms'))
     for m in sets:
         print('%8s %10s %10s %10s %10s %9s%s' % (m.group(1), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7), m.group(8)))
-    tails = sum(1 for m in sets if int(m.group(5)) > 0)
-    print('%d sets: %d sent a tail, %d the whole prompt; %d lines of a rank whose record differed' % (len(sets), tails, len(sets) - tails, votes))
-    if any(equal) or differs:
-        print('audit: lines that say equal, ranks 0-3: %s; lines that say DIFFERS: %d' % (' / '.join(str(x) for x in equal), len(differs)))
-        for d in differs[:20]:
-            print('  ' + d)
-    sys.exit(1 if differs else 0)
+    tails = [m for m in sets if int(m.group(5)) > 0]
+    print('%d sets: %d sent a tail, %d the whole prompt; %d lines of a rank whose record differed' % (len(sets), len(tails),
+                                                                                                     len(sets) - len(tails), len(votes)))
+    lines = [x for r in aud for x in aud[r]]
+    fails = []
+    if not sets:
+        fails.append('no "tokens sent" line: DSGB10_LOG_DETAIL=1 and copy drafting on?')
+    for v in votes[:10]:
+        print('  ' + v)
+    if votes:
+        fails.append('%d lines of a rank whose record of the slot differed' % len(votes))
+    if a.mode == 'off':
+        if tails:
+            fails.append('%d tails with the switch off (the control must send every prompt from 0)' % len(tails))
+        if lines:
+            fails.append('%d pmirror-audit lines with the switch off' % len(lines))
+    elif a.mode == 'on':
+        if sets and not tails:
+            fails.append('no tail was sent with the switch on: the feature was never exercised')
+        if lines:
+            fails.append('%d pmirror-audit lines in a switch-on log (an engine with DSGB10_COPY_DELTA=2?)' % len(lines))
+    else:
+        audited = [m for m in tails if '; the audit' in m.group(8)]
+        whole = [m for m in sets if int(m.group(5)) == 0 and '; the audit' in m.group(8)]
+        if whole:
+            fails.append('%d audited sets sent the whole prompt: an engine whose audit does not run the tail\'s path' % len(whole))
+        if sets and not tails:
+            fails.append('no tail was sent with the audit: nothing was audited')
+        if len(audited) != len(tails):
+            fails.append('%d of %d tails without the audit mark: not a DSGB10_COPY_DELTA=2 engine?' % (len(tails) - len(audited), len(tails)))
+        want = collections.Counter((int(m.group(1)), int(m.group(5))) for m in audited)  # each tail by (request, first position)
+        bad = [x for x in lines if x[1] != 'equal' or x[2] <= 0]
+        for x in bad[:20]:
+            print('  ' + x[3])
+        for kind in ('DIFFERS', 'EMPTY', 'unread'):
+            k = sum(1 for x in bad if x[1] == kind)
+            if k:
+                fails.append('%d audit lines %s' % (k, {'DIFFERS': 'say DIFFERS', 'EMPTY': 'say EMPTY (no mirror compared)',
+                                                         'unread': 'this script does not read'}[kind]))
+        zero = sum(1 for x in bad if x[1] == 'equal')
+        if zero:
+            fails.append('%d audit lines compared 0 positions (an audit of nothing)' % zero)
+        nreq = sum(1 for x in lines if x[0][0] < 0)
+        if nreq:
+            fails.append('%d audit lines name no request (an engine before H9): they cannot be matched to their tails' % nreq)
+        for r in range(a.ranks):
+            got = collections.Counter(x[0] for x in aud.get(r, []) if x[1] == 'equal' and x[2] > 0)
+            print('audit: rank %d: %d lines equal over a nonzero length, %d tails audited' % (r, sum(got.values()), sum(want.values())))
+            if got != want:
+                miss, extra = want - got, got - want
+                fails.append('rank %d: its equal audit lines are not one a tail by (request, position): missing %s, extra %s (every '
+                             'rank\'s log is needed)' % (r, sorted(miss.elements())[:5], sorted(extra.elements())[:5]))
+        extra = sorted(r for r in aud if r >= a.ranks)
+        if extra:
+            fails.append('audit lines of ranks %s past --ranks %d' % (extra, a.ranks))
+    for f in fails:
+        print('log: FAIL: ' + f)
+    print('log: ' + ('FAIL' if fails else 'PASS (%s)' % a.mode))
+    sys.exit(1 if fails else 0)
 
 
 def main():
@@ -184,7 +243,9 @@ def main():
     c = sub.add_parser('compare')
     c.add_argument('files', nargs=2)
     g = sub.add_parser('log')
-    g.add_argument('files', nargs=1)
+    g.add_argument('--mode', required=True, choices=('off', 'on', 'audit'), help='the DSGB10_COPY_DELTA the engine ran: 0, 1, 2')
+    g.add_argument('--ranks', type=int, default=4, help='ranks whose audit lines must all be there (with --mode audit)')
+    g.add_argument('files', nargs='+', help="the engine's log; with --mode audit every rank's log (or one that holds them all)")
     a = ap.parse_args()
     {'run': run, 'compare': compare, 'log': log}[a.cmd](a)
 
