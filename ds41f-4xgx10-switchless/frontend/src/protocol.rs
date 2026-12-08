@@ -11,6 +11,9 @@ pub const VERSION_PREFIX: u32 = 5;
 /// The version of a front-end that reads the WAIT frame (`kVersionWait`): everything `VERSION_PREFIX` has, and the engine tells it what
 /// a request waits for. The engine answers it with a second HELLO as it answers version 5.
 pub const VERSION_WAIT: u32 = 6;
+/// The version of a front-end that reads the DONE reasons `Refused`, `TooLong` and `Unavailable` (`kVersionRefuse`): everything
+/// `VERSION_WAIT` has. An older connection reads `Error` for each, with the same text.
+pub const VERSION_REFUSE: u32 = 7;
 /// The text of a `PrefixGone` DONE whose entry the engine does not hold at all (engine/server/prefix.h `gone_text`, `Gone::kNoEntry`).
 /// A request that named it may continue another entry; every other `PrefixGone` names an entry the engine still holds, changed.
 pub const GONE_NO_ENTRY: &str = "no such conversation at the prompt's window";
@@ -85,9 +88,25 @@ pub enum DoneReason {
     /// a `FLAG_PREFIX` request whose prompt the engine could not build (no such entry, another epoch, ids it no longer holds): nothing
     /// was done and there is no tail; the front-end sends the whole prompt
     PrefixGone = 6,
+    /// the engine will never run the request as sent (a value out of range, an image it cannot take): nothing was done and there is
+    /// no tail; the client must change it (connections of `VERSION_REFUSE`)
+    Refused = 7,
+    /// the prompt is past what the engine can ever hold, its context or its memory: nothing was done and there is no tail; the client
+    /// must shorten it (connections of `VERSION_REFUSE`)
+    TooLong = 8,
+    /// the engine cannot run it now (it stopped before the request sent a token, or a longer window's memory could not be made):
+    /// nothing the client sees was done and there is no tail; the same request may run later (connections of `VERSION_REFUSE`). A
+    /// request the engine's stop ends after it sent tokens ends `Cancelled`, with its tail.
+    Unavailable = 9,
 }
 
 impl DoneReason {
+    /// The request ran on the engine (it may have been cut short); false for an end before it ran or a failure: its DONE has no tail,
+    /// and its times are no request's
+    pub fn ran(self) -> bool {
+        !matches!(self, DoneReason::Error | DoneReason::TooLarge | DoneReason::PrefixGone | DoneReason::Refused | DoneReason::TooLong | DoneReason::Unavailable)
+    }
+
     pub fn from_u32(v: u32) -> DoneReason {
         match v {
             0 => DoneReason::Stop,
@@ -96,6 +115,9 @@ impl DoneReason {
             3 => DoneReason::Context,
             5 => DoneReason::TooLarge,
             6 => DoneReason::PrefixGone,
+            7 => DoneReason::Refused,
+            8 => DoneReason::TooLong,
+            9 => DoneReason::Unavailable,
             _ => DoneReason::Error,
         }
     }
@@ -1314,7 +1336,18 @@ mod tests {
         assert_eq!((got45.engram_evictions, got45.store_numbers, got45.ids_file_sessions), (55, 0, 0));
         // DONE's too-large reason
         assert_eq!(DoneReason::from_u32(5), DoneReason::TooLarge);
-        assert_eq!(DoneReason::from_u32(9), DoneReason::Error, "an unknown reason is an error");
+        assert_eq!(DoneReason::from_u32(10), DoneReason::Error, "an unknown reason is an error");
+        // the ends of a request the engine will not run (VERSION_REFUSE): each decodes to itself, and none ran
+        for (v, r) in [(7, DoneReason::Refused), (8, DoneReason::TooLong), (9, DoneReason::Unavailable)] {
+            assert_eq!(DoneReason::from_u32(v), r);
+            assert!(!r.ran(), "{r:?} ran nothing");
+            let d = Done { req_id: 3, reason: r, prompt_tokens: 70, cached_tokens: 0, completion_tokens: 0, queue_us: 0, prefill_us: 0, decode_us: 0,
+                           error: "the why".into(), tail: None };
+            let b = Frame::Done(d.clone()).encode();
+            assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), v, "{r:?} goes out as {v}");
+            assert_eq!(Frame::decode(T_DONE, &b[8..], |_| 0).unwrap(), Frame::Done(d));
+        }
+        assert!(DoneReason::Stop.ran() && DoneReason::Context.ran() && !DoneReason::Error.ran());
         // an older engine's 34-field frame still decodes: the new fields are 0
         let mut old = Frame::Stats(en).encode();
         old.truncate(8 + 8 + 8 * 34);

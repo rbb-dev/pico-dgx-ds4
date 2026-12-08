@@ -2,9 +2,11 @@
 // tested by tests/prefix_test.cpp). A connection of fe::kVersion sees the base frames: DONE is the 56-byte header and the error text, and
 // a SUBMIT with kFlagPrefix is malformed (the reader closes the connection, as it does for any malformed frame). A connection of
 // fe::kVersionPrefix gets the 16-byte DoneTail on every DONE of a request that ran, and may send kFlagPrefix. A connection of
-// fe::kVersionWait gets all of that and the kWait frames (wait_frame); an older one is sent none.
+// fe::kVersionWait gets all of that and the kWait frames (wait_frame); an older one is sent none. A connection of fe::kVersionRefuse gets
+// all of that and the DONE reasons kRefused, kTooLong and kUnavailable (done_reason); an older one reads kError for each.
 //
 // PICO_OLD_RULES (never defined by the engine) builds the policy without the rule: every connection gets the tail and may send the flag.
+// The reasons each version reads (done_reason) are the protocol and the same in every build.
 #pragma once
 #include <cstdint>
 #include <cstring>
@@ -16,9 +18,18 @@
 namespace frames {
 
 // The versions the engine accepts at HELLO
-inline bool version_ok(uint32_t v) { return v == fe::kVersion || v == fe::kVersionPrefix || v == fe::kVersionWait; }
+inline bool version_ok(uint32_t v) { return v == fe::kVersion || v == fe::kVersionPrefix || v == fe::kVersionWait || v == fe::kVersionRefuse; }
 // Whether a connection of version `v` sends kFlagPrefix and gets the DoneTail
-inline bool has_prefix(uint32_t v) { return v == fe::kVersionPrefix || v == fe::kVersionWait; }
+inline bool has_prefix(uint32_t v) { return v == fe::kVersionPrefix || v == fe::kVersionWait || v == fe::kVersionRefuse; }
+
+// The DONE reason a connection of version `ver` reads for `reason`: kRefused, kTooLong and kUnavailable are kError to a connection older
+// than kVersionRefuse (it knows no other end of a request the engine will not run); every other reason is itself.
+// The protocol, not a rule under test: the same in every build, PICO_OLD_RULES included.
+inline uint32_t done_reason(uint32_t ver, uint32_t reason) {
+  const bool refusal = reason == fe::kRefused || reason == fe::kTooLong || reason == fe::kUnavailable;
+  if (refusal && ver < fe::kVersionRefuse) return fe::kError;
+  return reason;
+}
 
 // The head of a SUBMIT payload `p` (n bytes) on a connection of version `ver`: the header, the SubmitPrefix (zeros without the flag),
 // and `*base`, the payload's size up to the end of the prompt ids (stop ids and prompt included; an image part follows). False: a
@@ -45,14 +56,17 @@ inline bool parse_submit_head(const char* p, size_t n, uint32_t ver, fe::SubmitH
   return true;
 }
 
-// A DONE frame (its 8-byte header included) for a connection of version `ver`: `tail` goes in only on a connection of kVersionPrefix or newer.
+// A DONE frame (its 8-byte header included) for a connection of version `ver`: `tail` goes in only on a connection of kVersionPrefix or newer;
+// the reason is the one that version reads (done_reason).
 inline std::vector<char> done_frame(uint32_t ver, const fe::DoneHeader& d, const fe::DoneTail* tail, const std::string& err) {
   std::vector<char> b(sizeof(fe::FrameHeader));
   auto add = [&](const void* p, size_t n) {
     const char* c = static_cast<const char*>(p);
     b.insert(b.end(), c, c + n);
   };
-  add(&d, sizeof d);
+  fe::DoneHeader dv = d;
+  dv.reason = done_reason(ver, d.reason);
+  add(&dv, sizeof dv);
 #ifndef PICO_OLD_RULES
   if (tail && has_prefix(ver)) add(tail, sizeof *tail);
 #else

@@ -87,7 +87,13 @@ struct DoneHeader {              // 56 bytes
   request on a stop string, on a repetition loop, or when the HTTP client goes away; ids that
   rank 0 sends after it are dropped by the front-end.
 - Rank 0 may reject a `SUBMIT` (prompt longer than the context, bad arguments, out of memory) with
-  `DONE{reason = ERROR}` and a message, and no `TOKENS`.
+  `DONE{reason = ERROR}` and a message, and no `TOKENS`. A front-end of version 7 reads the reason
+  itself instead: `REFUSED` (7, never as sent), `TOO_LONG` (8, the prompt past what the engine can
+  hold, its text `N tokens > M maximum` for the context) or `UNAVAILABLE` (9, not now); none of them
+  ran, and none carries a `DoneTail`.
+- The server's stop ends every request: one that has sent no token ends `UNAVAILABLE`, "the server
+  is stopping" (its client may send it again after the next start); one that has sent tokens ends
+  `CANCELLED` with its `DoneTail`, as a cancel does.
 - Sampling: `temperature` scales logits; then `top_k`, then `top_p` filter; the seed makes a request
   reproducible on its own (one RNG stream per request). Greedy (`temperature == 0`) ignores the rest.
 - With `LOGPROBS`, `TOKENS` carries the log-probability of each sampled id under the distribution it

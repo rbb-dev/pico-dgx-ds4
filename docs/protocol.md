@@ -20,7 +20,8 @@ frames and fields this repository added or changed. The layouts in code are `eng
 
 In the `SubmitHeader`, `flags` adds 8 IMAGES, 16 ABLIT, 32 PIXELS (the images as pixels: [media.md](media.md#the-request-frame-flag-32-pixels))
 and 64 PREFIX to pico-dgx-ds4's 1 SEED, 2 KEEP and 4 LOGPROBS; with PREFIX, `n_prompt` counts the suffix (any number; the built prompt
-needs one id). In the `DoneHeader`, `reason` adds 5 TOO_LARGE and 6 PREFIX_GONE; `prompt_tokens` is the whole prompt's count
+needs one id). In the `DoneHeader`, `reason` adds 5 TOO_LARGE, 6 PREFIX_GONE and, on a connection of version 7, 7 REFUSED, 8 TOO_LONG and
+9 UNAVAILABLE ([below](#a-request-the-engine-will-not-run)); `prompt_tokens` is the whole prompt's count
 (with PREFIX, `n_prefix + n_prompt`); `queue_us` includes a long prompt's wait in the queue, and `prefill_us` a long prompt's
 pieces and the decode windows between them ([interleave.md](interleave.md)).
 
@@ -32,6 +33,8 @@ pieces and the decode windows between them ([interleave.md](interleave.md)).
 - A `SUBMIT` whose prompt cannot be built from its epoch and count (a request with `PREFIX`) ends with
   `DONE{reason = PREFIX_GONE}` and a one-line reason, with no `TOKENS`; nothing was done, and the front-end sends the whole
   prompt.
+- A request the engine will not run ends with `DONE{reason = REFUSED, TOO_LONG or UNAVAILABLE}` (version 7) or `ERROR` (older)
+  and its reason, with no `TOKENS` ([below](#a-request-the-engine-will-not-run)).
 
 ## The dashboard's frames
 
@@ -117,9 +120,9 @@ reaches the window ends with reason `context`. The setting is read when a reques
 
 ## A request with only its suffix
 
-This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4, 5 and 6. The engine's own
-`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5 or 6 it sends a second `HELLO` answering that version. A
-connection of version 6 gets everything one of version 5 gets. On a connection of
+This belongs to protocol version 5 (`kVersionPrefix`). The front-end says its version in `HELLO`; the engine accepts 4, 5, 6 and 7. The engine's own
+`HELLO` goes out at the connect, in version 4; on a front-end `HELLO` of version 5, 6 or 7 it sends a second `HELLO` answering that version. A
+connection of version 6 or 7 gets everything one of version 5 gets. On a connection of
 version 4 nothing changes: `DONE` is the 56 bytes and the error text, and a `SUBMIT` with `PREFIX` is a malformed frame (the engine closes
 the connection, as it does for any malformed frame). On a connection of version 5 every `DONE` of a request that ran carries the 16-byte
 block, and `PREFIX` is allowed.
@@ -172,5 +175,23 @@ memory gets a `WAIT` when its wait begins, again when the reason changes (a reas
 every 30 s while it lasts; `kind` is 1 window (the memory of a longer window cannot be made yet), 2 pool (the pool has no chunks for its
 start, its reservation's growth or its return), 3 slot (no line to be had) or 4 parked (it went to the SSD in a standstill, so that
 others can finish); `seconds` is how long it has waited and the text says why. When it goes on, a `WAIT` of kind 0 and no text ends the
-wait. The engine ends no request for waiting. The front-end says version 6 first, then 5, then 4 when an engine closes the connection at
+wait. The engine ends no request for waiting. The front-end says version 7 first, then 6, 5 and 4 when an engine closes the connection at
 the version it says.
+
+## A request the engine will not run
+
+This belongs to protocol version 7 (`kVersionRefuse`); a connection of version 7 gets everything one of version 6 gets. A request that
+ends before it runs, or cannot run now, ends with a reason that says what its client may do, and a one-line text; nothing was done for
+it, and its `DONE` has no `DoneTail`. On a connection of version 4, 5 or 6 each of these reasons is `ERROR` with the same text
+(`server/frames.h` `done_reason`). The engine chooses the reason in `server/refusal.h`.
+
+| Reason | When (rank 0) | Front-end's answer |
+|---|---|---|
+| 7 `REFUSED` | a value no request may have (sampling out of range, `max_new_tokens` 0, more stop ids than it takes, an id past the vocabulary, an image span not on its placeholders); a pixel request it cannot encode (a grid past the encoder's limits, no encoder, no work area) | 400 `invalid_request_error` |
+| 8 `TOO_LONG` | the prompt does not fit the context the engine allows now (`a prompt of N tokens does not fit the context of M`: with `extend` 0 below `HELLO`'s `max_context`); the pool cannot hold the request in an idle engine; the pool cannot hold one conversation of the longer window it needs | 400 `invalid_request_error`, the text after `prompt is too long: `, code `context_length_exceeded` on the OpenAI routes |
+| 9 `UNAVAILABLE` | the engine is stopping; the ranks failed three times in a row to make a longer window for want of device memory | 503 with `Retry-After` (Anthropic's `overloaded_error`) |
+| 4 `ERROR` | a failure (the image encoder's ranks disagree, a window that is not open) | 500 |
+| 5 `TOO_LARGE` | a frame over `--frame-stage-mib` | 413 (Anthropic's `request_too_large`) |
+
+A streamed request has its stream open (a 200) by the time the engine answers: the stream ends with the route's error event carrying the
+same type, message and code.

@@ -797,7 +797,9 @@ the lock for as long as it runs, so stop it when idle. Before it starts the rank
 `run4.sh` drops the model files' page cache on every box (`engine/server/tools/evict_cache.py`, given each rank's files from the fleet file; no root needed); a
 service start script (M9) has to run the same eviction first, or the free memory that sizes the
 session store can be a few GiB. `run4.sh stop` sends SIGTERM to rank 0 only and waits up to 30 s: a
-server ends the request in flight (its DONE is an error, "the server is stopping"), keeps its
+server ends the request in flight (one that has sent no token ends UNAVAILABLE, "the server is
+stopping"; one that has sent tokens ends CANCELLED, and dsfront ends that reply with a 503 or, in a
+stream, its error event), keeps its
 sessions for the next start when `--keep-gib` is above 0 ([Kept sessions](#kept-sessions)), sends
 `kCmdStop`, and all four ranks leave the ring together; then whatever is still running on any box is
 killed. Killing a worker first

@@ -2,7 +2,7 @@
 //! and what the samplers report, served under /dashboard (docs/dashboard.md). The token path only bumps atomics or
 //! takes a lock for a few instructions; rates, series and JSON are made by the 1 Hz task or a handler.
 
-use crate::protocol::{ConfigFrame, Done, DoneReason, EngineStats};
+use crate::protocol::{ConfigFrame, Done, EngineStats};
 use crate::server::App;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::request::Parts;
@@ -404,10 +404,11 @@ impl Telemetry {
         };
     }
 
-    /// A request ended (an error, or a request the engine could not build from its prefix, is not a finished request for the TTFT figures).
+    /// A request ended (an error, a request the engine would not run, or one it could not build from its prefix, is not a finished request
+    /// for the TTFT figures).
     pub fn finish(&self, d: &Done) {
         let live = self.live.lock().unwrap().remove(&d.req_id);
-        if matches!(d.reason, DoneReason::Error | DoneReason::TooLarge | DoneReason::PrefixGone) {
+        if !d.reason.ran() {
             return;
         }
         let ablit = live.is_some_and(|l| l.meta.ablit);
@@ -1562,6 +1563,7 @@ mod settings_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::DoneReason;
 
     const S: u64 = 1000;
 

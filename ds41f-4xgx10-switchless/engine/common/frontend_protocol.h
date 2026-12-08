@@ -13,6 +13,9 @@ constexpr uint32_t kVersion = 4;
 constexpr uint32_t kVersionPrefix = kVersion + 1;
 // The version of a front-end that reads kWait. It gets everything kVersionPrefix gets; an older connection never sees the frame.
 constexpr uint32_t kVersionWait = kVersionPrefix + 1;
+// The version of a front-end that reads DONE kRefused, kTooLong and kUnavailable. It gets everything kVersionWait gets; an older connection
+// reads kError for each of them, with the same text (server/frames.h done_reason).
+constexpr uint32_t kVersionRefuse = kVersionWait + 1;
 constexpr const char* kDefaultSocket = "/tmp/dsgb10-engine.sock";
 
 enum MsgType : uint16_t {
@@ -145,6 +148,14 @@ enum DoneReason : uint32_t {
   kTooLarge = 5,   // a frame larger than the engine reads (--frame-stage-mib): skipped, not read; error text follows (the limit)
   kPrefixGone = 6, // a kFlagPrefix request whose prompt could not be built (no such entry, another epoch, n_prefix past what the
                    // entry reported, ids unreadable): nothing was done, no DoneTail; the reason's text follows
+  // The ends of a request the engine will not run, each with its text (connections of kVersionRefuse; an older one reads kError):
+  kRefused = 7,     // never as sent: a value out of range, a frame part the engine does not take, an image it cannot encode. Nothing
+                    // was done, no DoneTail. The client must change the request.
+  kTooLong = 8,     // never as sent: the prompt is past what the engine can hold, its context or its memory. Nothing was done, no
+                    // DoneTail. The client must shorten it.
+  kUnavailable = 9, // not now: the engine stopped before the request sent a token, or could not make the memory a longer window needs.
+                    // Nothing the client sees was done, no DoneTail. The same request may run later. (A request the stop ends after
+                    // it sent tokens ends kCancelled, with its DoneTail.)
 };
 
 struct DoneHeader {

@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::mock::{MockConfig, Seen};
-use crate::protocol::{FLAG_IMAGES, FLAG_PIXELS, VERSION_PREFIX};
+use crate::protocol::{FLAG_IMAGES, FLAG_PIXELS, VERSION_PREFIX, VERSION_REFUSE};
 use crate::vision::VisionKind;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,6 +48,11 @@ async fn rig_with(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKi
 
 /// `rig_with` with the mock engine's context window `max_context` tokens.
 async fn rig_full(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration, max_context: u32) -> Rig {
+    rig_versioned(tag, repair, prefix, vision, delay, max_context, VERSION_PREFIX).await
+}
+
+/// `rig_full` with the mock engine speaking up to protocol version `version`.
+async fn rig_versioned(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKind>, delay: Duration, max_context: u32, version: u32) -> Rig {
     let tok = if vision.is_some() { super::pixels_test::tokenizer() } else { Arc::new(crate::tokenizer::synthetic::tokenizer()) };
     let path = std::env::temp_dir().join(format!("dsfront-repair-{}-{tag}.sock", std::process::id()));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -57,7 +62,7 @@ async fn rig_full(tag: &str, repair: bool, prefix: bool, vision: Option<VisionKi
         delay,
         prefill_tok_per_s: 0.0,
         max_context,
-        version: VERSION_PREFIX,
+        version,
         seen: Some(seen.clone()),
     };
     let mock = tokio::spawn(crate::mock::run(mcfg));
@@ -466,6 +471,37 @@ async fn a_reasoning_that_spells_its_end_is_still_repaired() {
     let v: Value = serde_json::from_str(&body).unwrap();
     let text: String = v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect();
     assert_eq!((text.as_str(), &r.app.repair.json()["repaired"]), (ANSWER, &json!(1)), "{v}");
+}
+
+/// Loop Repair's follow-up refused by the engine as past what it holds (`MOCK_THINK_LOOP_REFUSED`): the follow-up is the front's own
+/// request (the client's prompt, the reasoning it got, `</think>`), so the reply ends as when the follow-up has no room: at its length,
+/// with the reasoning the client got, streamed and whole, on every route. Never the client's error "prompt is too long" for a prompt it
+/// sent within the limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follow_up_the_engine_refuses_ends_the_reply_at_its_length() {
+    let r = rig_versioned("refused", true, true, None, TOKEN_DELAY, 1 << 20, VERSION_REFUSE).await;
+    let (status, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP_REFUSED", false)).await;
+    assert!(status.contains("200"), "{status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let (reasoning, answer) = reasoning_and_answer(&v);
+    assert!(reasoning.contains("The final answer.") && answer.is_empty(), "the reasoning the client got, no answer: {v}");
+    assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+    let (status, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_THINK_LOOP_REFUSED", true)).await;
+    assert!(status.contains("200") && !body.contains("prompt is too long"), "{status} {body}");
+    let (reasoning, answer, finishes) = streamed(&body);
+    assert!(reasoning.contains("The final answer.") && answer.is_empty(), "{body}");
+    assert_eq!(finishes, vec!["length"], "{body}");
+    let (status, body) = post(r.addr, "/v1/messages", json!({"model": "m", "max_tokens": 2000, "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "messages": [{"role": "user", "content": "MOCK_THINK_LOOP_REFUSED"}]})).await;
+    assert!(status.contains("200"), "{status} {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let thinking: String = v["content"].as_array().unwrap().iter().filter(|b| b["type"] == "thinking").map(|b| b["thinking"].as_str().unwrap_or("")).collect();
+    assert!(thinking.contains("The final answer."), "{v}");
+    assert_eq!(v["stop_reason"], "max_tokens", "{v}");
+    let (status, body) = post(r.addr, "/v1/responses", json!({"model": "m", "input": "MOCK_THINK_LOOP_REFUSED", "reasoning": {"effort": "high"}, "max_output_tokens": 2000, "stream": true})).await;
+    assert!(status.contains("200") && !body.contains("prompt is too long") && !body.contains("event: error"), "{status} {body}");
+    assert_eq!(r.app.repair.json()["repaired"], 4, "each reply was repaired once; its follow-up refused");
+    assert_eq!(prompt_lens(&r).len(), 8, "the looping run and its follow-up, four times");
 }
 
 /// A reasoning loop that fills the context window: Loop Repair has no room left for an answer, so the reply ends at its length

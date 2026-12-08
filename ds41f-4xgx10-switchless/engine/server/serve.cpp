@@ -106,6 +106,7 @@
 #include "server/pixels.h"
 #include "vision/vit_rank.h"
 #include "server/prefix.h"
+#include "server/refusal.h"
 
 namespace srv {
 namespace {
@@ -359,8 +360,7 @@ class Io {
       if (p.size() < sizeof hi) return false;
       std::memcpy(&hi, p.data(), sizeof hi);
       if (!frames::version_ok(hi.version)) {
-        std::fprintf(stderr, "serve: front-end speaks version %u, not %u, %u or %u\n", hi.version, fe::kVersion, fe::kVersionPrefix,
-                     fe::kVersionWait);
+        std::fprintf(stderr, "serve: front-end speaks version %u, not %u to %u\n", hi.version, fe::kVersion, fe::kVersionRefuse);
         return false;
       }
       c->version = hi.version;
@@ -795,7 +795,7 @@ class Server {
         idle_check();
       }
     }
-    // the stop ends what is paused or held with an error (Io::stopping): "the server is stopping"
+    // the stop ends what is paused or held (Io::stopping): "the server is stopping" for what sent no token, kCancelled for what did
     sweep();
     while (!pfq_.empty()) {  // a long prompt being prefilled stops after its last piece; the rest never started
       Long& L = *pfq_.front();
@@ -1618,8 +1618,8 @@ class Server {
   // `tail`: the history entry's epoch and size (a request that ran); none: no DoneTail in the frame
   void done(const Request& rq, uint32_t reason, uint32_t cached, uint32_t sent, double t_start, double t_first,
             std::string err = "", const fe::DoneTail* tail = nullptr) {
-    // cut short by the server's stop, an answer is an error to its client, not a finished one
-    if (reason == fe::kCancelled && Io::stopping(rq)) reason = fe::kError, err = "the server is stopping";
+    // ended by the server's stop before it sent a token: its client may ask for it again (refusal.h stop_unavailable)
+    if (refusal::stop_unavailable(reason, sent) && Io::stopping(rq)) reason = fe::kUnavailable, err = "the server is stopping", tail = nullptr;
     const double t_end = now_s();
     if (t_first <= 0) t_first = t_end;
     img_ask_.ended(rq.h.session_id, rq.h.req_id);
@@ -1671,9 +1671,9 @@ class Server {
       return Io::forget(rq);
     }
     if (rq.h.flags & fe::kFlagPixels) {  // pixels.h: a frame the engine will not run, or a request the encoder cannot take
-      const std::string why = pixel_refusal(rq);
-      if (!why.empty()) {
-        done(rq, fe::kError, 0, 0, now_s(), 0, why);
+      const refusal::Why why = refusal::pixel_refused(rq.refuse, m_.vision_state(), pixels::kNoEncoder);
+      if (why.stops()) {
+        done(rq, why.reason, 0, 0, now_s(), 0, why.text);
         return Io::forget(rq);
       }
     }
@@ -1695,9 +1695,9 @@ class Server {
         wait_say(rq, fe::kWaitWindow, win_why_);
         return wait_.push_back(std::move(rq));
       }
-      if (w == kWinRefuse) {
-        done(rq, fe::kError, 0, 0, now_s(), 0,
-             "the engine cannot make the memory a window of " + std::to_string(window_of(fac)) + " positions needs");
+      if (w == kWinRefuse || w == kWinNoRoom) {
+        const refusal::Why why = refusal::window_refused(w == kWinNoRoom, window_of(fac));
+        done(rq, why.reason, 0, 0, now_s(), 0, why.text);
         return Io::forget(rq);
       }
       // making the window may have evicted conversations (no disk tier): cs points at one that is gone
@@ -1771,7 +1771,7 @@ class Server {
     std::snprintf(msg, sizeof msg, "the pool of %d numbers cannot hold this request: %d positions need %d numbers", m_.slot_chunks_total(), need,
                   m_.slot_chunks_for(0, need));
     std::printf("serve: req %llu: %s\n", req, msg);
-    done(rq, fe::kError, 0, 0, now_s(), 0, msg);
+    done(rq, fe::kTooLong, 0, 0, now_s(), 0, msg);
     Io::forget(rq);
     return false;
   }
@@ -1786,24 +1786,10 @@ class Server {
     f.fac = factor_for(n);  // the smallest factor whose window holds the prompt
     FacBusy busy_fac(fac_busy_);  // its window stays open while the request is set up (it is in no queue yet)
     busy_fac.add(f.fac);
-    std::string err;
-    if (n < 1) err = "empty prompt";
-    else if (n >= ctx_limit()) err = "a prompt of " + std::to_string(n) + " tokens does not fit the context of " + std::to_string(ctx_limit());
-    else if (h.session_id == 0) err = "session id 0";
-    else if (h.max_new_tokens < 1) err = "max_new_tokens 0";
-    else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
-    else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
-    for (const int32_t t : f.rq.prompt)
-      if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
-    for (size_t i = 0, end = 0; err.empty() && i < f.rq.spans.size(); ++i) {  // vision: spans in order, all image ids
-      const fe::ImageSpan& s = f.rq.spans[i];
-      if (s.rows < 3 || s.start < end || (size_t)s.start + s.rows >= (size_t)n) err = "bad image span";
-      for (uint32_t k = 0; err.empty() && k < s.rows; ++k)
-        if ((uint32_t)f.rq.prompt[s.start + k] != fe::kImageTokenId) err = "image span over a text token";
-      end = (size_t)s.start + s.rows;
-    }
-    if (!err.empty() || Io::cancelled(f.rq)) {
-      done(f.rq, err.empty() ? fe::kCancelled : fe::kError, 0, 0, f.t_start, 0, err);
+    const refusal::Why why = refusal::check_start({f.rq.prompt, f.rq.spans, ctx_limit(), h.session_id, h.max_new_tokens, f.rq.stop.size(),
+                                                   (size_t)kMaxStop, h.temperature, h.top_p, (int32_t)model::kVocab});
+    if (why.stops() || Io::cancelled(f.rq)) {
+      done(f.rq, why.stops() ? why.reason : fe::kCancelled, 0, 0, f.t_start, 0, why.text);
       return Io::forget(f.rq);
     }
     f.sp.temperature = h.temperature;
@@ -2337,14 +2323,6 @@ class Server {
   };
 
   // ---- vision: images encoded in the engine (vit_sched.h; model/vit_cmd.cu) ----
-  // Why a pixel request cannot run here, or empty: the frame's own refusal (pixels::parse checked every grid), no encoder, no work area.
-  std::string pixel_refusal(const Request& rq) const {
-    if (!rq.refuse.empty()) return rq.refuse;
-    const int vs = m_.vision_state();
-    if (vs == 0) return pixels::kNoEncoder;
-    if (vs == 2) return "the image encoder has no work area";
-    return "";
-  }
   std::vector<vitsched::Img> vit_imgs(const Flight& f) const {
     std::vector<vitsched::Img> im(f.rq.spans.size());
     for (size_t i = 0; i < im.size(); ++i)
@@ -3462,7 +3440,7 @@ class Server {
           std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the others may be waiting for the same memory
           continue;
         }
-        if (w == kWinRefuse) {
+        if (w == kWinRefuse || w == kWinNoRoom) {
           ended(f, fe::kContext);  // the response ends at its window, as without Extend context
           continue;
         }
@@ -4377,7 +4355,7 @@ class Server {
   }
   // ---- the windows of factors 32 and 64 (Model::window_open): made out of the pool when a request first needs one,
   // freed when none has for --window-idle-s. A command like any other: every rank makes or frees the same.
-  enum { kWinReady, kWinWait, kWinRefuse };
+  enum { kWinReady, kWinWait, kWinRefuse, kWinNoRoom };
   static int win_level(int factor) { return factor == 32 ? 1 : 2; }
   // The factors of the requests the server has in its hands but in no queue (being started, or taken out of the turns for
   // the run being built): a bit per win_level. Their windows are not closed for want of memory.
@@ -5146,7 +5124,7 @@ class Server {
   // detached (they stay in the pool as stored conversations the model evicts piece by piece), then the pool gives back what is
   // still short (give_back), then one command makes the window. kWinWait: running requests hold what it needs (the log names
   // them, and no command goes out while they do) or a rank had too little device memory for a moment; finish() and cross()
-  // end the wait. kWinRefuse: the pool cannot hold one conversation of that window, or the ranks failed three times in a row.
+  // end the wait. kWinNoRoom: the pool cannot hold one conversation of that window; kWinRefuse: the ranks failed three times in a row.
   int ensure_window(int fac, const std::vector<int>& own, const std::set<uint64_t>& keep, uint64_t req) {
     if (fac <= kBaseFactor) return kWinReady;
     if (m_.window_is_open(fac)) {
@@ -5213,7 +5191,7 @@ class Server {
       if (st == model::Model::kWindowNoRoom) {
         std::printf("serve: req %llu needs the window of factor %d (%d positions), and the pool cannot hold one conversation of it\n",
                     (unsigned long long)req, fac, window_of(fac));
-        return kWinRefuse;
+        return kWinNoRoom;
       }
       if (st == model::Model::kWindowBusy) {
         ++lend_busy_total_;

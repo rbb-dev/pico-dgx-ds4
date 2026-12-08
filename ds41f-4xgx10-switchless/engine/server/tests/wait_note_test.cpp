@@ -87,8 +87,9 @@ int main() {
   check(frames::wait_frame(fe::kVersionPrefix, 77, fe::kWaitWindow, 1, text).empty(), "red: a connection of version 5 is sent no kWait frame");
 
   // ---- the versions
-  check(frames::version_ok(fe::kVersion) && frames::version_ok(fe::kVersionPrefix) && frames::version_ok(fe::kVersionWait) && !frames::version_ok(7) && !frames::version_ok(3),
-        "the engine accepts versions 4, 5 and 6 at HELLO");
+  check(frames::version_ok(fe::kVersion) && frames::version_ok(fe::kVersionPrefix) && frames::version_ok(fe::kVersionWait) &&
+            frames::version_ok(fe::kVersionRefuse) && !frames::version_ok(8) && !frames::version_ok(3),
+        "the engine accepts versions 4 to 7 at HELLO");
   {  // a connection of version 6 sends kFlagPrefix and gets the DoneTail as one of version 5 does
     fe::SubmitHeader h{};
     h.flags = fe::kFlagPrefix, h.n_prompt = 3;

@@ -345,7 +345,7 @@ def main():
             rid, o = submit(e, S0 + 7, tile(T, a.over, 11), max_new=8, n_top=1)
             show('prompt over the window', o)
             check(o['error'] != '' and o['reason'] == 'error', 'refused: reason %s, error "%s"' % (o['reason'], o['error']))
-            check('does not fit the context of %d' % W16 in o['error'], 'the window it names is %d' % W16)
+            check('> %d maximum' % W16 in o['error'], 'the window it names is %d' % W16)
             check(o['completion'] == 0 and o['cached'] == 0, 'no prefill: %d tokens, cached %d' % (o['completion'], o['cached']))
             check(time.time() - t0 < 60, 'it came back at once (%.1f s)' % (time.time() - t0))
         finally:

@@ -535,6 +535,16 @@ const NO_BUDGET: &str = "the request's max_tokens is used up";
 /// Loop Repair's follow-up has no room in the context window: like NO_BUDGET, the reply ends at its length.
 const NO_ROOM: &str = "no room left in the window for an answer";
 
+/// Whether a DONE of Loop Repair's follow-up refuses it as a request its client would have to change (400, 413): the follow-up is the
+/// front's own, so the reply ends at its length (as on `NO_ROOM`), never with a client error. `Unavailable` stays the 503 a client may
+/// send again, and `Error` the failure it is.
+fn follow_up_refused(reason: DoneReason) -> bool {
+    matches!(reason, DoneReason::Refused | DoneReason::TooLong | DoneReason::TooLarge)
+}
+
+/// The error of a reply the engine cut short on its own (its stop): not whole, so the client may send the request again.
+const ENGINE_CUT: &str = "the engine stopped before the end of the reply; send the request again";
+
 /// How a reply ends when Loop Repair's follow-up cannot go (`submit_follow_up`'s error `e`), on both paths that send one: the first
 /// follow-up (`resend` false) and the one sent whole after the engine lost the conversation (`PrefixGone`, `resend` true). Out of
 /// max_tokens or of the window, the reply ends at its length. Any other failure: the first follow-up was never sent, so the reply
@@ -821,6 +831,8 @@ struct Gen {
     /// Times the request was planned again because the engine did not hold the entry it continued (`replan`).
     replans: u32,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
+    /// The engine's first event, read before a stream's headers (`refused_at_start`) and not handled there: `next` takes it first.
+    first: Option<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
     parser: StreamParser,
@@ -1024,6 +1036,27 @@ impl GenError {
     fn too_large(msg: String) -> GenError {
         GenError { status: StatusCode::PAYLOAD_TOO_LARGE, kind: "invalid_request_error", msg }
     }
+    fn bad(msg: String) -> GenError {
+        GenError { status: StatusCode::BAD_REQUEST, kind: "invalid_request_error", msg }
+    }
+    fn unavailable(msg: String) -> GenError {
+        GenError { status: StatusCode::SERVICE_UNAVAILABLE, kind: "server_error", msg }
+    }
+}
+
+/// The answer to a request the engine ended without running it, or failed (`reason.ran()` false; not `PrefixGone`, which goes whole):
+/// what the client may do decides the status. A frame over the engine's limit is 413 with the limit in the text; a request it will never
+/// run as sent is 400, a prompt past what it can hold with the wording clients that compact a conversation match (`TOO_LONG`); one it
+/// cannot run now is 503, which clients retry; a failure is 500. An engine of an older protocol says `Error` for every refusal: 500.
+pub(crate) fn engine_error(reason: DoneReason, text: String) -> GenError {
+    let or = |t: String, d: &str| if t.is_empty() { d.to_string() } else { t };
+    match reason {
+        DoneReason::TooLarge => GenError::too_large(or(text, "the request is larger than the engine reads in one frame")),
+        DoneReason::TooLong => GenError::bad(format!("{TOO_LONG} {}", or(text, "past what the engine can hold"))),
+        DoneReason::Refused => GenError::bad(or(text, "the engine does not run this request")),
+        DoneReason::Unavailable => GenError::unavailable(or(text, "the engine cannot run this request now")),
+        _ => GenError::server(or(text, "engine error")),
+    }
 }
 
 impl Gen {
@@ -1031,7 +1064,11 @@ impl Gen {
     /// finish reason and usage.
     async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<(Finish, Usage), GenError>> {
         loop {
-            let ev = match self.rx.recv().await {
+            let got = match self.first.take() {
+                Some(ev) => Some(ev),
+                None => self.rx.recv().await,
+            };
+            let ev = match got {
                 Some(ev) => ev,
                 None => {
                     self.record_end(Ender::Engine, "its stream to the front closed", None);
@@ -1131,7 +1168,7 @@ impl Gen {
                     self.cut_by_limit = matches!(d.reason, DoneReason::Length | DoneReason::Context);
                     if self.repairing {
                         self.repairing = false;
-                        let ran = !matches!(d.reason, DoneReason::Error | DoneReason::TooLarge | DoneReason::PrefixGone);
+                        let ran = d.reason.ran();
                         let started = if ran { self.start_repair(d.tail, d.cached_tokens, out).await } else { Err(format!("the run ended {:?}", d.reason)) };
                         match started {
                             Ok(()) => {
@@ -1180,17 +1217,26 @@ impl Gen {
                             continue;
                         }
                     }
+                    // Loop Repair's follow-up refused as a request the client would have to change: the follow-up is the front's own
+                    // (the client's prompt, the reasoning it got, `</think>`), so the reply ends as when the follow-up has no room
+                    // (`NO_ROOM`): at its length, with the reasoning the client got
+                    let follow_up = self.repaired && self.stopped.is_none() && follow_up_refused(d.reason);
+                    if follow_up {
+                        eprintln!("req {} session {}: loop repair: the engine refused the follow-up ({:?}: {}); the reply ends here", d.req_id, self.session_id, d.reason, d.error);
+                        self.stopped = Some(Finish::Length);
+                        self.ender.get_or_insert((Ender::LoopGuard, "a repetition loop; the engine refused the loop repair's follow-up"));
+                    }
+                    // a run the engine cut short on its own (a Cancelled the front never asked for, as no stop string or loop guard ended
+                    // the reply: the engine's stop) is no whole reply: it ends as a request the engine cannot run now, which the client
+                    // may send again (503; in a stream, its error event)
+                    let cut = d.reason == DoneReason::Cancelled && self.stopped.is_none();
                     self.done = true;
                     self.record_done(d.reason);
-                    if d.reason == DoneReason::Error || d.reason == DoneReason::TooLarge {
+                    // a PrefixGone here is the repair's follow-up that could not go whole and ended the reply above
+                    if cut || (!d.reason.ran() && d.reason != DoneReason::PrefixGone && !follow_up) {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
-                        // a frame over the engine's limit is the client's request that is too large: 413 with the limit in the text
-                        return Some(Err(if d.reason == DoneReason::TooLarge {
-                            GenError::too_large(if d.error.is_empty() { "the request is larger than the engine reads in one frame".into() } else { d.error })
-                        } else {
-                            GenError::server(if d.error.is_empty() { "engine error".into() } else { d.error })
-                        }));
+                        return Some(Err(if cut { GenError::unavailable(ENGINE_CUT.into()) } else { engine_error(d.reason, d.error) }));
                     }
                     if self.stopped.is_none() {
                         self.flush(out);
@@ -1280,6 +1326,27 @@ impl Gen {
                     return Some(Ok((finish, usage)));
                 }
             }
+        }
+    }
+
+    /// Before a stream's headers: the engine's first event for the request, waited for up to `bound`. A DONE that ends the request
+    /// before it ran (a refusal, a failure) is the error the route answers with its HTTP status, as it answers a request not streamed.
+    /// Any other event (the first tokens, a run's end, a `PrefixGone`, whose request goes again whole in the stream as the plan its
+    /// first event announced) is kept for `next`, which reads it first; nothing within the bound (a request that waits, a long
+    /// prefill) leaves the channel to `next`. None: the stream opens.
+    pub(crate) async fn refused_at_start(&mut self, bound: Duration) -> Option<GenError> {
+        let ev = match tokio::time::timeout(bound, self.rx.recv()).await {
+            Ok(Some(ev)) => ev,
+            Ok(None) | Err(_) => return None, // the engine's stream closed (`next` says so in the stream), or nothing yet
+        };
+        let refused = matches!(&ev, EngineEvent::Done(d) if !d.reason.ran() && d.reason != DoneReason::PrefixGone);
+        self.first = Some(ev);
+        if !refused {
+            return None;
+        }
+        match self.next(&mut Vec::new()).await {
+            Some(Err(e)) => Some(e),
+            _ => None,
         }
     }
 
@@ -1737,6 +1804,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         retry,
         replans: 0,
         rx,
+        first: None,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         parser: StreamParser::with_tools(parser_start(p.reasoning_first), p.tools),
@@ -1893,6 +1961,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         retry: None,
         replans: 0,
         rx,
+        first: None,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         parser: StreamParser::with_tools(start, p.tools),

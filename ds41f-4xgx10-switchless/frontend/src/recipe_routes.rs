@@ -30,6 +30,13 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+/// How long a text request's stream waits for the engine's first event before its headers go (`Gen::refused_at_start`). The engine
+/// answers a request it will not run (a prompt past what it holds, a value out of range, its stop) within milliseconds of the SUBMIT,
+/// before any prefill: inside this bound that answer is the HTTP status (400, or 503 with Retry-After), which clients act on, where an
+/// error event inside a 200 stream is not retried. A request that runs opens its stream at its first tokens, not later; one that waits
+/// (its turn, a window, a long prefill) opens it at the bound, and the stream's keep-alive covers the rest.
+pub(crate) const FIRST_EVENT_WAIT: Duration = Duration::from_secs(1);
+
 /// The protocol a route speaks, for its ids and its error bodies.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Api {
@@ -567,13 +574,18 @@ where
     };
     if p.stream {
         // a text request starts before its stream opens, so an error known before the first byte (the prompt past the window, the
-        // engine gone) is the protocol's HTTP error, which clients act on by status; a stream with an error event in a 200 is not.
-        // An image request opens its stream first: its images' encoding can take long, and the stream's keep-alive covers that.
+        // engine gone, the engine's refusal within FIRST_EVENT_WAIT) is the protocol's HTTP error, which clients act on by status; a
+        // stream with an error event in a 200 is not. An image request opens its stream first: its images' encoding can take long, and
+        // the stream's keep-alive covers that.
         if p.images.is_empty() {
-            let gen = match start(&app, &p, pass).await {
+            let mut gen = match start(&app, &p, pass).await {
                 Ok(g) => g,
                 Err(e) => return api_error(api, e.0, &e.1, e.2),
             };
+            if let Some(e) = gen.refused_at_start(FIRST_EVENT_WAIT).await {
+                dump(&app, &asked.dump, &p, &gen);
+                return gen_error(api, e);
+            }
             return stream::<T>(app, api, p, cr, asked.dump, Begin::Started(gen));
         }
         return stream::<T>(app, api, p, cr, asked.dump, Begin::Pass(pass));
@@ -596,7 +608,7 @@ where
             Some(Ok(x)) => break x,
             Some(Err(e)) => {
                 gen.finish_end();
-                return api_error(api, e.status, e.kind, e.msg);
+                return gen_error(api, e);
             }
         }
     };
@@ -1090,17 +1102,31 @@ fn responses_code<'a>(kind: &'a str, msg: &str) -> &'a str {
     if msg.starts_with(TOO_LONG) { "context_length_exceeded" } else { kind }
 }
 
+/// The `code` of a chat error: OpenAI's `context_length_exceeded` for a prompt past the window, as on /v1/responses, else the status.
+fn chat_code(status: StatusCode, msg: &str) -> Value {
+    if msg.starts_with(TOO_LONG) { json!("context_length_exceeded") } else { json!(status.as_u16()) }
+}
+
 fn error_body(api: Api, status: StatusCode, kind: &str, msg: &str) -> Value {
     match api {
         Api::Messages => json!({"type": "error", "error": {"type": anthropic_type(status, kind), "message": msg}}),
         // OpenAI's Responses error carries its code as a string, as the streamed error event does (`code: kind`)
         Api::Responses => json!({"error": {"message": msg, "type": kind, "param": null, "code": responses_code(kind, msg)}}),
-        Api::Chat => json!({"error": {"message": msg, "type": kind, "param": null, "code": status.as_u16()}}),
+        Api::Chat => json!({"error": {"message": msg, "type": kind, "param": null, "code": chat_code(status, msg)}}),
     }
 }
 
 fn api_error(api: Api, status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
     (status, [("content-type", "application/json")], error_body(api, status, kind, &msg.into()).to_string()).into_response()
+}
+
+/// A generation's failure as the route's HTTP error: a 503 (the engine cannot run it now) carries Retry-After, as the gate's does.
+fn gen_error(api: Api, e: GenError) -> Response {
+    let mut resp = api_error(api, e.status, e.kind, e.msg);
+    if e.status == StatusCode::SERVICE_UNAVAILABLE {
+        resp.headers_mut().insert("retry-after", RETRY_AFTER_S.into());
+    }
+    resp
 }
 
 /// A failure after the stream has begun: Anthropic's `error` event, the Responses API's `error` event (OpenAI's Responses streaming

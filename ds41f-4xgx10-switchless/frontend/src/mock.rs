@@ -14,10 +14,14 @@
 //! conversation is dropped after its DONE; `MOCK_THINK_LOOP_SPELLED`: the loop writes `</think>` out in plain tokens), `MOCK_LONG <n>` → n numbered filler words, `MOCK_SPELLED` → an answer quoting a
 //! tool-call block in plain tokens, `MOCK_VALUE_SPELLS_CLOSER` → a real `write` call whose string value spells a parameter's closer
 //! in plain tokens (if tools are in the prompt), a tool result → a reply quoting it, anything else → a reply quoting the user;
-//! `MOCK_FAIL_AFTER <n>` anywhere in the turn: the engine fails the request after n ids.
+//! `MOCK_FAIL_AFTER <n>` anywhere in the turn: the engine fails the request after n ids; `MOCK_REFUSE <why>` anywhere in the turn: the
+//! engine will not run it, as rank 0 ends such a request before its prefill (`too_long`: its context, `memory`: its pool, `input`: a
+//! value out of range, `stopping`: the engine stops); `MOCK_STOP_AFTER <n>` (n >= 1): the engine's stop cuts the request after n ids
+//! (DONE `Cancelled` with its tail, as rank 0 ends a request that sent tokens; one that sent none is `MOCK_REFUSE stopping`);
+//! `MOCK_THINK_LOOP_REFUSED`: as `MOCK_THINK_LOOP`, and the follow-up that ends the reasoning is refused as past the context.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, VERSION, VERSION_PREFIX, VERSION_WAIT};
+use crate::protocol::{read_frame, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, VERSION, VERSION_PREFIX, VERSION_REFUSE};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -38,9 +42,10 @@ pub struct MockConfig {
     /// simulated prefill speed for uncached prompt tokens
     pub prefill_tok_per_s: f64,
     pub max_context: u32,
-    /// The newest protocol version it speaks: `VERSION_PREFIX` or `VERSION_WAIT` answers a front-end of that version with a second HELLO, takes
-    /// requests that carry only their suffix and ends every request that ran with the tail; `VERSION` is an engine of the older
-    /// version, which closes the connection of a front-end that says another.
+    /// The newest protocol version it speaks: from `VERSION_PREFIX` on it answers a front-end of that version or an older one from 5 on
+    /// with a second HELLO, takes requests that carry only their suffix and ends every request that ran with the tail; from
+    /// `VERSION_REFUSE` on, on a connection of that version, a request it will not run ends `Refused`, `TooLong` or `Unavailable` (an older
+    /// connection reads `Error`). `VERSION` is an engine of the older version, which closes the connection of a front-end that says another.
     pub version: u32,
     /// What it saw, in order (a test's view of the front-end); None: not recorded.
     pub seen: Option<Arc<Mutex<Vec<Seen>>>>,
@@ -152,7 +157,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         match frame {
             Frame::Hello { version } => {
                 note(&cfg, Seen::Hello(version));
-                if version != VERSION && !((version == VERSION_PREFIX || version == VERSION_WAIT) && cfg.version >= version) {
+                if version != VERSION && !((VERSION_PREFIX..=VERSION_REFUSE).contains(&version) && cfg.version >= version) {
                     eprintln!("mock engine: front-end speaks version {version}");
                     break;
                 }
@@ -417,7 +422,16 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
             }
         }
     }
-    if s.prompt.is_empty() || s.prompt.len() >= cfg.max_context as usize || s.max_new_tokens == 0 || s.session_id == 0 {
+    // what a request rank 0 will not run ends with: the reason itself on a connection of VERSION_REFUSE, else Error (frames.h done_reason)
+    let refusal = |r: DoneReason| if ver >= VERSION_REFUSE { r } else { DoneReason::Error };
+    if s.prompt.len() >= cfg.max_context as usize {
+        done.reason = refusal(DoneReason::TooLong);
+        done.error = format!("{} tokens > {} maximum", s.prompt.len(), cfg.max_context);
+        let _ = tx.send(Frame::Done(done).encode());
+        return;
+    }
+    if s.prompt.is_empty() || s.max_new_tokens == 0 || s.session_id == 0 {
+        done.reason = refusal(DoneReason::Refused);
         done.error = format!("bad request: {} prompt tokens, max_new_tokens {}, session {}", s.prompt.len(), s.max_new_tokens, s.session_id);
         let _ = tx.send(Frame::Done(done).encode());
         return;
@@ -426,13 +440,22 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
     // checked when it was decoded; here, that the spans sit on the prompt's image placeholders). The
     // rows themselves are not used: the mock's answer does not depend on them.
     if let Err(e) = s.image_spans() {
+        done.reason = refusal(DoneReason::Refused);
         done.error = format!("bad request: {e}");
         let _ = tx.send(Frame::Done(done).encode());
         return;
     }
-    // pixels: a well-formed frame the engine will not run (a grid that does not make its span's rows) is answered with an error
+    // pixels: a well-formed frame the engine will not run (a grid that does not make its span's rows) is answered with its refusal
     if let Err(e) = s.pixel_grids() {
+        done.reason = refusal(DoneReason::Refused);
         done.error = format!("bad request: {e}");
+        let _ = tx.send(Frame::Done(done).encode());
+        return;
+    }
+    let mut script = script(&s.prompt, &cfg.tok);
+    if let Some((why, text)) = script.refuse.take() {
+        done.reason = refusal(why);
+        done.error = text;
         let _ = tx.send(Frame::Done(done).encode());
         return;
     }
@@ -467,7 +490,6 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
     let t_first = Instant::now();
     done.prefill_us = (t_first - t0).as_micros() as u64;
 
-    let mut script = script(&s.prompt, &cfg.tok);
     if ablit && !script.endless {
         script.body.insert_str(0, "[ablit] ");
     }
@@ -493,6 +515,9 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
         }
         if generated.len() >= s.max_new_tokens as usize {
             break DoneReason::Length;
+        }
+        if script.stop_after.is_some_and(|n| generated.len() >= n) {
+            break DoneReason::Cancelled; // the engine's stop: rank 0 ends a request that sent tokens with Cancelled and its tail
         }
         if script.fail_after.is_some_and(|n| generated.len() >= n) {
             done.error = "mock: the engine failed mid-reply".into();
@@ -570,6 +595,10 @@ struct Script {
     plain: Option<String>,
     /// `MOCK_FAIL_AFTER <n>`: the engine fails the request after n ids (DONE error, mid-reply)
     fail_after: Option<usize>,
+    /// `MOCK_REFUSE <why>`: the request ends before its prefill with this reason and rank 0's text for it
+    refuse: Option<(DoneReason, String)>,
+    /// `MOCK_STOP_AFTER <n>`: the engine's stop cuts the request after n ids (DONE `Cancelled`, with its tail)
+    stop_after: Option<usize>,
 }
 
 fn snippet(s: &str, n: usize) -> String {
@@ -609,6 +638,7 @@ fn script(ids: &[u32], tok: &Tokenizer) -> Script {
     let mut endless = false;
     let mut forget = false;
     let mut plain = None;
+    let mut refuse_follow_up = false;
     if let Some(r) = tool_result {
         text.push_str(&format!("The tool returned: {}", snippet(r, 200)));
     } else if let Some(p) = last_user.find("MOCK_RAW ") {
@@ -657,6 +687,7 @@ fn script(ids: &[u32], tok: &Tokenizer) -> Script {
             endless = true;
         } else {
             text.push_str("Mock answer after the closed reasoning.");
+            refuse_follow_up = last_user.contains("MOCK_THINK_LOOP_REFUSED");
         }
     } else if last_user.contains("MOCK_LOOP") {
         text.push_str("Let me think about this again. ");
@@ -670,7 +701,16 @@ fn script(ids: &[u32], tok: &Tokenizer) -> Script {
         text.push_str(&format!("Mock reply to: {}", snippet(last_user, 200)));
     }
     let fail_after = last_user.find("MOCK_FAIL_AFTER ").and_then(|p| last_user[p + "MOCK_FAIL_AFTER ".len()..].split_whitespace().next()?.parse().ok());
-    Script { prefix, body: text, endless, forget, plain, fail_after }
+    let refuse = last_user.find("MOCK_REFUSE ").and_then(|p| match last_user[p + "MOCK_REFUSE ".len()..].split_whitespace().next()? {
+        "too_long" => Some((DoneReason::TooLong, format!("{n} tokens > {n} maximum", n = ids.len()))),
+        "memory" => Some((DoneReason::TooLong, "the pool of 8913 numbers cannot hold this request: 2100000 positions need 641 numbers".to_string())),
+        "input" => Some((DoneReason::Refused, "bad sampling parameters".to_string())),
+        "stopping" => Some((DoneReason::Unavailable, "the server is stopping".to_string())),
+        _ => None,
+    });
+    let refuse = refuse.or_else(|| refuse_follow_up.then(|| (DoneReason::TooLong, format!("{n} tokens > {n} maximum", n = ids.len()))));
+    let stop_after = last_user.find("MOCK_STOP_AFTER ").and_then(|p| last_user[p + "MOCK_STOP_AFTER ".len()..].split_whitespace().next()?.parse().ok()).filter(|&n: &usize| n >= 1);
+    Script { prefix, body: text, endless, forget, plain, fail_after, refuse, stop_after }
 }
 
 #[cfg(test)]

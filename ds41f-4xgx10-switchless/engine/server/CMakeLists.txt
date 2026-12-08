@@ -107,3 +107,6 @@ add_executable(resend_point_test tests/resend_point_test.cpp)
 
 # wait_note.h: what a request that waits for memory says and when; frames.h's kWait frame and the versions that get it (host only)
 add_executable(wait_note_test tests/wait_note_test.cpp)
+
+# refusal.h: the DONE reason of a request the engine will not run; frames.h's done_reason and the versions that read it (host only)
+add_executable(refusal_test tests/refusal_test.cpp)

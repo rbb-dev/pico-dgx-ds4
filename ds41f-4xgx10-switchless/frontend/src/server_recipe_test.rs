@@ -56,6 +56,48 @@ async fn rig_slow(tag: &str, delay: Duration) -> Rig {
 
 /// `rig_tok` with the mock's delay between ids.
 async fn rig_full(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut ServerConfig), max_context: u32, tok: crate::tokenizer::Tokenizer, delay: Duration) -> Rig {
+    rig_versioned(tag, key, dump, f, max_context, tok, delay, crate::protocol::VERSION_PREFIX).await
+}
+
+/// `rig` with the mock engine speaking up to protocol version `version`.
+async fn rig_version(tag: &str, version: u32) -> Rig {
+    rig_versioned(tag, None, false, |_| {}, 1 << 20, crate::tokenizer::synthetic::tokenizer(), Duration::ZERO, version).await
+}
+
+/// `rig_full` with the mock engine speaking up to protocol version `version`.
+#[allow(clippy::too_many_arguments)]
+async fn rig_versioned(
+    tag: &str,
+    key: Option<&str>,
+    dump: bool,
+    f: impl FnOnce(&mut ServerConfig),
+    max_context: u32,
+    tok: crate::tokenizer::Tokenizer,
+    delay: Duration,
+    version: u32,
+) -> Rig {
+    rig_mock(tag, key, dump, f, max_context, tok, delay, version, 0.0).await
+}
+
+/// `rig` with the mock engine computing `prefill_tok_per_s` prompt tokens a second (its first id comes after the prompt's time).
+async fn rig_prefill(tag: &str, prefill_tok_per_s: f64) -> Rig {
+    let tok = crate::tokenizer::synthetic::tokenizer();
+    rig_mock(tag, None, false, |_| {}, 1 << 20, tok, Duration::ZERO, crate::protocol::VERSION_REFUSE, prefill_tok_per_s).await
+}
+
+/// `rig_versioned` with the mock's prefill speed (0: no time).
+#[allow(clippy::too_many_arguments)]
+async fn rig_mock(
+    tag: &str,
+    key: Option<&str>,
+    dump: bool,
+    f: impl FnOnce(&mut ServerConfig),
+    max_context: u32,
+    tok: crate::tokenizer::Tokenizer,
+    delay: Duration,
+    version: u32,
+    prefill_tok_per_s: f64,
+) -> Rig {
     let tok = Arc::new(tok);
     let path = std::env::temp_dir().join(format!("dsfront-recipe-{}-{tag}.sock", std::process::id()));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -63,9 +105,9 @@ async fn rig_full(tag: &str, key: Option<&str>, dump: bool, f: impl FnOnce(&mut 
         socket: path.clone(),
         tok: tok.clone(),
         delay,
-        prefill_tok_per_s: 0.0,
+        prefill_tok_per_s,
         max_context,
-        version: crate::protocol::VERSION_PREFIX,
+        version,
         seen: Some(seen.clone()),
     };
     let mock = tokio::spawn(crate::mock::run(cfg));
@@ -113,6 +155,34 @@ async fn post_head(addr: std::net::SocketAddr, path: &str, body: &Value, headers
     // a streamed body comes chunked: its JSON is read event by event below, not as one document
     let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() };
     (status, head.to_string(), body)
+}
+
+/// `post_head`, timed: the status, the seconds until the answer's head had come (a stream's headers go before its first event),
+/// the seconds until the whole answer had, and the body.
+async fn post_timed(addr: std::net::SocketAddr, path: &str, body: &Value) -> (u16, f64, f64, String) {
+    let body = body.to_string();
+    let t0 = std::time::Instant::now();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    let (mut got, mut buf, mut t_head) = (Vec::new(), [0u8; 4096], None);
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(30), s.read(&mut buf)).await.expect("no answer within 30 s").unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+        if t_head.is_none() && got.windows(4).any(|w| w == b"\r\n\r\n") {
+            t_head = Some(t0.elapsed().as_secs_f64());
+        }
+    }
+    let total = t0.elapsed().as_secs_f64();
+    let text = String::from_utf8_lossy(&got).to_string();
+    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() };
+    (status, t_head.unwrap_or(total), total, body)
 }
 
 fn dechunk(mut s: &str) -> String {
@@ -2526,6 +2596,191 @@ async fn the_dump_of_a_prefix_request_says_which_text_its_ids_are() {
     let c1 = w1["usage"]["completion_tokens"].as_u64().unwrap() as usize;
     assert_eq!(n, ids_of(&d[0]).len() + c1 - 1, "the prefix is the engine's history: {}", d[1]);
     assert!(p2.text[..b2].starts_with(&p1.text) && p2.text[b2..].starts_with("<｜end▁of▁sentence｜>"), "{:?} | {:?}", &p2.text[..b2], &p2.text[b2..]);
+}
+
+/// A request the engine will not run (the mock ends it before its prefill as rank 0 does: `MOCK_REFUSE <why>`) on each route, whole and
+/// streamed. `body` is the route's request with `stream` set and `text` as the user's turn.
+fn refusal_body(path: &str, text: &str, stream: bool) -> Value {
+    match path {
+        "/v1/responses" => json!({"model": "m", "max_output_tokens": 50, "stream": stream, "input": text}),
+        _ => json!({"model": "m", "max_tokens": 50, "stream": stream, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": text}]}),
+    }
+}
+
+/// The error object of a whole answer (also a streamed request's, answered before its stream opened), or of a stream's error event
+/// (chat: the data chunk before `[DONE]`), and the answer's status.
+async fn refusal_answer(r: &Rig, path: &str, text: &str, stream: bool) -> (u16, String, Value) {
+    let (status, head, body) = post_head(r.addr, path, &refusal_body(path, text, stream), &[]).await;
+    if !stream || status != 200 {
+        return (status, head, serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: {e}: {body}")));
+    }
+    let data: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+    let err = match path {
+        "/v1/chat/completions" => {
+            assert_eq!(data.last(), Some(&"[DONE]"), "{body}");
+            data[data.len() - 2]
+        }
+        _ => {
+            let ev: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("event: ")).collect();
+            assert_eq!(ev.last(), Some(&"error"), "{path}: the stream ends with the error event: {body}");
+            data.last().copied().unwrap_or("")
+        }
+    };
+    (status, head, serde_json::from_str(err).unwrap_or_else(|e| panic!("{path}: {e}: {err}")))
+}
+
+/// The type and code of an error object as each route writes it: Anthropic's `{"type": "error", "error": {"type", "message"}}`,
+/// OpenAI's `{"error": {"message", "type", "param", "code"}}`, the Responses stream's error event `{"type": "error", "code", "message"}`.
+fn type_code_message(path: &str, stream: bool, v: &Value) -> (String, Value, String) {
+    let e = if path == "/v1/responses" && stream { v } else { &v["error"] };
+    if path == "/v1/messages" {
+        assert_eq!(v["type"], "error", "{v}");
+    }
+    let kind = if path == "/v1/responses" && stream { "".to_string() } else { e["type"].as_str().unwrap_or("").to_string() };
+    (kind, e["code"].clone(), e["message"].as_str().unwrap_or("").to_string())
+}
+
+const ROUTES: [&str; 3] = ["/v1/messages", "/v1/chat/completions", "/v1/responses"];
+
+/// A prompt past what the engine can hold (its context, or its pool: the engine's own limits, below the window it says at HELLO) is
+/// the client's to shorten: 400 `invalid_request_error` on every route, Anthropic's "prompt is too long" wording that clients compacting a
+/// conversation match (the engine's context in Anthropic's whole form, "N tokens > M maximum", as the front's own check), and OpenAI's
+/// `context_length_exceeded` on chat and Responses. Streamed the same: the engine's answer comes before the stream's headers. Never 500,
+/// which clients retry.
+#[tokio::test]
+async fn a_prompt_past_what_the_engine_holds_is_400_prompt_too_long_on_every_route() {
+    let r = rig_version("refuse-long", crate::protocol::VERSION_REFUSE).await;
+    for why in ["too_long", "memory"] {
+        for path in ROUTES {
+            for stream in [false, true] {
+                let (status, _, v) = refusal_answer(&r, path, &format!("MOCK_REFUSE {why}"), stream).await;
+                assert_eq!(status, 400, "{why} {path} stream {stream}: {v}");
+                let (kind, code, msg) = type_code_message(path, false, &v);
+                assert!(msg.starts_with("prompt is too long:"), "{why} {path} stream {stream}: {v}");
+                if why == "too_long" {
+                    let n: Vec<&str> = msg["prompt is too long: ".len()..].split(' ').collect();
+                    assert!(n.len() == 5 && n[0].parse::<u32>().is_ok() && n[1] == "tokens" && n[2] == ">" && n[3].parse::<u32>().is_ok() && n[4] == "maximum", "{msg}");
+                }
+                assert_eq!(kind, "invalid_request_error", "{why} {path} stream {stream}: {v}");
+                if path != "/v1/messages" {
+                    assert_eq!(code, json!("context_length_exceeded"), "{why} {path} stream {stream}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// A request the engine will never run as sent (here a sampling value out of its range) is 400 `invalid_request_error` on every route
+/// with the engine's reason, streamed or not.
+#[tokio::test]
+async fn a_request_the_engine_refuses_for_good_is_400_on_every_route() {
+    let r = rig_version("refuse-input", crate::protocol::VERSION_REFUSE).await;
+    for path in ROUTES {
+        for stream in [false, true] {
+            let (status, _, v) = refusal_answer(&r, path, "MOCK_REFUSE input", stream).await;
+            assert_eq!(status, 400, "{path} stream {stream}: {v}");
+            let (kind, code, msg) = type_code_message(path, false, &v);
+            assert_eq!(msg, "bad sampling parameters", "{path} stream {stream}: {v}");
+            match path {
+                "/v1/responses" => assert_eq!((kind.as_str(), code), ("invalid_request_error", json!("invalid_request_error")), "{v}"),
+                "/v1/chat/completions" => assert_eq!((kind.as_str(), code), ("invalid_request_error", json!(400)), "{v}"),
+                _ => assert_eq!(kind, "invalid_request_error", "{v}"),
+            }
+        }
+    }
+}
+
+/// A request the engine cannot run now (it is stopping) may run later: 503 with Retry-After, Anthropic's `overloaded_error` on
+/// /v1/messages, `server_error` on the OpenAI routes, streamed or not (SDKs retry a 503; an error event inside a 200 they do not).
+#[tokio::test]
+async fn a_request_the_engine_cannot_run_now_is_503_with_retry_after() {
+    let r = rig_version("refuse-stop", crate::protocol::VERSION_REFUSE).await;
+    for path in ROUTES {
+        for stream in [false, true] {
+            let (status, head, v) = refusal_answer(&r, path, "MOCK_REFUSE stopping", stream).await;
+            assert_eq!(status, 503, "{path} stream {stream}: {v}");
+            assert!(head.to_ascii_lowercase().contains("retry-after:"), "{path} stream {stream}: {head}");
+            let (kind, _, msg) = type_code_message(path, false, &v);
+            assert_eq!(msg, "the server is stopping", "{path} stream {stream}: {v}");
+            match path {
+                "/v1/messages" => assert_eq!(kind, "overloaded_error", "{v}"),
+                _ => assert_eq!(kind, "server_error", "{path}: {v}"),
+            }
+        }
+    }
+}
+
+/// A reply the engine's stop cut after it had begun (DONE `Cancelled` with its tail, a cancel the front never sent) is no whole reply:
+/// the client may send the request again. Whole: 503 with Retry-After on every route. Streamed: what was sent went out under the 200,
+/// and the stream ends with the error event. Never a finished reply ("stop", "end_turn") holding a cut answer.
+#[tokio::test]
+async fn a_reply_the_engines_stop_cut_is_503_never_a_finished_reply() {
+    let r = rig_version("stop-cut", crate::protocol::VERSION_REFUSE).await;
+    for path in ROUTES {
+        let (status, head, v) = refusal_answer(&r, path, "MOCK_STOP_AFTER 3", false).await;
+        assert_eq!(status, 503, "{path}: {v}");
+        assert!(head.to_ascii_lowercase().contains("retry-after:"), "{path}: {head}");
+        let (kind, _, msg) = type_code_message(path, false, &v);
+        assert!(msg.starts_with("the engine stopped before the end of the reply"), "{path}: {v}");
+        assert_eq!(kind, if path == "/v1/messages" { "overloaded_error" } else { "server_error" }, "{path}: {v}");
+        let (status, _, v) = refusal_answer(&r, path, "MOCK_STOP_AFTER 3", true).await;
+        assert_eq!(status, 200, "{path}: the first ids opened the stream: {v}");
+        assert!(type_code_message(path, true, &v).2.starts_with("the engine stopped before the end of the reply"), "{path}: {v}");
+    }
+}
+
+/// The end of a whole stream on each route: Anthropic's `message_stop`, the Responses API's `response.completed` (or `incomplete`, at
+/// max_output_tokens), chat's `[DONE]` after its finish.
+fn stream_ended(path: &str, body: &str) -> bool {
+    match path {
+        "/v1/messages" => body.contains("event: message_stop"),
+        "/v1/responses" => body.contains("event: response.completed") || body.contains("event: response.incomplete"),
+        _ => body.trim_end().ends_with("data: [DONE]") && body.contains("\"finish_reason\":\"stop\""),
+    }
+}
+
+/// A streamed reply that runs opens its stream at its first ids, not at FIRST_EVENT_WAIT: the mock sends its first id at once, then one
+/// every 60 ms; the headers come long before the reply ends, and well inside the bound.
+#[tokio::test]
+async fn a_stream_opens_at_its_first_ids_not_at_the_bound() {
+    let r = rig_slow("first-ids", Duration::from_millis(60)).await;
+    for path in ROUTES {
+        let (status, head_s, total_s, body) = post_timed(r.addr, path, &refusal_body(path, "MOCK_LONG 3", true)).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(stream_ended(path, &body), "{path}: the whole reply streamed: {body}");
+        assert!(head_s < 0.5 && total_s > 1.0, "{path}: headers at {head_s:.3} s, the reply's end at {total_s:.3} s");
+    }
+}
+
+/// A request whose first event comes after FIRST_EVENT_WAIT (here a prefill of about 3 s) still streams: the headers go at the bound,
+/// before its first id, and the whole reply follows in the stream.
+#[tokio::test]
+async fn a_stream_that_waits_past_the_bound_opens_at_the_bound_and_streams() {
+    // the prompt's size on this route, from a mock without prefill time; then a mock that takes about 3 s for it
+    let fast = rig_prefill("wait-size", 0.0).await;
+    let (status, body) = post(fast.addr, "/v1/chat/completions", &refusal_body("/v1/chat/completions", "MOCK_LONG 4", false), &[]).await;
+    assert_eq!(status, 200, "{body}");
+    let n = serde_json::from_str::<Value>(&body).unwrap()["usage"]["prompt_tokens"].as_f64().unwrap();
+    drop(fast);
+    let r = rig_prefill("wait", n / 3.0).await;
+    let (status, head_s, total_s, body) = post_timed(r.addr, "/v1/chat/completions", &refusal_body("/v1/chat/completions", "MOCK_LONG 4", true)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(stream_ended("/v1/chat/completions", &body), "the whole reply streamed: {body}");
+    let bound = super::recipe_routes::FIRST_EVENT_WAIT.as_secs_f64();
+    assert!(head_s >= bound - 0.05 && head_s < bound + 1.0 && total_s > 2.5, "headers at {head_s:.3} s (the bound {bound} s), the reply's end at {total_s:.3} s");
+}
+
+/// An engine of the older protocol (version 6) says `Error` for every request it will not run: the front-end cannot tell a refusal from a
+/// failure there and answers 500 as before, with the engine's text.
+#[tokio::test]
+async fn an_engine_of_version_6_ends_a_refused_request_as_an_error() {
+    let r = rig_version("refuse-v6", crate::protocol::VERSION_WAIT).await;
+    assert_eq!(r.app.engine.info().unwrap().version, crate::protocol::VERSION_WAIT);
+    for path in ROUTES {
+        let (status, _, v) = refusal_answer(&r, path, "MOCK_REFUSE input", false).await;
+        assert_eq!(status, 500, "{path}: {v}");
+        assert_eq!(type_code_message(path, false, &v).2, "bad sampling parameters", "{path}: {v}");
+    }
 }
 
 /// One request on `route` (chat, messages or responses) with thinking on or off and the sampling fields of `extra`, in each
