@@ -14,11 +14,13 @@
 #pragma once
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -257,26 +259,81 @@ struct Cand {
 // The handles whose ids go out when the ids in memory (`in_memory_bytes`, all conversations') pass `cap_bytes`: the least
 // recently used first (the lowest handle on a tie), until what is left is within the cap. Only the candidates' own bytes can
 // leave; a sum that stays over the cap with every candidate out is a running request's, which the cap does not touch.
-inline std::vector<int> pick_out(std::vector<Cand> c, uint64_t in_memory_bytes, uint64_t cap_bytes) {
+// `budget`: at most about this many bytes go out in one call (always at least one conversation), and at most `max_files` files, so a
+// call at a request's end stays short (4 MiB of 8 KB histories would be 512 files); the idle call has neither.
+inline std::vector<int> pick_out(std::vector<Cand> c, uint64_t in_memory_bytes, uint64_t cap_bytes, uint64_t budget = UINT64_MAX,
+                                 int max_files = INT_MAX) {
   std::vector<int> out;
 #ifndef PICO_OLD_RULES
   std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.used != b.used ? a.used < b.used : a.handle < b.handle; });
+  uint64_t gone = 0;
   for (const Cand& x : c) {
-    if (in_memory_bytes <= cap_bytes) break;
+    if (in_memory_bytes <= cap_bytes || (!out.empty() && gone >= budget) || (int)out.size() >= std::max(1, max_files)) break;
     if (x.positions == 0) continue;
     out.push_back(x.handle);
     in_memory_bytes -= std::min(in_memory_bytes, x.positions * kIdBytes);
+    gone += x.positions * kIdBytes;
   }
 #else
-  (void)c, (void)in_memory_bytes, (void)cap_bytes;  // without the rule: the ids stay in memory whatever their sum
+  (void)c, (void)in_memory_bytes, (void)cap_bytes, (void)budget, (void)max_files;  // without the rule: the ids stay in memory whatever their sum
 #endif
   return out;
 }
 
+// When the cap is enforced: whenever the engine idles, and at every request's end, so that a server that never idles
+// (steady traffic: a decoder always rotating) keeps its cap too. PICO_OLD_RULES: only when the whole engine idles (measured:
+// 2.41 GiB of ids against the 1,024 MiB cap, 0 files, under traffic that never idled).
+inline bool trim_due(bool idle, bool request_ended) {
+#ifdef PICO_OLD_RULES
+  (void)request_ended;
+  return idle;
+#else
+  return idle || request_ended;
+#endif
+}
+// What one call at a request's end may write: about one conversation of the 1M window (4 MiB of ids; fnv and the write cost about
+// 1 ms a MiB, ESTIMATED), in at most 8 files. The idle call writes everything over the cap. One conversation larger than the budget
+// (a 4M-window history, 16 MiB, ~20 ms) still goes alone: the call's line says so when it takes 5 ms or more.
+constexpr uint64_t kEndBudget = 4ull << 20;
+constexpr int kEndFiles = 8;
+
+// The whole pages inside a history's buffer that is about to be freed go back to the system now (MADV_DONTNEED). Freeing alone returns
+// them only when malloc took the buffer from mmap: glibc raises its mmap threshold to the size of the largest mapped block freed (up to
+// 32 MiB), after which buffers of a few MiB come from an arena, where a free page stays the process's until malloc_trim (which runs only
+// at a checkpoint, while idle). The first and last 64 bytes are left alone (malloc's chunk headers sit next to them and its free list
+// pointers in them). Returns the bytes given back. PICO_OLD_RULES: nothing (the free alone, as before).
+inline size_t drop_pages(void* p, size_t bytes) {
+#ifdef PICO_OLD_RULES
+  (void)p, (void)bytes;
+  return 0;
+#else
+  const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+  if (!p || pg == 0 || bytes < 128 + 2 * pg) return 0;
+  const uintptr_t a = ((uintptr_t)p + 64 + pg - 1) & ~(pg - 1);
+  const uintptr_t b = ((uintptr_t)p + bytes - 64) & ~(pg - 1);
+  if (b <= a) return 0;
+  return madvise((void*)a, (size_t)(b - a), MADV_DONTNEED) == 0 ? (size_t)(b - a) : 0;
+#endif
+}
+// A history's memory, as the ids line counts it: what its buffer holds from malloc (its capacity), not only the positions in use. A
+// history grows by push_back, which doubles the buffer: a 749K-position history can hold a buffer of 1M positions.
+inline uint64_t held_bytes(const std::vector<int32_t>& v) {
+#ifdef PICO_OLD_RULES
+  return (uint64_t)v.size() * kIdBytes;
+#else
+  return (uint64_t)v.capacity() * kIdBytes;
+#endif
+}
+// The history freed, its pages first (drop_pages).
+inline void free_history(std::vector<int32_t>* v) {
+  drop_pages(v->data(), v->capacity() * kIdBytes);
+  std::vector<int32_t>().swap(*v);
+}
+
 // The files of the conversations' ids on one directory, and the rule that keeps a crash safe: a file a kept index names is never
-// changed. Every put is a new file (<handle>.<seq>.ids, the whole history); a file leaves the disk only when no index names it:
-// at once when there is no index to protect (index_on false), else when `committed` says an index naming the survivors is on the
-// disk. After a crash the last index finds every file it names whole.
+// changed. Every put is a new file (<handle>.<seq>.ids, the whole history); a file leaves the disk only when no index names it: a
+// conversation's superseded files at its next put, except the one the last index on the disk names (adopt, committed), which goes
+// when `committed` says an index naming the survivors is on the disk. After a crash the last index finds every file it names whole.
 // PICO_OLD_RULES: a put replaces the conversation's one file (<handle>.ids) in place, so an index written before it names a
 // file that no longer matches.
 class Keeper {
@@ -298,17 +355,21 @@ class Keeper {
     if (!write(dir_, handle, ids, why, &sum, seq)) return false;
     auto& have = files_[handle];
     have.insert(seq);
-    if (!index_on_)
-      for (auto it = have.begin(); it != have.end();) {
-        if (*it != seq) remove(dir_, handle, *it), it = have.erase(it);
-        else ++it;
-      }
+    // the conversation's earlier files go now, but the one the last index on the disk names (with an index: a crash comes back to
+    // it). Before the cap held at every request's end they went only at the next index (committed), which runs while idle: under traffic that never idles each
+    // read-back, run and move out left one more whole history on the disk.
+    const auto nm = named_.find(handle);
+    for (auto it = have.begin(); it != have.end();) {
+      if (*it != seq && !(index_on_ && nm != named_.end() && nm->second == *it)) remove(dir_, handle, *it), it = have.erase(it);
+      else ++it;
+    }
     out->seq = seq, out->sum = sum;
     return true;
   }
   // A file the loaded index names (and its seq counts for the next one).
   void adopt(int handle, uint64_t seq) {
     files_[handle].insert(seq);
+    named_[handle] = seq;
     seq_ = std::max(seq_, seq);
   }
   // The conversation is freed: its files go (now, or with the next index that does not name them).
@@ -321,6 +382,7 @@ class Keeper {
   }
   // An index that names `named` (handle -> seq) is on the disk: every other file is removed.
   void committed(const std::map<int, uint64_t>& named) {
+    named_ = named;
     for (auto it = files_.begin(); it != files_.end();) {
       const auto n = named.find(it->first);
       for (auto q = it->second.begin(); q != it->second.end();) {
@@ -348,6 +410,7 @@ class Keeper {
   bool index_on_;
   uint64_t seq_;
   std::map<int, std::set<uint64_t>> files_;
+  std::map<int, uint64_t> named_;  // the files the last index on the disk names (adopt, committed): never removed before the next
 };
 
 }  // namespace idsfile

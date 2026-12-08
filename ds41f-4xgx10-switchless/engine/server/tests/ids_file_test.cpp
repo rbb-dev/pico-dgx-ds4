@@ -1,7 +1,9 @@
 // server/ids_file.h: the ids of idle conversations past their cap go to files and come back equal; which conversations go
 // (the least recently used, until the sum is within the cap); a freed conversation's file is gone; a damaged file is refused;
-// the directory is emptied at the start. Built twice: with -DPICO_OLD_RULES (the policy without the rule: nothing goes out, a
+// the directory is emptied at the start; the cap is enforced at every request's end too, a call there writes about its
+// budget, a history counts what its buffer holds, and its pages go back when it goes out. Built twice: with -DPICO_OLD_RULES (the policy without the rule: nothing goes out, a
 // removed conversation's file stays) the cases marked "red" fail; without it every case passes. Host only: no engine, no GPU.
+#include <malloc.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,6 +20,15 @@ int fails = 0;
 void check(bool ok, const char* what) {
   std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
   if (!ok) ++fails;
+}
+size_t rss() {  // resident bytes (/proc/self/statm), as heap_test reads them
+  size_t pages = 0, res = 0;
+  FILE* f = std::fopen("/proc/self/statm", "r");
+  if (f) {
+    if (std::fscanf(f, "%zu %zu", &pages, &res) != 2) res = 0;
+    std::fclose(f);
+  }
+  return res * (size_t)sysconf(_SC_PAGESIZE);
 }
 bool exists(const std::string& p) {
   struct stat s;
@@ -49,6 +60,55 @@ int main() {
     const std::vector<int> t = idsfile::pick_out(tie, 120, 79);
     check(t.size() == 2 && t[0] == 4 && t[1] == 6, "red: on a tie in use the lowest handle goes first");
     check(idsfile::pick_out({}, 10 * MiB, MiB).empty(), "no idle conversation: nothing can go");
+  }
+
+  // when the cap is enforced, and how much one call at a request's end writes
+  {
+    check(idsfile::trim_due(true, false), "the idle engine enforces the cap (as before)");
+    check(idsfile::trim_due(false, true), "red: a request's end enforces it too, so an engine that never idles keeps its cap (measured: 2.41 GiB, 0 files)");
+    check(!idsfile::trim_due(false, false), "neither: nothing to do");
+    // ten idle conversations of 750K positions (3 MB each, 30 MB) against a cap of 10 MB: idle sends seven, a request's end about the budget
+    std::vector<Cand> c;
+    for (int i = 0; i < 10; ++i) c.push_back({200 + i, (uint64_t)(10 - i), 750000});
+    const uint64_t total = 10ull * 750000 * 4, cap = 10000000;
+    const std::vector<int> all = idsfile::pick_out(c, total, cap);
+    check(all.size() == 7 && all[0] == 209, "red: the idle call sends what brings the sum within the cap (7 of 10, least recently used first)");
+    const std::vector<int> end = idsfile::pick_out(c, total, cap, idsfile::kEndBudget);
+    check(end.size() == 2 && end[0] == 209 && end[1] == 208, "red: a request's end sends about its budget (4 MiB: two of 3 MB), least recently used first");
+    std::vector<Cand> huge{{300, 1, 4000000}};  // one conversation of 4M positions (16 MB), over the budget alone
+    check(idsfile::pick_out(huge, 16000000ull + total, cap, idsfile::kEndBudget).size() == 1, "red: at least one conversation goes, however large");
+    check(idsfile::pick_out(c, cap, cap, idsfile::kEndBudget).empty(), "within the cap: a request's end sends nothing");
+    std::vector<Cand> small;  // 600 idle conversations of 2,000 positions (8 KB each, 4.8 MB) over a cap of 0.8 MB
+    for (int i = 0; i < 600; ++i) small.push_back({1000 + i, (uint64_t)i, 2000});
+    const std::vector<int> few = idsfile::pick_out(small, 600ull * 8000, 800000, idsfile::kEndBudget, idsfile::kEndFiles);
+    check((int)few.size() == idsfile::kEndFiles && few[0] == 1000, "red: a request's end writes at most 8 files (4 MiB of 8 KB histories would be 512)");
+    check(idsfile::pick_out(small, 600ull * 8000, 800000).size() == 500, "the idle call has no file cap (500 go)");
+    // a history counts what its buffer holds: a push_back past a power of two doubles it
+    std::vector<int32_t> h(524288, 7);
+    h.push_back(8);
+    check(h.capacity() >= 2 * 524288 - 1, "fixture: the history's buffer doubled at its 524,289th position");
+    check(idsfile::held_bytes(h) == (uint64_t)h.capacity() * 4, "red: the ids line counts the buffer (capacity), not the positions in use");
+  }
+
+  // a history that goes out gives its pages back at once, also from an arena (glibc's raised mmap threshold), where freeing alone
+  // keeps them resident until malloc_trim
+  {
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);  // glibc's highest (as after it raised its threshold): a 24 MiB history comes from the arena, not mmap
+    std::vector<int32_t>* pin_lo = new std::vector<int32_t>(16, 1);  // live blocks around it, so the arena cannot shrink at its top
+    std::vector<int32_t> hist(6 << 20, 3);                            // 24 MiB of ids, every page touched
+    std::vector<int32_t>* pin_hi = new std::vector<int32_t>(256 << 10, 1);  // 1 MiB from the arena's top: the history is not the top chunk
+    const size_t before = rss();
+    idsfile::free_history(&hist);
+    const size_t after = rss();
+    std::printf("     a 24 MiB history from the arena: resident %.0f -> %.0f MiB\n", before / 1048576.0, after / 1048576.0);
+    check(hist.empty() && hist.capacity() == 0, "the history is empty and holds no buffer");
+    check(before > after + (16ull << 20), "red: its pages went back at once (at least 16 of its 24 MiB), not at the next malloc_trim");
+    std::vector<int32_t> again(1 << 20, 5);  // the arena's freed range is usable again: its pages fault back in as zeros, then hold what is written
+    check(again[0] == 5 && again[(1 << 20) - 1] == 5, "an allocation from the same arena range reads what it wrote");
+    delete pin_lo;
+    delete pin_hi;
+    std::vector<int32_t> tiny(8, 1);
+    check(idsfile::drop_pages(tiny.data(), tiny.size() * 4) == 0 && tiny[0] == 1 && tiny[7] == 1, "a buffer under three pages is left as it is");
   }
 
   // the files

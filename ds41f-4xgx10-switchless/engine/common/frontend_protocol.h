@@ -231,7 +231,7 @@ struct Config {
 // order. A front-end reads min(n_fields, kStatsFields) of them; a field it does not get is 0. The pool's counts are
 // rank 0's (every rank's are equal); counters count from the engine's start.
 constexpr uint32_t kStatsVersion = 2;
-constexpr uint32_t kStatsFields = 115;
+constexpr uint32_t kStatsFields = 116;
 struct StatsFrame {
   uint32_t version;   // kStatsVersion
   uint32_t n_fields;  // kStatsFields
@@ -354,6 +354,8 @@ struct StatsFrame {
   // a standstill parks a request on the SSD and continues it
   uint64_t park_total;           // requests parked since the start
   uint64_t park_return_total;    // parked requests that went on from the SSD
+  uint64_t ids_held_bytes;       // the server's token ids' buffers in memory, bytes (their capacity: the figure the ids cap holds;
+                                 // ids_host_bytes stays the positions held x 4, comparable with earlier builds)
 };
 
 static_assert(sizeof(FrameHeader) == 8);
@@ -396,7 +398,8 @@ static_assert(offsetof(StatsFrame, lossy) == 8 + 8 * 100);
 static_assert(offsetof(StatsFrame, change_wait_ms) == 8 + 8 * 102);
 static_assert(offsetof(StatsFrame, held_running) == 8 + 8 * 105);  // the held numbers by kind are fields 106 to 113
 static_assert(offsetof(StatsFrame, park_total) == 8 + 8 * 113);
-static_assert(offsetof(StatsFrame, park_return_total) + sizeof(StatsFrame::park_return_total) == sizeof(StatsFrame));
+static_assert(offsetof(StatsFrame, ids_held_bytes) == 8 + 8 * 115);
+static_assert(offsetof(StatsFrame, ids_held_bytes) + sizeof(StatsFrame::ids_held_bytes) == sizeof(StatsFrame));
 static_assert(sizeof(Config) == 8 + 8 * kConfigFields);
 static_assert(offsetof(Config, lossy) == 8 + 8 * 15);
 static_assert(offsetof(Config, test_loan_gate) == 8 + 8 * 16);

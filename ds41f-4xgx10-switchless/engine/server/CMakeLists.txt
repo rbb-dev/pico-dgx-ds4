@@ -64,6 +64,8 @@ target_include_directories(img_hold_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # ids_file.h: the server's token ids past their cap go to files and come back (host only)
 add_executable(ids_file_test tests/ids_file_test.cpp)
+# ids_file.h's Keeper under a kept index: superseded files go at the next put (host only; builds against 1dab8da's header too)
+add_executable(ids_keeper_test tests/ids_keeper_test.cpp)
 
 # common/byte_account.h: the byte account at ready: meminfo and status texts, the remainder, its bound (host only)
 add_executable(byte_account_test tests/byte_account_test.cpp)

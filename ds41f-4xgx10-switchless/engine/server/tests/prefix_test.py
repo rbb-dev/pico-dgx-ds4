@@ -44,7 +44,13 @@ The engine's settings each arm needs:
            conversations of --ids-conv positions until the sum passes it). Proves: a conversation whose ids went to their file
            (STATS ids_file_sessions > 0 for it) builds a prefix request after the file is read back, and the reply equals a twin's (same
            turns, next request whole, no flag; the history holds decoded positions, so cold is not the reference).
-  Both of those two arms also check the engine's log line "its ids read back from their file" for the conversation (--log-cmd, e.g.
+  ids-busy an engine started with --ids-host-mib 4 --slots 3 --big-slots 0 and --disk-gib > 0 (the ids cap; a line's conversation
+           keeps its ids, so few lines leave most conversations free to go out). The ids arm while one request decodes the whole
+           time (--busy-tokens), so the engine never idles: conversations of --ids-conv positions until the sum passes the cap.
+           Proves: the cap is enforced at the requests' ends (red on an engine that enforces it only while idle: 0 files and the sum
+           past the cap), the sum stays within the cap, what the lines hold and one conversation, and the first conversation, its ids in a file, builds
+           by prefix with the twin's reply (reference = twin).
+  Those arms also check the engine's log line "its ids read back from their file" for the conversation (--log-cmd, e.g.
   'ssh HOST cat RANK0_LOG'): the ids' path through their file, which is also the GPU proof of the ids file.
   restart  an engine under a planned-stop service with kept sessions (--keep-gib > 0, --disk-gib > 0) and --restart-cmd, a command that
            stops it (SIGTERM, so keep() runs) and starts it again, returning when the socket is back. Proves: the kept index carries
@@ -60,7 +66,7 @@ import sys
 import time
 
 sys.path.insert(0, __file__.rsplit('/', 1)[0])
-from serve_test import Engine, load_npy_i32  # noqa: E402
+from serve_test import CANCEL, DONE, TOKENS, Engine, load_npy_i32  # noqa: E402
 
 V = 5  # the protocol version with kFlagPrefix and the DoneTail (fe::kVersionPrefix)
 
@@ -330,6 +336,80 @@ def arm_ids(e, T, a):
     e.release(S + 2)
 
 
+def arm_ids_busy(e, T, a):
+    print('== ids-busy: the ids cap while a request decodes the whole time (engine --ids-host-mib %d --slots %d --big-slots 0)' % (a.ids_cap_mib, a.lines))
+    S = 0x5a60000000000000
+    cap = a.ids_cap_mib << 20
+
+    def held(st):   # STATS ids_held_bytes (the buffers, field 115) where the engine has it, else ids_host_bytes (field 48)
+        return st[115] if len(st) > 115 else st[48]
+    # The decoder runs on this same connection: the engine serves one front-end, and a second connection replaces the first
+    # (serve.cpp "the new front-end replaces the old one"; a RED run's BrokenPipeError). Its frames are taken out of the
+    # stream before the turns' and STATS's readers see them.
+    bgs = {'rid': None, 'ntok': 0, 'done': False}
+    plain = e.frame
+
+    def frame():
+        while True:
+            t, p = plain()
+            if t in (TOKENS, DONE) and len(p) >= 16 and struct.unpack('<Q', p[:8])[0] == bgs['rid']:
+                if t == TOKENS:
+                    bgs['ntok'] += struct.unpack('<QII', p[:16])[1]
+                else:
+                    bgs['done'] = True
+                continue
+            return t, p
+    e.frame = frame
+    bgs['rid'] = e.submit(S + 999, T[:2000], max_new=a.busy_tokens, stop=())[0]
+    t_bg = time.time()
+    while bgs['ntok'] < 20 and time.time() < t_bg + 120:   # it decodes (STATS reads the frames meanwhile)
+        stats(e)
+        time.sleep(0.2)
+    first = Conv(e, S + 1, T)
+    first.turn(T[:4000], True)
+    twin = Conv(e, S + 2, T)
+    twin.turn(T[:4000], False)
+    # the size of one conversation as the line counts it (its buffer: a history grown by insert and push_back holds more than its
+    # positions), from the first one's STATS delta; enough of them to pass the cap with every line holding one
+    h0 = held(stats(e))
+    Conv(e, S + 101, T).turn((T * 2)[:a.ids_conv], False, max_new=4)
+    conv = max(1, held(stats(e)) - h0)
+    need = cap // conv + a.lines + 3
+    check(need > a.lines, 'more conversations (%d) than lines (%d): some hold no line and can go to files' % (need, a.lines))
+    peak = 0
+    for k in range(2, need + 1):
+        Conv(e, S + 100 + k, T).turn((T * 2)[:a.ids_conv], False, max_new=4)
+        st = stats(e)
+        peak = max(peak, held(st))
+        print('  conversation %d of %d: ids held %.1f MiB (cap %d MiB, one conversation %.2f MiB), %d conversations in files; the decoder has %d tokens'
+              % (k, need, held(st) / 1048576.0, a.ids_cap_mib, conv / 1048576.0, st[49], bgs['ntok']))
+    st = stats(e)
+    check(not bgs['done'], 'the decoder was still decoding after the last conversation: the engine never idled (%d tokens)' % bgs['ntok'])
+    check(st[49] > 0, 'red: the cap sent ids to files at the requests\' ends (STATS ids_file_sessions %d after %d conversations of %d ids)'
+          % (st[49], need, a.ids_conv))
+    room = cap + a.lines * conv + conv   # the cap, what the lines hold (they cannot go out), and one conversation over the cap at most
+    check(peak <= room, 'red: the ids held stayed within the cap, the lines and one conversation (peak %.1f MiB, bound %.1f MiB)'
+          % (peak / 1048576.0, room / 1048576.0))
+    before = read_backs(a, S + 1)
+    r = first.turn(T[7000:7200], True)
+    after = read_backs(a, S + 1)
+    check(after is not None and before is not None and after > before,
+          'the engine\'s log has a read-back line for the first conversation\'s ids file (%s -> %s; needs --log-cmd)' % (before, after))
+    rt = twin.turn(T[7000:7200], False)
+    check(r['reason'] in ('stop', 'length') and 'gone_first' not in r, 'the first conversation, its ids in a file or back, builds by prefix')
+    cmp_check('and its reply equals the twin\'s (reference = twin; ids, first logprob, cached)', r, rt, True)
+    if not bgs['done']:
+        e.send(CANCEL, struct.pack('<Q', bgs['rid']))
+    t_bg = time.time()
+    while not bgs['done'] and time.time() < t_bg + 60:
+        stats(e)
+    e.frame = plain
+    for j in range(1, need + 1):
+        e.release(S + 100 + j)
+    for sid in (S + 1, S + 2, S + 999):
+        e.release(sid)
+
+
 def arm_restart(e, T, a):
     print('== restart: a planned stop between turns; the kept index carries the epoch')
     if not a.restart_cmd:
@@ -367,17 +447,20 @@ def arm_restart(e, T, a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('arm', choices=['main', 'rewind', 'leaves', 'evict', 'ids', 'restart', 'all'])
+    ap.add_argument('arm', choices=['main', 'rewind', 'leaves', 'evict', 'ids', 'ids-busy', 'restart', 'all'])
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
     ap.add_argument('--tokens', required=True)
     ap.add_argument('--sizes', type=int, nargs='+', default=[16384, 131072, 1000000])
     ap.add_argument('--ids-conv', type=int, default=300000, help='positions of each conversation of the ids arm')
+    ap.add_argument('--ids-cap-mib', type=int, default=4, help='the engine\'s --ids-host-mib, for the ids-busy arm')
+    ap.add_argument('--lines', type=int, default=3, help='the engine\'s --slots, for the ids-busy arm (start it with --big-slots 0)')
+    ap.add_argument('--busy-tokens', type=int, default=60000, help='the ids-busy arm\'s decoder: tokens it decodes at most')
     ap.add_argument('--restart-cmd', default='')
     ap.add_argument('--log-cmd', default='', help='a command that prints the engine\'s log (the ids and restart arms check its read-back line)')
     a = ap.parse_args()
     T = load_npy_i32(a.tokens)
     e = Engine(a.socket, V)
-    arms = {'main': arm_main, 'rewind': arm_rewind, 'leaves': arm_leaves, 'evict': arm_evict, 'ids': arm_ids, 'restart': arm_restart}
+    arms = {'main': arm_main, 'rewind': arm_rewind, 'leaves': arm_leaves, 'evict': arm_evict, 'ids': arm_ids, 'ids-busy': arm_ids_busy, 'restart': arm_restart}
     order = ['main', 'rewind', 'leaves', 'evict', 'ids'] + (['restart'] if a.restart_cmd else []) if a.arm == 'all' else [a.arm]
     for name in order:
         r = arms[name](e, T, a)

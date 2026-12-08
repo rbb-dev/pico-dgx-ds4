@@ -539,6 +539,7 @@ struct Session {
   idsfile::Keeper::Ref file;
   bool file_ok = false;
   uint64_t used = 0;           // LRU clock
+  uint64_t ids_used = 0;       // the LRU clock when a request last read it (as its own or as a fork's base): which ids stay in memory
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
   // CED: the encoder's snapshot 128 positions before its last prompt's end, when that prompt's length is even (-1: none). A request
   // that sends the prompt again restarts at most at its length - 1, an odd position, which no window snapshot gives (one keeps no
@@ -1276,36 +1277,58 @@ class Server {
     if (!v.empty()) state(v);  // a live session's slot memory goes back with it
   }
   // ---- the server's token ids past their cap (ids_file.h; --ids-host-mib, --disk-dir) ----
-  // The ids of every conversation in memory, bytes (the rest are in the ids files).
+  // The ids of every conversation in memory, bytes (the rest are in the ids files): what their buffers hold (idsfile::held_bytes).
   uint64_t ids_bytes() const {
+    uint64_t b = 0;
+    for (const auto& [id, s] : sess_) b += idsfile::held_bytes(s.hist);
+    return b;
+  }
+  // The positions they hold, x 4 (STATS ids_host_bytes: the same measure in every build, so readings compare)
+  uint64_t ids_positions_bytes() const {
     uint64_t b = 0;
     for (const auto& [id, s] : sess_) b += (uint64_t)s.hist.size() * idsfile::kIdBytes;
     return b;
   }
-  // When the ids in memory pass the cap, the least recently used idle conversations' ids go to their files and are freed. Only a
-  // conversation on no line and in no flight goes: nothing reads the ids of a conversation a request is not using, and a request's
-  // use starts with unspill, which reads them back.
-  void ids_to_files() {
+  // When the ids in memory pass the cap, the least recently used idle conversations' ids go to their files and are freed (their pages
+  // given back at once: idsfile::free_history). Only a conversation on no line and in no flight goes: nothing reads the ids of a
+  // conversation a request is not using, and a request's use starts with unspill, which reads them back. Called while idle (no limit)
+  // and at every request's end (`budget` bytes at most, and never the conversation `skip` that just ended, whose held requests
+  // may follow at once). A call that wrote anything outside the idle path says so when it took 5 ms or more, or with the detail log.
+  void ids_to_files(uint64_t budget = UINT64_MAX, uint64_t skip = 0, int max_files = INT_MAX) {
     if (o_.ids_dir.empty()) return;
+    const bool at_end = budget != UINT64_MAX;
+    if (at_end && now_s() < ids_fail_until_) return;  // a write failed a moment ago (a full disk): the request ends do not try each time
+    const uint64_t total = ids_bytes();
+    if (total <= o_.ids_host_bytes) return;  // the common case at a request's end: one pass over the conversations, nothing more
+    const double t0 = now_s();
     std::vector<idsfile::Cand> c;
     std::map<int, Session*> by_h;
     for (auto& [id, s] : sess_) {
-      if (s.ids_out || s.slot >= 0 || flying_.count(id) || s.hist.empty()) continue;
-      c.push_back({s.h, s.used, s.hist.size()});
+      if (s.ids_out || s.slot >= 0 || flying_.count(id) || s.hist.empty() || (skip && (id == skip || s.owner == skip))) continue;
+      c.push_back({s.h, std::max(s.used, s.ids_used), idsfile::held_bytes(s.hist) / idsfile::kIdBytes});
       by_h[s.h] = &s;
     }
-    const uint64_t total = ids_bytes();
-    for (const int h : idsfile::pick_out(std::move(c), total, o_.ids_host_bytes)) {
+    int n = 0;
+    uint64_t moved = 0;
+    for (const int h : idsfile::pick_out(std::move(c), total, o_.ids_host_bytes, budget, max_files)) {
       Session& s = *by_h.at(h);
       std::string why;
       if (!ids_file_now(s, &why)) {
-        std::printf("serve: the ids of session handle %d not written (%s); they stay in memory\n", s.h, why.c_str());
+        if (!ids_fail_said_)  // said once until a write succeeds again
+          std::printf("serve: the ids of session handle %d not written (%s); they stay in memory\n", s.h, why.c_str());
+        ids_fail_said_ = true, ids_fail_until_ = now_s() + 60;
         return;
       }
+      ids_fail_said_ = false;
+      moved += idsfile::held_bytes(s.hist);
       s.ids_n = s.hist.size(), s.ids_out = true;
-      std::vector<int32_t>().swap(s.hist);
-      ++ids_files_;
+      idsfile::free_history(&s.hist);
+      ++ids_files_, ++n;
     }
+    const double ms = 1e3 * (now_s() - t0);
+    if (n && at_end && (g_log_detail || ms >= 5.0))
+      std::printf("serve: the ids of %d conversations to their files at a request's end (%.1f MiB) in %.1f ms; %.1f of %.1f MiB in memory\n",
+                  n, moved / 1048576.0, ms, ids_bytes() / 1048576.0, o_.ids_host_bytes / 1048576.0);
   }
   // The file of `s` holding its history as it is now: written unless it is (a file of an older history is replaced).
   bool ids_file_now(Session& s, std::string* why) {
@@ -1351,6 +1374,8 @@ class Server {
     x.ids_out = false, x.ids_n = 0, x.file = {}, x.file_ok = false;
   }
   int64_t ids_files_ = 0;  // conversations whose ids are in a file now
+  bool ids_fail_said_ = false;   // a failed ids write was said (once until one succeeds)
+  double ids_fail_until_ = 0;    // the request ends write no ids before this (60 s after a failed write; the idle call still tries)
 
   // Least recently used sessions out until the store fits the budget: spilled to the disk tier (one live
   // in a slot saved first, and the slot let go), or freed without one. Sessions in flight stay.
@@ -1397,6 +1422,7 @@ class Server {
     if (!x && h.base_session_id) id = h.base_session_id, x = find_at(id, fac, &id);
     if (!x) return;
     if (!need_ids(id, *x)) return;  // the ids of a conversation a request uses are in memory before its plan reads them (a lost file frees it)
+    x->ids_used = clock_;  // read now: a fork's base keeps its ids in memory like a conversation that runs (its `used` is the store's, unchanged)
     const uint64_t base = bk(h, fac);
     split_forget(x->h);  // a request names it: it is not split meanwhile
     const model::Model::StateInfo si = m_.state_info(x->h);
@@ -2705,7 +2731,7 @@ class Server {
       for (int i = 0; i < c.n_snaps; ++i)
         if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
       issue(c);
-      if (watch) mem_watch_note(watch_over());
+      if (watch) mem_watch_note(watch_over(), ids_bytes());
       const uint64_t k = run_prefill(m_, c);
       if (watch) {  // every rank has read: rank 0's run_prefill returns after the all-gather
         watch_at_ = now_s();
@@ -3879,7 +3905,7 @@ class Server {
     {
       const MemWatchView mw = mem_watch_view();
       sf.store_numbers = o_.store_numbers, sf.mem_avail_min_bytes = mw.min_bytes, sf.mem_avail_low_count = mw.low_count;
-      sf.ids_host_bytes = ids_bytes(), sf.ids_file_sessions = (uint64_t)std::max<int64_t>(0, ids_files_);
+      sf.ids_host_bytes = ids_positions_bytes(), sf.ids_held_bytes = ids_bytes(), sf.ids_file_sessions = (uint64_t)std::max<int64_t>(0, ids_files_);
       for (int r = 0; r < 4; ++r) sf.mem_avail_bytes[r] = mw.avail[r];
     }
     for (const model::Model::TenantRow& r : m_.tenant_rows()) {
@@ -3916,7 +3942,7 @@ class Server {
     if (!memwatch::due(mem_watch_on(), t, watch_at_)) return;
     if (memwatch::defer_to_chunk(!pfq_.empty() && pfq_.front()->begun, t, watch_at_)) return;  // the prompt's chunks carry it (kPfWatch)
     watch_at_ = t;
-    mem_watch_note(watch_over());
+    mem_watch_note(watch_over(), ids_bytes());
     Cmd c{};  // not state(): no digest line from the server either
     c.op = kCmdState;
     c.n_ops = 1;
@@ -3965,7 +3991,7 @@ class Server {
     if (!mem_watch_on()) return;
     ride_watch_end(r, t);
     if (!memwatch::ride_due(true, t, watch_at_, pausing, r.flipped)) return;
-    mem_watch_note(watch_over());
+    mem_watch_note(watch_over(), ids_bytes());
     r.flipped = true, r.seq = mem_watch_view().seq;
     word ^= kCtlWatch;
     m_.set_ctl(word);
@@ -4131,6 +4157,7 @@ class Server {
       if (it->h.session_id == h.session_id) ready_.push_back(std::move(*it)), it = held_.erase(it);
       else ++it;
     evict(h.session_id);
+    if (idsfile::trim_due(false, true)) ids_to_files(idsfile::kEndBudget, h.session_id, idsfile::kEndFiles);  // the cap holds under steady traffic too
   }
 
   Session* find(uint64_t id) {

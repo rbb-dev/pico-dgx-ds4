@@ -24,6 +24,18 @@ struct Sample {
   uint64_t avail = 0, heap = 0;
 };
 
+// What a rank sends as its heap line: its glibc heap, on rank 0 less the server's token ids, which live in that heap but are a line
+// of their own (--ids-host-mib), so each is checked against its own cap. PICO_OLD_RULES: the whole heap (measured: "rank 0 glibc
+// heap 5.43 GiB > 1.00 GiB" with 2.41 GiB of it the ids).
+inline uint64_t heap_line(int rank, uint64_t heap, uint64_t ids) {
+#ifdef PICO_OLD_RULES
+  (void)rank, (void)ids;
+  return heap;
+#else
+  return rank == 0 ? heap - (ids < heap ? ids : heap) : heap;
+#endif
+}
+
 // Whether a watch is due: only when the watch is on (a keep to hold: a --pool-free-gib start) and a period has passed. A start with the watch
 // off issues nothing, so its command stream is the same as one without the watch.
 inline bool due(bool on, double now, double last) {

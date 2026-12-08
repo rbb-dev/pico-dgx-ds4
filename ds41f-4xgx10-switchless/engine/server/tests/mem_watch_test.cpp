@@ -113,6 +113,10 @@ int main() {
     check(memwatch::defer_to_chunk(true, 15.0, 0.0) && !memwatch::defer_to_chunk(true, 20.0, 0.0), "red: the loop leaves a due watch to the chunks until it is two periods late");
     check(!memwatch::defer_to_chunk(false, 15.0, 0.0), "no prompt being read: nothing to defer to, the loop issues the watch");
   }
+  // rank 0's heap line leaves out the server's token ids (their own line); the other ranks hold none
+  check(memwatch::heap_line(0, 5 * G, 2 * G) == 3 * G, "red: rank 0's heap line is its heap less the ids (5 GiB heap, 2 GiB of ids: 3 GiB)");
+  check(memwatch::heap_line(1, 5 * G, 2 * G) == 5 * G, "another rank's heap line is its whole heap (the ids are rank 0's)");
+  check(memwatch::heap_line(0, G, 2 * G) == 0, "red: never under 0 (ids counted by capacity can pass the heap's live bytes)");
   std::printf("%s\n", fails ? "mem_watch_test FAILED" : "mem_watch_test passed");
   return fails ? 1 : 0;
 }

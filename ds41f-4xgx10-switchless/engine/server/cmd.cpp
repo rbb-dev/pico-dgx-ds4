@@ -68,6 +68,7 @@ struct MemWatchState {
   comm::Ring* ring = nullptr;
   memwatch::Watch w;
   std::string over;
+  uint64_t ids = 0;  // rank 0: the server's token ids, in the heap but a line of their own (mem_watch_note)
   uint64_t seq = 0;  // watches read by rank 0
 };
 MemWatchState g_watch;
@@ -75,7 +76,7 @@ MemWatchState g_watch;
 // One watch, on every rank at the same point of the command stream: this rank's reading, the host all-gather, rank 0's report.
 void mem_watch_run(int rank) {
   if (!g_watch.ring || g_watch.w.keep == 0) return;
-  memwatch::Sample mine{memwatch::read_mem_available(), heap::in_use()}, all[comm::kRanks];
+  memwatch::Sample mine{memwatch::read_mem_available(), memwatch::heap_line(rank, heap::in_use(), g_watch.ids)}, all[comm::kRanks];
   g_watch.ring->allgather_host(&mine, all, sizeof mine, comm::kCallWatch);
   if (rank != 0) return;
   const bool report = g_watch.w.observe(all, comm::kRanks);
@@ -155,7 +156,7 @@ void mem_watch_init(comm::Ring* ring, uint64_t keep_bytes) {
   g_watch.ring = ring;
   g_watch.w.keep = keep_bytes;
 }
-void mem_watch_note(const std::string& over) { g_watch.over = over; }
+void mem_watch_note(const std::string& over, uint64_t ids_bytes) { g_watch.over = over, g_watch.ids = ids_bytes; }
 bool mem_watch_on() { return g_watch.ring && g_watch.w.keep > 0; }
 MemWatchView mem_watch_view() {
   MemWatchView v;
