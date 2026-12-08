@@ -1253,6 +1253,129 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   }
 }
 
+// moe_down for 9..16 rows with one warp a tile (DSK_DOWN16=1; the scale code only): k_moe_down_r16's units, operands, MMAs and adds.
+// Warp w of a block makes one tile of 16 output columns: the routed experts in id order, then the shared expert's two halves. A lane's
+// MMA result is then always the same rows (g and g + 8) and columns, so the lane keeps those eight sums itself: no outputs in shared
+// memory, no fold, no block barrier, and two blocks an SM hold the whole grid at once. The first two units are asked for before the wait,
+// each later one while the unit before it computes. CTL 1, a test control: no bf16 rounding of an expert's output (other bits).
+// KACT: the steps whose activations are asked for together: all nine (down16 5), or 3 (down16 8: fewer registers, if 5 spills).
+// (its MMAs are mma4h's with the scale words handed whole, the byte selectors picking.)
+template <int CTL, int KACT>
+__global__ void __launch_bounds__(128, 2) k_moe_down_t16(Params a) {
+  static_assert(KACT == kP2 || KACT == 3, "k_moe_down_t16: KACT 9 or 3");
+  constexpr int RB = kMaxRows;
+  constexpr int kAct = KACT;
+  // one MMA of a routed unit's step: block h of the activations' 16-bit scale word sw, byte bb of the weights' scale word sc
+  auto mma = [](float* c, uint2 a, uint2 a2, uint32_t word, uint32_t sw, uint16_t h, uint32_t sc, uint16_t bb) {
+    uint32_t lo, hi;
+    e2m1x8_split(word, lo, hi);
+    mma_e4m3_e2m1_sel(c, a.x, a2.x, a.y, a2.y, lo, hi, sw, h, sc, bb);
+  };
+  __shared__ Union<RB> U;
+  __shared__ uint32_t sfl[4][RB * kTopK];  // k_moe_down's flags
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int M = a.M, tile = blockIdx.x * 4 + warp;
+  const bool lo = t < 2;
+  build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
+  const int n = U.n, nu = n + 2;
+#pragma unroll 1
+  for (int u = lane; u < n; u += 32) sfl[warp][u] = __ldg(a.w.c2.code + ((size_t)U.id[u] * kT2 + tile) * kB2 + kP2);
+  __syncwarp();
+
+  auto load = [&](uint4 (&b)[kP2], uint32_t& x, uint32_t& y, int u) {
+    if (u < n) {
+      const size_t e = U.id[u];
+      const uint8_t* w = a.w.w2 + e * kW2 + (size_t)tile * (kP2 * 512) + lane * 16;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[warp][u], lane, x, y);
+    } else {
+      const uint8_t* w = a.w.sh_w2 + (size_t)(2 * tile + (u - n)) * 8 * kInter + g * 64 + 16 * t;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
+      x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
+    }
+  };
+  // the sums: columns 2t, 2t + 1 (va) and 8 + 2t, 9 + 2t (vb) of rows g ([0], [1]) and g + 8 ([2], [3])
+  float va[4] = {}, vb[4] = {};
+  auto add = [](float (&v)[4], const float (&c)[4], bool on, bool on2) {
+    auto r = [](float f) { return CTL == 1 ? f : __bfloat162float(__float2bfloat16_rn(f)); };
+    if (on) v[0] += r(c[0]), v[1] += r(c[1]);
+    if (on2) v[2] += r(c[2]), v[3] += r(c[3]);
+  };
+  auto comp = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int u) {
+    const bool sh = u >= n;
+    const size_t slot = sh ? RB * kTopK : u;
+    const uint8_t* base = a.hq + slot * RB * kInter + (sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
+    // rows g and g + 8, and the scales of the one this lane gives the MMA. A row past M, or one that did not pick this expert, reads
+    // what its place holds: an MMA's rows do not mix, and such a row's result is not added or not stored.
+    const uint8_t *arow = base + g * kInter, *arow2 = arow + 8 * kInter, *srowm = a.hs + (slot * RB + g + 8 * (lane & 1)) * kJB;
+    uint2 av[kP2][2], av2[kP2][2];
+    uint32_t sw[kP2];  // a step's two scale bytes
+    // moe_up wrote these under this kernel's wait: never ld.global.nc, which ptxas may move above it
+    auto acts = [&](int p0) {
+#pragma unroll
+      for (int j = 0; j < kAct; ++j)
+        if (const int p = p0 + j; p < kP2) {
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            av[p][h] = __ldca(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32));
+            av2[p][h] = __ldca(reinterpret_cast<const uint2*>(arow2 + (2 * p + h) * 32));
+          }
+          sw[p] = __ldca(reinterpret_cast<const uint16_t*>(srowm + 2 * p));
+        }
+    };
+    acts(0);
+    float c[2][4] = {};
+    if (!sh) {
+      code_steps_down(sfl[warp][u], x, y, g, a.w.c2.base4, a.w.s2 + (size_t)U.id[u] * kS2 + (size_t)tile * (kP2 * 32),
+                      [&](int p, uint32_t sc) {
+                        if (p && p % kAct == 0) acts(p);
+                        mma(c[0], av[p][0], av2[p][0], b[p].x, sw[p], 0, sc, 0);
+                        mma(c[0], av[p][1], av2[p][1], b[p].y, sw[p], 1, sc, 1);
+                        mma(c[1], av[p][0], av2[p][0], b[p].z, sw[p], 0, sc, 2);
+                        mma(c[1], av[p][1], av2[p][1], b[p].w, sw[p], 1, sc, 3);
+                      });
+      const uint32_t rows = U.rows[u] >> g;
+      add(va, c[0], rows & 1u, rows >> 8 & 1u);
+      add(vb, c[1], rows & 1u, rows >> 8 & 1u);
+    } else {
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) {
+        if (p && p % kAct == 0) acts(p);
+        const uint32_t sfa[2] = {sw[p] & 0xFFu, sw[p] >> 8};
+        mma8h(c[0], av[p], av2[p], sfa, b[p], __shfl_sync(~0u, x, p), lo);
+      }
+      if (u == n) add(va, c[0], true, true);
+      else add(vb, c[0], true, true);
+    }
+  };
+
+  uint4 ba[kP2], bb[kP2];
+  uint32_t xa = 0, ya = 0, xb = 0, yb = 0;
+  load(ba, xa, ya, 0);
+  load(bb, xb, yb, 1);  // a union holds six experts at least
+  pdl_wait();
+  pdl_launch_dependents();
+#pragma unroll 1
+  for (int u = 0;; u += 2) {
+    comp(ba, xa, ya, u);
+    if (u + 1 >= nu) break;
+    if (u + 2 < nu) load(ba, xa, ya, u + 2);
+    comp(bb, xb, yb, u + 1);
+    if (u + 2 >= nu) break;
+    if (u + 3 < nu) load(bb, xb, yb, u + 3);
+  }
+  float* yt = a.y + 16 * tile + 2 * t;
+  auto put = [&](int m, int col, float v0, float v1) { *reinterpret_cast<float2*>(yt + (size_t)m * kDim + col) = make_float2(v0, v1); };
+  put(g, 0, va[0], va[1]);
+  put(g, 8, vb[0], vb[1]);
+  if (g + 8 < M) {
+    put(g + 8, 0, va[2], va[3]);
+    put(g + 8, 8, vb[2], vb[3]);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // exact wide: the MoE of a wide step (17..kWideRows rows) with the decode kernels' arithmetic and one read of every expert.
 // The union is taken over all the step's rows; an expert's rows (those that picked it) are packed into the MMAs' 16
@@ -2391,8 +2514,25 @@ size_t moe_workspace_bytes() { return kCtrOff + 2 * sizeof(int); }
 
 namespace {
 
+// DSK_DOWN16 (unset or 0: off): 1 runs k_moe_down_t16 (all nine steps' activations asked for together, down16 5)
+// in down16 2's place (k_moe_down_r16<8, 4>, the engine's), 3 the same kernel asking for three steps at a time (down16 8). The down16
+// it gives, or 0. Read once; anything else dies.
+int down_t16() {
+  static const int v = [] {
+    const char* e = getenv("DSK_DOWN16");
+    if (e && e[0] && strcmp(e, "0") && strcmp(e, "1") && strcmp(e, "3"))
+      die("DSK_DOWN16=%s: 0 (k_moe_down_r16), 1 (k_moe_down_t16, nine steps) or 3 (three)", e);
+    const int d = !e || !e[0] || e[0] == '0' ? 0 : e[0] == '1' ? 5 : 8;
+    if (d) fprintf(stderr, "moe: DSK_DOWN16=%s: the experts' down kernel of steps of 9..16 rows with one warp a tile (down16 %d)\n", e, d);
+    return d;
+  }();
+  return v;
+}
+
 // 9..16 rows: MoeCfg::up16/down16 pick from these (tensor cores; the builds that keep to their registers)
 void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
+  if (cfg.down16 == 2 && down_t16()) cfg.down16 = down_t16();
+  if (cfg.down16 >= 5 && !p.w.c2.code) cfg.down16 = 2;  // k_moe_down_t16 reads the scale code only
   if (cfg.phases & 1) switch (cfg.up16) {
     case 0: launch_up<1, 4, 2, false, kMaxRows>(p, cfg, st); break;
     case 1: launch_up<2, 4, 4, false, kMaxRows>(p, cfg, st); break;
@@ -2407,6 +2547,9 @@ void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
     case 2: launch_down<8, 4, kMaxRows>(p, cfg, st); break;
     case 3: launch_down<8, 1, kMaxRows>(p, cfg, st); break;
     case 4: launch_down<4, 1, kMaxRows>(p, cfg, st); break;
+    case 5: launch_pdl(k_moe_down_t16<0, kP2>, dim3(kDim / 16 / 4), dim3(128), 0, st, cfg.pdl, p); break;
+    case 6: launch_pdl(k_moe_down_t16<1, kP2>, dim3(kDim / 16 / 4), dim3(128), 0, st, cfg.pdl, p); break;  // the tests' control
+    case 8: launch_pdl(k_moe_down_t16<0, 3>, dim3(kDim / 16 / 4), dim3(128), 0, st, cfg.pdl, p); break;
     default: die("moe: down16 variant %d", cfg.down16);
   }
 }
@@ -2445,6 +2588,24 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
   Params p{xq, xs, idx, wts, M, w, hq, hq + moe_hs_offset(M), y};
   p.ctr = cfg.dyn ? reinterpret_cast<int*>(hq + kCtrOff) : nullptr;
   run_moe(p, cfg, st);
+}
+
+int moe_down16_attrs(int down16, int* regs, size_t* smem_bytes, size_t* local_bytes) {
+  if (down16 != 2 && down16 != 5 && down16 != 8) die("moe_down16_attrs(%d): 2, 5 or 8", down16);
+  int occ = 0;
+  cudaFuncAttributes fa{};
+  if (down16 == 5) {
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_moe_down_t16<0, kP2>, 128, 0));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, k_moe_down_t16<0, kP2>));
+  } else if (down16 == 8) {
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_moe_down_t16<0, 3>, 128, 0));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, k_moe_down_t16<0, 3>));
+  } else {
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_moe_down_r16<8, 4, true>, 256, 0));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, k_moe_down_r16<8, 4, true>));
+  }
+  *regs = fa.numRegs, *smem_bytes = fa.sharedSizeBytes, *local_bytes = fa.localSizeBytes;
+  return occ;
 }
 
 size_t moe_rows_workspace_bytes() { return (size_t)(kWPicks + kWRows) * (kInter + kJB); }

@@ -57,6 +57,8 @@ inline constexpr Env kEnv[] = {
     // exact shared steps: a request's bits are the same alone and beside others (docs/batching.md)
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},      {"DSGB10_WIDE_EXACT_MT", "2"},
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "1"},    {"DSK_MOE_DOWN", "1"},
+    // the experts' down kernel of steps of 9..16 rows with one warp a tile (kernels/moe.cu k_moe_down_t16): the same bits, faster
+    {"DSK_DOWN16", "1"},
     // the store: every pair a move copies is summed on the device; a pair that differs stops the rank (model/state.cu)
     {"DSGB10_MOVE_CHECK", "1"},
 };

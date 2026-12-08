@@ -3506,7 +3506,7 @@ static void time_nmoe(NMoe& n) {
     return 1e3 * (double)ms;
   };
   struct Fit { double n = 0, x = 0, y = 0, xx = 0, xy = 0; };  // a kernel's time over the experts of the call
-  double loss16 = 0, qloss16 = 0, qalone16 = 0;
+  double loss16 = 0, qloss16 = 0, qalone16 = 0, down16 = 0, down16k3 = 0, pair16 = 0, pair16k3 = 0, null16 = 0;
   for (int m : {4, 8, 12, 16}) {
     std::vector<std::pair<std::string, Fit>> fits;
     for (int u : {20, 40, 54, 70}) {
@@ -3529,6 +3529,14 @@ static void time_nmoe(NMoe& n) {
       arms.push_back(arm("up", "queue", true, 0, false));
       arms.push_back(arm("down", "today", false, 0, false));
       arms.push_back(arm("down", "today-again", false, 0, false));
+      if (m > 8) {  // F2, the down kernel with one warp a tile: alone (12), after the up kernel with the queue (13); the same asking for
+                    // three steps' activations at a time (14, 15)
+        arms.push_back(arm("down", "t16", false, 0, false));
+        arms.push_back(arm("both", "queue-t16", true, 0, false));
+        arms.push_back(arm("down", "t16k3", false, 0, false));
+        arms.push_back(arm("both", "queue-t16k3", true, 0, false));
+        arms[12].cfg.down16 = arms[13].cfg.down16 = 5, arms[14].cfg.down16 = arms[15].cfg.down16 = 8;
+      }
       const size_t kUpArm = 8;
       for (auto& a : arms) run(m, a.cfg, 0);  // warm; the workspace then holds this route's activations for the down alone
       run(m, arms[0].cfg, 0);
@@ -3558,6 +3566,15 @@ static void time_nmoe(NMoe& n) {
              "grid47_alone_us=%+.1f\n", m, u, arms[1].med() - st, arms[5].med() - arms[4].med(), sloss, qloss, arms[7].med() - st, arms[2].med() - st,
              arms[3].med() - st);
       if (m == 16 && (u == 40 || u == 54)) loss16 += sloss / 2, qloss16 += qloss / 2, qalone16 += (arms[2].med() - st) / 2;
+      if (m > 8) {  // against the served down kernel (10) and the served pair with the queue (2), in the same binary, the arms taking turns
+        const double nl = std::max(std::fabs(arms[11].med() - arms[10].med()), std::fabs(arms[1].med() - st));
+        const double dd = arms[12].med() - arms[10].med(), db = arms[13].med() - arms[2].med();
+        const double d3 = arms[14].med() - arms[10].med(), b3 = arms[15].med() - arms[2].med();
+        printf("NARROW-F2 m=%d u=%d null_us=%.1f down_alone_us=%+.1f up_and_down_us=%+.1f k3_down_alone_us=%+.1f k3_up_and_down_us=%+.1f\n", m, u,
+               nl, dd, db, d3, b3);
+        if (m == 16 && (u == 40 || u == 54))
+          down16 += dd / 2, pair16 += db / 2, down16k3 += d3 / 2, pair16k3 += b3 / 2, null16 += nl / 2;
+      }
     }
     std::vector<double> slope, fixed;  // the down kernel's, twice
     double up_fixed = 0;                // the up kernel's (fixed shares)
@@ -3581,6 +3598,13 @@ static void time_nmoe(NMoe& n) {
   }
   printf("NARROW-VERDICT QUEUE rows=16 experts=40,54 static_loses_us=%.1f reproduced=%s queue_loses_us=%.1f queue_alone_us=%+.1f queue_mends=%s\n", loss16,
          loss16 < 100 ? "NO" : loss16 <= 170 ? "yes" : "yes-above-170", qloss16, qalone16, qloss16 < 0.5 * loss16 && qalone16 < 5 ? "yes" : "NO");
+  // F2: a 16-row layer's pair against the served pair; ms_a_16_row_step = 40 expert layers (ESTIMATED from the kernel times); 10 us a layer
+  // is 0.4 ms a step. best: the form the arm runs (DSK_DOWN16=1 for nine steps, 3 for three), the faster pair of the two
+  const bool k3 = pair16k3 < pair16;
+  const double best = k3 ? pair16k3 : pair16;
+  printf("NARROW-VERDICT F2 rows=16 experts=40,54 null_us=%.1f down_alone_us=%+.1f up_and_down_us=%+.1f k3_down_alone_us=%+.1f "
+         "k3_up_and_down_us=%+.1f ms_a_16_row_step=%+.2f arm_DSK_DOWN16=%d faster=%s\n", null16, down16, pair16, down16k3, pair16k3, best * 40 / 1e3,
+         k3 ? 3 : 1, best < -10 && best < -2 * null16 ? "yes" : best > 2 * std::max(null16, 1.0) ? "SLOWER" : "NO");
   CUDA_CHECK(cudaDeviceSynchronize());
   cudaFree(ws), cudaFree(y), cudaFree(evict), cudaFree(src), cudaFree(sink);
   CUDA_CHECK(cudaFreeHost(flag));
@@ -3594,6 +3618,7 @@ static void test_nmoe() {
   const char* mode = getenv("TK_NARROW");
   const bool timed = mode && !strcmp(mode, "1"), ncu = mode && !strcmp(mode, "ncu");
   if (mode && mode[0] && !timed && !ncu) die("test_kernels nmoe: TK_NARROW=%s (1 or ncu)", mode);
+  unsetenv("DSK_DOWN16");  // the arms name their down kernel themselves
   NMoe n;
   constexpr int kD = NMoe::kD, kR = NMoe::kR;
   if (timed) return time_nmoe(n);
@@ -3704,7 +3729,46 @@ static void test_nmoe() {
     CUDA_CHECK(cudaGraphDestroy(g));
   }
   CUDA_CHECK(cudaStreamDestroy(s));
-  cudaFree(ws), cudaFree(y);
+  // The 9..16-row kernels against calls of 8 rows and of the rest (k_moe_up, k_moe_down): every output, and nothing written past the rows.
+  // down16 2 the fold, 5 one warp a tile; 6 the control (no bf16 rounding), which must differ.
+  // A form that does not fit (two blocks an SM, no more stack than the served kernel's) is reported FAIL and its arm is not run; the window
+  // reads the two lines (F2-FIT 5 / F2-FIT 8) to pick DSK_DOWN16.
+  int regs2, regs5, regs8;
+  size_t sm2, sm5, sm8, loc2, loc5, loc8;
+  const int occ2 = dsk::moe_down16_attrs(2, &regs2, &sm2, &loc2), occ5 = dsk::moe_down16_attrs(5, &regs5, &sm5, &loc5),
+            occ8 = dsk::moe_down16_attrs(8, &regs8, &sm8, &loc8);
+  const bool fits5 = occ5 == 2 && loc5 <= loc2, fits8 = occ8 == 2 && loc8 <= loc2;
+  g_fail += !fits5 && !fits8;
+  printf("  k_moe_down_r16: %d registers, %zu B shared, %zu B stack, %d a SM\n", regs2, sm2, loc2, occ2);
+  printf("  F2-FIT 5 k_moe_down_t16 nine steps %s %d registers, %zu B shared, %zu B stack, %d a SM\n", fits5 ? "ok  " : "FAIL", regs5, sm5, loc5, occ5);
+  printf("  F2-FIT 8 k_moe_down_t16 three steps %s %d registers, %zu B shared, %zu B stack, %d a SM\n", fits8 ? "ok  " : "FAIL", regs8, sm8, loc8, occ8);
+  uint8_t* wsb8 = dev_alloc<uint8_t>(n.wsb);
+  float* yr = dev_alloc<float>((size_t)kR * kD);
+  for (int set = 0; set < 2; ++set)
+    for (int route = 0; route < 3; ++route) {
+      n.route(route);
+      const dsk::MoeWeights& w = set ? n.model : n.mixed;
+      for (int m = 9; m <= 16; ++m) {
+        CUDA_CHECK(cudaMemset(yr, 0xFF, (size_t)kR * kD * 4));
+        n.call(0, 8, w, wsb8, yr, NMoe::cfg(8, false), 0);
+        n.call(8, m - 8, w, wsb8, yr + (size_t)8 * kD, NMoe::cfg(m - 8, false), 0);
+        constexpr int kVar[4] = {2, 5, 8, 6};  // the fold, one warp a tile (nine steps, three), the control
+        size_t d[4];
+        for (int i = 0; i < 4; ++i) {
+          dsk::MoeCfg c = NMoe::cfg(m, true);
+          c.down16 = kVar[i];
+          CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)kR * kD * 4));
+          n.call(0, m, w, ws, y, c, 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+          d[i] = diffd(y, yr, (size_t)kR * kD);
+        }
+        const bool ok = !d[0] && !d[1] && !d[2] && d[3];
+        g_fail += !ok;
+        printf("  rows 9..16 == 8 + rest, %-9s %s M=%2d %s outputs differing: the fold %zu, one warp a tile %zu, three steps %zu; CONTROL %zu "
+               "(must be > 0)\n", NMoe::name(route), set ? "model scales" : "mixed scales", m, ok ? "ok  " : "FAIL", d[0], d[1], d[2], d[3]);
+      }
+    }
+  cudaFree(ws), cudaFree(y), cudaFree(wsb8), cudaFree(yr);
 }
 
 int main(int argc, char** argv) {

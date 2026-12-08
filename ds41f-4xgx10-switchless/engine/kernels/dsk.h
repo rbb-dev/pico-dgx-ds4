@@ -341,8 +341,13 @@ struct MoeCfg {
                          // in the workspace); false: CTA b takes tasks b, b + grid, ... Same bits. The engine
                          // sets it in steps of 2..16 rows; at one row it measured the same (docs/engine.md).
   int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
-                             // fastest pair at 9, 12 and 16 rows (README, 9-16 rows)
+                             // fastest pair at 9, 12 and 16 rows (README, 9-16 rows). down16 5: one warp a tile
+                             // (k_moe_down_t16; DSK_DOWN16=1 puts it in 2's place), 6 its test control, 8 the
+                             // same asking for three steps' activations at a time (DSK_DOWN16=3)
 };
+
+// down16 2, 5 or 8, on the scale code: the blocks of it that fit an SM, its registers a thread, its shared bytes a block, its stack bytes a thread
+int moe_down16_attrs(int down16, int* regs, size_t* smem_bytes, size_t* local_bytes);
 
 size_t moe_workspace_bytes();
 // The workspace of a call of M rows, with RB = row_budget(M) (tests read moe_up's output from it): hq
