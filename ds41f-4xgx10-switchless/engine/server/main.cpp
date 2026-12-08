@@ -597,7 +597,7 @@ Args parse(int argc, char** argv) {
       if (v != "off" && v != "ext" && v != "all") die("--pscan is off, ext or all, not %s", v.c_str());
       a.pscan = v == "off" ? model::PScan::Off : v == "ext" ? model::PScan::Ext : model::PScan::All;
     }
-    else if (s == "--kv-split-budget") a.kv_split_budget = std::max(1, std::atoi(val().c_str()));
+    else if (s == "--kv-split-budget") a.kv_split_budget = std::max(2, std::atoi(val().c_str()));  // at least an end bookmark (2 units, split_pace.h kEndUnits): with 1 it never fits and the imager rides empty
     else if (s == "--kv-split-ride-ms") a.kv_split_ride_ms = std::max(1, std::atoi(val().c_str()));
     else if (s == "--kv-split-ride-pieces") a.kv_split_ride_pieces = std::max(1, std::atoi(val().c_str()));
     else if (s == "--kv-join-pieces") a.kv_join_pieces = std::max(1, std::atoi(val().c_str()));

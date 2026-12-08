@@ -1147,7 +1147,11 @@ class Server {
       if (slot_[s] && !flying_.count(slot_[s]))
         if (Session* x = find(slot_[s])) {
           persist_slot(s, false);
+          // with the imager the pieces are written by imaging, not kStFlush: the end bookmark persist_ops just made is imaged too
+          // (split_note), so the next checkpoint's index names it; without this a crash restarted at the prompt's end (kept_index
+          // names an end only once it is imaged, store_core.cpp), losing the last reply's positions
           if (!o_.imager) fl.push_back({kStFlush, x->h, 0, 0});
+          else split_note(x->h);
           x->flushed = x->used;
         }
     if (!fl.empty()) state(fl);
