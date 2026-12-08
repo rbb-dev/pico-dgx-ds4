@@ -359,7 +359,8 @@ class Io {
       if (p.size() < sizeof hi) return false;
       std::memcpy(&hi, p.data(), sizeof hi);
       if (!frames::version_ok(hi.version)) {
-        std::fprintf(stderr, "serve: front-end speaks version %u, not %u or %u\n", hi.version, fe::kVersion, fe::kVersionPrefix);
+        std::fprintf(stderr, "serve: front-end speaks version %u, not %u, %u or %u\n", hi.version, fe::kVersion, fe::kVersionPrefix,
+                     fe::kVersionWait);
         return false;
       }
       c->version = hi.version;
