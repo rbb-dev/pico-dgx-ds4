@@ -83,6 +83,15 @@ inline int r16_exact(const char* e) {
   return parse_uint(e, &v) && v <= 63 ? v : -1;
 }
 
+// DSGB10_NARROW_MOE (test switch; unset, empty or 0: off): a decode step of LO..16 rows runs its experts with the wide exact steps'
+// kernels. LO = 2..16; + 32: the up kernel's one-group build (the same bits).
+inline int narrow_moe(const char* e) {
+  if (!e || !*e) return 0;
+  int v;
+  if (!parse_uint(e, &v)) return -1;
+  return v == 0 || (v <= 63 && (v & 31) >= 2 && (v & 31) <= 16) ? v : -1;
+}
+
 // The first setting of the six whose text is outside its range, as "NAME=text: what it takes" in msg; 0 when all are fine.
 inline int env_error(const char* norm, const char* wide, const char* mt, const char* gq, const char* r16, const char* sh, char* msg,
                      size_t n) {
@@ -100,6 +109,9 @@ inline int env_error(const char* norm, const char* wide, const char* mt, const c
   return env_error(norm, wide, mt, gq, r16, nullptr, msg, n);
 }
 inline int env_error(char* msg, size_t n) {
+  if (narrow_moe(std::getenv("DSGB10_NARROW_MOE")) < 0)
+    return std::snprintf(msg, n, "DSGB10_NARROW_MOE=%s: 0, or 2..16 (the fewest rows), plus 32 for the one-group build",
+                         std::getenv("DSGB10_NARROW_MOE")), 1;
   if (wide_rs(std::getenv("DSGB10_WIDE_EXACT_RS")) < 0)
     return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_RS=%s: 0 or 1", std::getenv("DSGB10_WIDE_EXACT_RS")), 1;
   return env_error(std::getenv("DSGB10_NORM_EXACT"), std::getenv("DSGB10_WIDE_EXACT"), std::getenv("DSGB10_WIDE_EXACT_MT"),

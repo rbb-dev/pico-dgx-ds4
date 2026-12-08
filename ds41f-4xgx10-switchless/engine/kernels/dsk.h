@@ -277,8 +277,10 @@ void router_topk(const float* logits, const float* bias, int M, int E, int* idx,
 // picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy. k0 and kp are the
 // wide pair of the re-route's setting (oea_dev), read when the kernel runs: with the re-route off every row gets
 // router_topk's selection (the same router_row, the same bits), so a step graph holds this call whether it is on or off.
+// narrow: a step of at most 16 rows (DSGB10_NARROW_MOE) with moe_routed's re-route rule (k0, kp from min_rows rows on), so the
+// picks are the ones moe_routed makes, with the re-route on or off.
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                     cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr);
+                     cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr, bool narrow = false);
 // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
 
 // The batch-aware expert re-route's setting (lossy; DSGB10_OEA=K0,KP,MINROWS and DSGB10_WIDE_OEA=K0,KP at start), in device
@@ -364,7 +366,7 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 // exact wide: moe() for M <= 64 rows with the decode kernels' arithmetic and each expert of the step's union read once
 // (moe.cu, k_moe_up_rg / k_moe_down_rg): y is, row by row, what moe() gives for any call of 1..16 rows holding that row,
 // bit for bit. idx / wts from router_topk. ws: moe_rows_workspace_bytes() (no initialisation). gq: 0 (2 groups of 16
-// row slots a pass up to 32 rows, 4 above), or 2 / 4; + 16: read the raw scales even when w carries their 1-bit code
+// row slots a pass up to 32 rows, 4 above), or 2 / 4, or 1 (M <= 16 and the code scales in form 3 only; else 0); + 16: read the raw scales even when w carries their 1-bit code
 // (c1 / c3, c2; the same bits either way). phases: 1 the routed experts' up tasks, 2 the shared expert's up tasks (they read
 // no route: idx / wts may be null, and the launch may run on another stream, from the normed input on), 4 the down; the sum is
 // what runs (7, the default: all, one after another, as before). A split call (2 on a side stream, 1, a join, then 4) writes the

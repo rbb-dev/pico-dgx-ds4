@@ -231,6 +231,18 @@ int r16_exact() {
   }();
   return v;
 }
+// DSGB10_NARROW_MOE=LO (2..16, + 32; model/exact_rule.h; unset or 0: off): a step of LO..16 rows runs its experts with the wide exact
+// steps' kernels (the router as its own launch, then moe_rows over the step's union) in place of moe_routed: the same bits. A test switch.
+int narrow_moe() {
+  static const int v = [] {
+    const int x = std::max(0, exact::narrow_moe(getenv("DSGB10_NARROW_MOE")));
+    if (x > 0)
+      std::fprintf(stderr, "narrow steps: the experts of a step of %d..%d rows on the wide steps' kernels%s (DSGB10_NARROW_MOE=%d)\n", x & 31,
+                   kDecodeRows, x & 32 ? ", one-group up" : "", x);
+    return x;
+  }();
+  return v;
+}
 // test only (DSGB10_TF_SOLO=1, the tool's teacher-forced runs of one session with DSGB10_TF_SESSROWS): a given step of more than
 // kDecodeRows rows runs as the exact bodies of the one-session step graph do. Never set in serve.
 bool tf_solo() {
@@ -1253,6 +1265,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   // tasks run on sb (DSGB10_WIDE_EXACT_SH)
   const bool xsh = wide && (wx & 72) == 72 && wide_exact_sh();  // the row-group MoE's shared tasks on the side stream
   const bool wsh = (wide && !(wx & 8) && wide_sh()) || xsh;
+  const int nm = !wide && !(lx & 8) ? narrow_moe() : 0;
+  const bool nrg = nm && R >= (nm & 31);  // DSGB10_NARROW_MOE: this step's experts on the wide steps' kernels
   auto shared_side = [&] {
     fork(sb);
     if (xsh) {  // moe_rows' shared tasks: no route read, so no wait for the router
@@ -1328,6 +1342,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     } else {
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st);
     }
+  } else if (nrg) {
+    dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, osess, &in_d->rows, true);
+    dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, nm & 32 ? 1 : 0);
   } else {
     dsk::MoeCfg mc{};
     mc.down = R == 1 ? 2 : 4;
@@ -1337,7 +1354,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   }
   if (ab.on && ab.s[L][1] != 0.f) {  // the shared expert's share of this rank's partial, through its activations
     const uint8_t *hq, *hs;
-    if (wide && (wx & 72) == 72) {  // exact wide: the shared expert's activations moe_rows left
+    if (nrg || (wide && (wx & 72) == 72)) {  // the shared expert's activations moe_rows left
       dsk::moe_rows_shared(moe_pws, &hq, &hs);
     } else if (wide) {
       dsk::moe_prefill_shared(moe_pws, R, kExperts, &hq, &hs);

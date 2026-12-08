@@ -8,6 +8,7 @@
 //  H6  DSGB10_WIDE_EXACT_SH: 0 and 1 are values; unset / empty follow DSGB10_WIDE_SH (the second argument); 2, -1, "01", "on" are refused;
 //      env_error names it with its text, and the five-setting overload still says 0 for a good set
 //  H7  DSGB10_WIDE (wide_rows): the row limit of a start for a 64 and a 96 build: 17..build taken, above it the build's, 16 and under 0
+//  H8  DSGB10_NARROW_MOE: off when unset, empty or 0; 2..16 and each plus 32 are values; 1, 17..33, 49 and up, signs and text are refused
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -137,6 +138,21 @@ int main() {
     check(wide_rows("96", 16, 96, &clamped) == 96 && !clamped, "H7 96 on a 96 build is not clamped");
     check(wide_rows("97", 16, 96, &clamped) == 96 && clamped && wide_rows("128", 16, 96) == 96, "H7 a 96 build clamps 97 and 128 to 96");
     check(wide_rows("64", 16, 96) == 64, "H7 the null arm: 64 on a 96 build is a 64-row limit");
+  }
+
+  // H8: DSGB10_NARROW_MOE, against the list written out
+  {
+    check(narrow_moe(nullptr) == 0 && narrow_moe("") == 0 && narrow_moe("0") == 0, "H8 unset, empty and 0 are off");
+    int wrong = 0, wrong_all = 0;
+    for (int v = 1; v <= 80; ++v) {
+      const std::string t = std::to_string(v);
+      const bool good = (v >= 2 && v <= 16) || (v >= 34 && v <= 48);
+      wrong += narrow_moe(t.c_str()) != (good ? v : -1);
+      wrong_all += accept_all(t.c_str()) != (good ? v : -1);
+    }
+    check(wrong == 0, "H8 1..80: 2..16 and 34..48 are values, the rest is refused", wrong);
+    check(wrong_all > 0, "H8 control: a parser with no range is caught");
+    for (const char* t : {"-9", "9x", " 9", "9 ", "on"}) check(narrow_moe(t) == -1, "H8 text is refused");
   }
 
   // the controls: the wrong rules must fail the checks above

@@ -36,6 +36,8 @@ __global__ void k_router_topk(const float* __restrict__ logits, const float* __r
 // wide64: batch-aware re-routing (night T3, common.cuh router_row_oea) for a whole step's rows in one CTA: the
 // batch's core (every row's top k0), then each row's picks preferring the core among its top kp. k0 and kp are the
 // setting's wide pair (cfg[3], cfg[4]: oea_dev), read here; with k0 0 every row is router_topk's (the same router_row).
+// NARROW (DSGB10_NARROW_MOE): a step of at most 16 rows follows moe_routed's rule instead: the pair cfg[0], cfg[1], from cfg[2] rows on.
+template <bool NARROW>
 __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restrict__ logits, const float* __restrict__ bias,
                                                           int E, int M, int* __restrict__ idx, float* __restrict__ wts,
                                                           float route_scale, const int* cfg, const int* sess,
@@ -44,7 +46,7 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
   const int tid = threadIdx.x, lane = tid & 31;
   pdl_launch_dependents();
   pdl_wait();
-  const int k0 = cfg[3], kp = cfg[4];
+  const int k0 = NARROW ? (M >= cfg[2] ? cfg[0] : 0) : cfg[3], kp = cfg[NARROW ? 1 : 4];
   if (k0 <= 0) {  // the re-route off: router_topk's selection, row by row
     for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
       int id;
@@ -76,9 +78,15 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
 }  // namespace
 
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                     cudaStream_t st, const int* sess, const int* rows) {
+                     cudaStream_t st, const int* sess, const int* rows, bool narrow) {
   if (E > 512) die("router_topk_oea: E=%d", E);  // k0 and kp are checked where the setting is made (oea_init)
-  launch_pdl(k_router_topk_oea, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, oea_dev(), sess,
+  if (narrow) {  // a warp a row: the one block leaves more of its SM to the up kernel that waits for it
+    if (M < 1 || M > kMaxRows) die("router_topk_oea: M=%d of a narrow step", M);
+    launch_pdl(k_router_topk_oea<true>, dim3(1), dim3(32 * M), 0, st, true, logits, bias, E, M, idx, wts, route_scale, oea_dev(),
+               sess, rows);
+    return;
+  }
+  launch_pdl(k_router_topk_oea<false>, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, oea_dev(), sess,
              rows);
 }
 

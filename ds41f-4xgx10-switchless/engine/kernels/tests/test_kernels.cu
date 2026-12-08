@@ -3771,6 +3771,294 @@ static void test_nmoe() {
   cudaFree(ws), cudaFree(y), cudaFree(wsb8), cudaFree(yr);
 }
 
+// narrow (`test_kernels "" narrow`; never in the full run): the experts of a decode step of 2..16 rows, as the engine launches them
+// today (N: moe_routed) against the wide exact steps' kernels (W: router_topk_oea's narrow form, then moe_rows; W1: its one-group up
+// build) = DSGB10_NARROW_MOE. k_moe_down_ra with DSGB10_DOWN_NCH=4 and up form 3, as served; N with the experts' task queue (MoeCfg::dyn).
+// Random experts, 384 logits a row.
+//  bits   every row count 2..16, seven routings, two scale pools: the picks, their weights, the outputs and the shared expert's
+//         activations (the abliteration reads them) of W and W1 equal N's, in a captured graph. CONTROL: one pick's weight x 1.5
+//         must change the outputs.
+//  route  the expert re-route switched on: the narrow router makes moe_routed's picks at 8 rows (below its least rows: none
+//         re-routed) and at 9 and 16; the wide router does not at 8 rows (the control); one session's rows keep their picks.
+//  TIME-N a captured graph of 10 x (router gate, experts), median of 15 rounds in turn N / W / W1 / N again (the null), us a (gate +
+//         experts); up and down alone, eager. 20, 40, 54 and 70 experts. NARROW_TIME=0 skips it.
+static void test_narrow() {
+  constexpr int E = 384, kPoolE = 128, MX = 16, I = 576, D = 5120, kCalls = 10, kRounds = 15;
+  printf("narrow steps' experts: moe_routed (N) against the wide steps' kernels (W; W1: one-group up)\n");
+  const int down0 = dsk::moe_down_async(), nch0 = dsk::moe_down_nch(), form0 = dsk::moe_up_form();
+  dsk::set_moe_down_async(1), dsk::set_moe_down_nch(4), dsk::set_moe_up_form(3);
+  dsk::oea_init();
+  dsk::oea_set(false);
+  // ---- the weights: 128 random experts, the shared one, the gate; scales of which 98 % (the model's) or half the groups are coded
+  const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
+  Npy x = Lr("moe_x"), gw = Lr("gate_w");
+  auto tile8 = [&](const char* name, int N, int K) {
+    Npy w = Lr(name);
+    uint8_t *dw = dev(w), *o = dev_alloc<uint8_t>(w.data.size());
+    dsk::tile_fp8(dw, o, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(dw);
+    return o;
+  };
+  uint32_t rr = 97531;
+  auto rnd = [&]() { rr = rr * 1664525u + 1013904223u; return rr >> 8; };
+  auto synth = [&](size_t per, uint32_t one_in) {  // one group of 32 scales in one_in is off the pair {120, 121}
+    std::vector<uint8_t> h(kPoolE * per);
+    for (size_t g = 0; g < h.size() / 32; ++g) {
+      for (int i = 0; i < 32; ++i) h[g * 32 + i] = rnd() % 5 < 3 ? 120 : 121;
+      if (rnd() % one_in == 0) h[g * 32 + rnd() % 32] = (uint8_t)(116 + rnd() % 4 + (rnd() & 1) * 6);
+    }
+    return (const uint8_t*)to_dev(h);
+  };
+  dsk::MoeWeights pool[2]{};
+  pool[0].sh_w1 = tile8("moe_shw1", I, D), pool[0].sh_s1 = dev(Lr("moe_shs1"));
+  pool[0].sh_w3 = tile8("moe_shw3", I, D), pool[0].sh_s3 = dev(Lr("moe_shs3"));
+  pool[0].sh_w2 = tile8("moe_shw2", D, I), pool[0].sh_s2 = dev(Lr("moe_shs2"));
+  pool[0].w1 = dev_fill16(kPoolE * w13, 1), pool[0].w3 = dev_fill16(kPoolE * w13, 3), pool[0].w2 = dev_fill16(kPoolE * w2b, 5);
+  pool[1] = pool[0];
+  for (int p = 0; p < 2; ++p) {
+    dsk::MoeWeights& w = pool[p];
+    const uint32_t one_in = p == 0 ? 50 : 2;
+    w.s1 = synth(s13, one_in), w.s3 = synth(s13, one_in), w.s2 = synth(s2b, one_in);
+    const size_t n13 = dsk::scale_code_words(kPoolE, I, D / 32), n2 = dsk::scale_code_words(kPoolE, D, I / 32);
+    uint32_t* code = dev_alloc<uint32_t>(2 * n13 + n2);
+    int b1, b3, b2;
+    const double f1 = dsk::scale_code(w.s1, kPoolE, I, D / 32, code, &b1, 0), f3 = dsk::scale_code(w.s3, kPoolE, I, D / 32, code + n13, &b3, 0),
+                 f2 = dsk::scale_code(w.s2, kPoolE, D, I / 32, code + 2 * n13, &b2, 0);
+    w.c1 = {code, (uint32_t)b1 * 0x01010101u}, w.c3 = {code + n13, (uint32_t)b3 * 0x01010101u}, w.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+    printf("  pool %d: groups coded w1 %.1f %%, w3 %.1f %%, w2 %.1f %%\n", p, 100 * f1, 100 * f3, 100 * f2);
+  }
+  uint8_t* gate = dev_alloc<uint8_t>(gw.data.size());
+  {
+    uint8_t* d = dev(gw);
+    dsk::tile_fp8(d, gate, E, 2 * D, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(d);
+  }
+  auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(x.as<uint16_t>(), D)));
+  uint8_t *dq = dev_alloc<uint8_t>((size_t)MX * D), *dqs = dev_alloc<uint8_t>((size_t)MX * D / 32);
+  dsk::act_quant(dx, MX, D, dq, dqs, 0);
+  uint8_t *wsn = dev_alloc<uint8_t>(dsk::moe_workspace_bytes()), *wsw = dev_alloc<uint8_t>(dsk::moe_rows_workspace_bytes());
+  float *yn = dev_alloc<float>((size_t)MX * D), *yw = dev_alloc<float>((size_t)MX * D), *dl = dev_alloc<float>((size_t)MX * E);
+  float *db = dev_alloc<float>(E), *glx = dev_alloc<float>((size_t)MX * E), *wn = dev_alloc<float>(MX * 6), *ww = dev_alloc<float>(MX * 6);
+  int *in = dev_alloc<int>(MX * 6), *iw = dev_alloc<int>(MX * 6), *dsess = dev_alloc<int>(MX), *drows = dev_alloc<int>(1);
+  cudaStream_t s;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  auto run_n = [&](const dsk::MoeWeights& w, int M, int phases = 3) {
+    dsk::MoeCfg c{};  // the engine's of 2..16 rows: the experts' task queue (DSGB10_MOE_QUEUE=1, model.cu ffn)
+    c.dyn = M > 1;
+    c.phases = phases;
+    dsk::moe_routed(dq, dqs, M, dl, db, E, 1.5f, w, wsn, yn, c, s, in, wn);
+  };
+  auto run_w = [&](const dsk::MoeWeights& w, int M, int gq, int phases = 7) {
+    if (phases & 1) dsk::router_topk_oea(dl, db, M, E, iw, ww, 1.5f, s, nullptr, nullptr, true);
+    dsk::moe_rows(dq, dqs, M, iw, ww, w, wsw, yw, s, gq, phases);
+  };
+  struct Graph {
+    cudaGraph_t g;
+    cudaGraphExec_t e;
+  };
+  auto capture = [&](auto&& f) {
+    Graph g;
+    CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+    f();
+    CUDA_CHECK(cudaStreamEndCapture(s, &g.g));
+    CUDA_CHECK(cudaGraphInstantiate(&g.e, g.g, 0));
+    return g;
+  };
+  auto drop = [](Graph& g) { CUDA_CHECK(cudaGraphExecDestroy(g.e)); CUDA_CHECK(cudaGraphDestroy(g.g)); };
+  auto play = [&](const Graph& g) {
+    CUDA_CHECK(cudaGraphLaunch(g.e, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+  };
+  // Routings, as places 0..127 (then expert (37 p + 11) % 128): 0 spread, every expert picked by as many rows as any other; 1 hot, two experts
+  // picked by every row; 2 the same six; 3 copy-like (four by every row, two by every fifth row's group); 4 / 5 two / four sessions, each with
+  // nine experts of its own; 6 random. U: the experts of 0 and 1. The logits make the router pick them; false: not this U at M rows.
+  const char* rname[] = {"spread", "hot", "same 6", "copy-like", "2 sessions", "4 sessions", "random"};
+  auto route = [&](int kind, int M, int U) {
+    std::vector<float> h((size_t)MX * E, -9.f);
+    std::vector<int> all;
+    for (int r = 0; r < MX; ++r) {
+      std::vector<int> row;
+      for (int k = 0; k < 6; ++k) {
+        int p = 0;
+        if (kind == 0) p = (r * 6 + k) % U;
+        else if (kind == 1) p = k < 2 ? k : 2 + (r * 4 + k - 2) % (U - 2);
+        else if (kind == 2) p = k;
+        else if (kind == 3) p = k < 4 ? k : 4 + 8 * (k - 4) + r / 5;
+        else if (kind == 4 || kind == 5) {
+          const int S = kind == 4 ? 2 : 4, sess = r * S / M;
+          p = 9 * sess + (k < 3 ? k : 3 + (r + k) % 6);
+        } else do p = (int)(rnd() % kPoolE);
+          while (std::find(row.begin(), row.end(), p) != row.end());
+        row.push_back(p);
+        const int id = (37 * p + 11) % kPoolE;
+        h[(size_t)r * E + id] = 2.5f - 0.3f * ((k + r) % 6) + 0.01f * (float)(rnd() % 8);
+        if (r < M) all.push_back(id);
+      }
+    }
+    std::sort(all.begin(), all.end());
+    const int n = (int)(std::unique(all.begin(), all.end()) - all.begin());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(dl, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+    return n;
+  };
+  auto clear = [&] {
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemset(yn, 0xFF, (size_t)MX * D * 4));
+    CUDA_CHECK(cudaMemset(yw, 0xFF, (size_t)MX * D * 4));
+    CUDA_CHECK(cudaMemset(wsn, 0xFF, dsk::moe_hs_offset(MX)));  // not the task counters at its end
+    CUDA_CHECK(cudaMemset(wsw, 0xAB, dsk::moe_rows_workspace_bytes()));
+    CUDA_CHECK(cudaMemset(in, 0xFF, MX * 24)); CUDA_CHECK(cudaMemset(iw, 0xFF, MX * 24));
+    CUDA_CHECK(cudaDeviceSynchronize());
+  };
+  // outputs + picks + weights + the shared expert's activations that differ between the last N and W calls
+  auto differ = [&](int M) {
+    const int RB = dsk::row_budget(M);
+    const uint8_t *hq, *hs, *nq = wsn + (size_t)RB * 6 * RB * I, *ns = wsn + dsk::moe_hs_offset(M) + (size_t)RB * 6 * RB * (I / 32);
+    dsk::moe_rows_shared(wsw, &hq, &hs);
+    return diffd(yn, yw, (size_t)M * D) + diffd(in, iw, M * 6) + diffd(wn, ww, M * 6) + diffd(nq, hq, (size_t)M * I) +
+           diffd(ns, hs, (size_t)M * (I / 32));
+  };
+  // ---- bits
+  route(0, MX, 54);
+  for (int M : {2, 16}) run_n(pool[0], M), run_w(pool[0], M, 0), run_w(pool[0], M, 1);  // every launch once outside a capture
+  CUDA_CHECK(cudaDeviceSynchronize());
+  for (int M = 2; M <= MX; ++M) {
+    size_t bad = 0, cells = 0, ctl = 0, dead = 0, ctl_min = (size_t)-1;
+    for (int p = 0; p < 2; ++p) {
+      Graph gn = capture([&] { run_n(pool[p], M); });
+      Graph gw2 = capture([&] { run_w(pool[p], M, 0); });
+      Graph gw1 = capture([&] { run_w(pool[p], M, 1); });
+      for (int kind = 0; kind < 7; ++kind) {
+        const int n = route(kind, M, std::min(54, 6 * M));
+        for (const Graph* g : {&gw2, &gw1}) {
+          clear();
+          play(gn);
+          play(*g);
+          const size_t d = differ(M);
+          bad += d, ++cells;
+          if (d) printf("  bits M=%2d %-10s pool %d %s: FAIL %zu values differ\n", M, rname[kind], p, g == &gw2 ? "W " : "W1", d);
+          auto hy = host(yw, (size_t)M * D);
+          size_t live = 0;
+          for (float v : hy) live += std::isfinite(v) && v != 0.f;
+          dead += live < hy.size() / 2;  // a comparison of zeros or NaNs proves nothing
+        }
+        {  // the picks are the ones asked for, and the control
+          auto hi = host(iw, M * 6);
+          std::sort(hi.begin(), hi.end());
+          const int got = (int)(std::unique(hi.begin(), hi.end()) - hi.begin());
+          dead += got != n;
+          // the control: EVERY pick's weight of every row moved, by spread amounts (x 1.5, + 0.25 .. 0.75), so no row's output can stay
+          // as it was unless the comparison cannot see a change (measured: moving row 0's first weight alone left one cell of
+          // M = 4 unchanged, a blind control, not a failure of the path compared above)
+          auto hw = host(ww, M * 6);
+          for (size_t i = 0; i < hw.size(); ++i) hw[i] = 1.5f * hw[i] + 0.25f + 0.125f * (float)(i % 5);
+          CUDA_CHECK(cudaMemcpy(ww, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+          dsk::moe_rows(dq, dqs, M, iw, ww, pool[p], wsw, yw, s);
+          CUDA_CHECK(cudaStreamSynchronize(s));
+          const size_t moved = diffd(yn, yw, (size_t)M * D);
+          ctl += moved == 0;
+          ctl_min = std::min(ctl_min, moved);
+          if (!moved) printf("  bits M=%2d %-10s pool %d: CONTROL BLIND (every weight moved, the output did not)\n", M, rname[kind], p);
+        }
+      }
+      drop(gn), drop(gw2), drop(gw1);
+    }
+    const bool ok = !bad && !ctl && !dead;
+    g_fail += !ok;
+    printf("  bits M=%2d %s %zu comparisons, %zu values differ; controls that did not differ: %zu (the fewest values a control moved: %zu of %zu);"
+           " void cells: %zu\n", M, ok ? "ok  " : "FAIL", cells, bad, ctl, ctl_min, (size_t)M * D, dead);
+  }
+  // ---- the re-route
+  {
+    std::vector<float> h((size_t)MX * E, -20.f);
+    for (int r = 0; r < MX; ++r)
+      for (int e = 0; e < kPoolE; ++e) h[(size_t)r * E + e] = 6.f * (float)(rnd() % 4096) / 4096.f - 3.f;
+    CUDA_CHECK(cudaMemcpy(dl, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+    auto picks = [&](int mode, int M, int sessions) {  // 0 moe_routed, 1 the narrow router, 2 the wide one
+      std::vector<int> hs(MX);
+      for (int i = 0; i < MX; ++i) hs[i] = sessions > 1 && i >= M / 2;
+      CUDA_CHECK(cudaMemcpy(dsess, hs.data(), MX * 4, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaMemcpy(drows, &M, 4, cudaMemcpyHostToDevice));
+      clear();
+      if (mode == 0) dsk::moe_routed(dq, dqs, M, dl, db, E, 1.5f, pool[0], wsn, yn, dsk::MoeCfg{}, s, in, wn, dsess, drows);
+      else dsk::router_topk_oea(dl, db, M, E, in, wn, 1.5f, s, dsess, drows, mode == 1);
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      return std::make_pair(host(in, M * 6), host(wn, M * 6));
+    };
+    for (int M : {8, 9, 16})
+      for (int sessions : {1, 2}) {
+        dsk::oea_set(false);
+        const auto off = picks(0, M, sessions);
+        dsk::oea_set(true);
+        const auto a = picks(0, M, sessions), b = picks(1, M, sessions), c = picks(2, M, sessions);
+        dsk::oea_set(false);
+        const bool moves = M >= 9 && sessions == 2;  // the only calls moe_routed re-routes
+        const bool ctl = !(M == 8 && sessions == 2) || c.first != a.first;
+        const bool ok = a == b && (a.first != off.first) == moves && ctl;
+        g_fail += !ok;
+        printf("  route M=%2d %d session%s %s the narrow router %s moe_routed's picks; re-routed: %s\n", M, sessions, sessions == 1 ? " " : "s",
+               ok ? "ok  " : "FAIL", a == b ? "makes" : "does NOT make", a.first != off.first ? "yes" : "no");
+      }
+  }
+  // ---- time
+  const char* te = getenv("NARROW_TIME");
+  if (!(te && te[0] == '0')) {
+    const dsk::GemvCfg cgate{1, 1, 8};  // the engine's
+    auto gatef = [&](int M) { dsk::gemv_bf16(dx, M, gate, E, D, glx, nullptr, cgate, false, s); };
+    for (int kind : {0, 1})
+      for (int M : {16, 12, 8, 4}) {
+        struct Pt { int u; double n, w, w1; };
+        std::vector<Pt> pts;
+        for (int U : {20, 40, 54, 70}) {
+          if (U > (kind == 0 ? 6 * M : 4 * M + 2)) continue;
+          const int n = route(kind, M, U);
+          gatef(M);
+          CUDA_CHECK(cudaDeviceSynchronize());
+          Graph g[3] = {capture([&] { for (int c = 0; c < kCalls; ++c) gatef(M), run_n(pool[0], M); }),
+                        capture([&] { for (int c = 0; c < kCalls; ++c) gatef(M), run_w(pool[0], M, 0); }),
+                        capture([&] { for (int c = 0; c < kCalls; ++c) gatef(M), run_w(pool[0], M, 1); })};
+          for (auto& q : g) play(q);
+          std::vector<double> t[4];
+          for (int rd = 0; rd < kRounds; ++rd)
+            for (int a = 0; a < 4; ++a) {
+              const auto t0 = std::chrono::steady_clock::now();
+              play(g[a % 3]);
+              t[a].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kCalls);
+            }
+          double m[4];
+          for (int a = 0; a < 4; ++a) std::sort(t[a].begin(), t[a].end()), m[a] = t[a][kRounds / 2];
+          for (auto& q : g) drop(q);
+          auto alone = [&](auto&& f) { return 1e3 * time_warm([&] { f(); CUDA_CHECK(cudaStreamSynchronize(s)); }, 15); };
+          run_n(pool[0], M), run_w(pool[0], M, 0);  // the workspaces hold a whole call before a part runs alone
+          const double un = alone([&] { run_n(pool[0], M, 1); }), dn = alone([&] { run_n(pool[0], M, 2); });
+          const double uw = alone([&] { run_w(pool[0], M, 0, 3); }), dw = alone([&] { run_w(pool[0], M, 0, 4); });
+          const double u1 = alone([&] { run_w(pool[0], M, 1, 3); });
+          printf("  TIME-N %-6s M=%2d U=%2d%s N %7.1f | W %7.1f (%+5.1f us, %+4.1f %%) | W1 %7.1f (%+5.1f us, %+4.1f %%) | null %+4.1f us || up N %6.1f"
+                 " W %6.1f W1 %6.1f, down N %6.1f W %6.1f\n", kind ? "hot" : "spread", M, n, n == U ? "" : " (NOT the U asked)", m[0], m[1],
+                 m[1] - m[0], 100 * (m[1] / m[0] - 1), m[2], m[2] - m[0], 100 * (m[2] / m[0] - 1), m[3] - m[0], un, uw, u1, dn, dw);
+          pts.push_back({n, m[0], m[1], m[2]});
+        }
+        if (pts.size() >= 2) {  // least squares over the experts
+          auto fit = [&](double Pt::*f, double& c, double& b) {
+            double mx = 0, my = 0, xy = 0, xx = 0;
+            for (auto& q : pts) mx += q.u / (double)pts.size(), my += q.*f / (double)pts.size();
+            for (auto& q : pts) xy += (q.u - mx) * (q.*f - my), xx += (q.u - mx) * (q.u - mx);
+            b = xy / xx, c = my - b * mx;
+          };
+          double c0, b0, c1, b1, c2, b2;
+          fit(&Pt::n, c0, b0), fit(&Pt::w, c1, b1), fit(&Pt::w1, c2, b2);
+          printf("  FIT-N  %-6s M=%2d us = fixed + slope x experts: N %.1f + %.2f | W %.1f + %.2f | W1 %.1f + %.2f\n", kind ? "hot" : "spread", M, c0,
+                 b0, c1, b1, c2, b2);
+        }
+      }
+  }
+  dsk::set_moe_down_async(down0), dsk::set_moe_down_nch(nch0), dsk::set_moe_up_form(form0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  CUDA_CHECK(cudaStreamDestroy(s));
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);  // lines reach a log file even if a check aborts
   g_dir = argc > 1 && argv[1][0] ? argv[1] : std::string(getenv("HOME")) + "/dsgb10-data/kerneltests";
@@ -3803,6 +4091,7 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "upx" || only == "rg") test_upx();
   if (only.empty() || only == "nmoe") test_nmoe();  // the experts of steps of 2 to 16 rows as served; TK_NARROW=1: timed instead
   if (only == "rg") test_rg();  // the exact shared steps' row-group kernels (not in the full run: it times every kernel)
+  if (only == "narrow") test_narrow();  // a narrow step's experts on the wide steps' kernels (not in the full run)
   printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
   return g_fail != 0;
 }

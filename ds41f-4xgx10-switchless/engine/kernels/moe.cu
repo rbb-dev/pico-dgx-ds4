@@ -2740,6 +2740,8 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y};
   const bool raw = gq & 16;  // bit 16: the raw scales even when the weights carry their code
   gq &= 15;
+  // gq 1 (DSGB10_NARROW_MOE): the one-group build of the up kernel, for calls that never hold a second group
+  const bool one = gq == 1 && M <= kMaxRows && !raw && w.c1.code && w.c3.code && moe_up_form() == 3;
   if (gq != 2 && gq != 4) gq = M <= 2 * kMaxRows ? 2 : 4;
   const bool csu = !raw && w.c1.code && w.c3.code, csd = !raw && w.c2.code;
   static const int res[4] = {resident_ctas(k_moe_up_rg<2, false>, 256, 0), resident_ctas(k_moe_up_rg<4, false>, 256, 0),
@@ -2750,7 +2752,10 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
     const int grid = std::min(res[(gq == 4) + 2 * csu], p.part == 3 ? kJB * (1 + kTopK * M) : max_tasks);
     // the shared expert's own launch has no earlier kernel of its stream to overlap with: no PDL
     const bool pdl = (p.part & 1) != 0;
-    switch (4 * moe_up_form() + (gq == 4) + 2 * csu) {
+    if (one) {
+      static const int res1 = resident_ctas(k_moe_up_rg<1, true, 3>, 256, 0);
+      launch_pdl(k_moe_up_rg<1, true, 3>, dim3(std::min(res1, p.part == 3 ? kJB * (1 + kTopK * M) : max_tasks)), dim3(256), 0, st, pdl, p);
+    } else switch (4 * moe_up_form() + (gq == 4) + 2 * csu) {
       case 0: launch_pdl(k_moe_up_rg<2, false>, dim3(grid), dim3(256), 0, st, pdl, p); break;
       case 1: launch_pdl(k_moe_up_rg<4, false>, dim3(grid), dim3(256), 0, st, pdl, p); break;
       case 2: launch_pdl(k_moe_up_rg<2, true>, dim3(grid), dim3(256), 0, st, pdl, p); break;
