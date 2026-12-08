@@ -399,6 +399,39 @@ int main() {
           "an entry a queued step still carries, or one already finished, is left alone");
     check(turns::kv_end_unfed(10, 12) == 11 && turns::kv_end_unfed(13, 12) == 13, "the history ends before the last token: H + 1 when H <= F, else F + 1");
   }
+  {
+    // serve.cpp's loop around an arrival while others decode: burst_step_due (BurstStep::due) forces one decode step, else io_.pop takes
+    // the arrival (arrival_taken). A step brings the age of the decoders it ran down to `after` ms (0: all ran; the turns: the group that
+    // did not run). Returns the forced steps before the arrival is taken, or -1 when it is not taken in 10,000 passes (it waits until the
+    // last decoder ends: night 12-09 A4 and A6, requests 2 and 3 after the ~1M lead).
+    auto steps_before_taken = [](double age, double prompt_ms, double first_ms, double G, double step_ms, double after) {
+      turns::BurstStep b;
+      for (int k = 0; k < 10000; ++k) {
+        if (!b.due(age, prompt_ms, first_ms, G)) {
+          b.arrival_taken();
+          return k;
+        }
+        b.step_ran();
+        age = after > 0 ? after : step_ms;
+      }
+      return -1;
+    };
+    // the A4 / A6 start: the ~1M lead read whole in an idle engine (98,208 ms) leaves the estimate at 0.7 * 100 + 0.3 * 98,208
+    const double est = 0.7 * 100 + 0.3 * 98208.1;
+    check(steps_before_taken(40, est, 75, 2000, 40, 0) == 1,
+          "RED: an arrival beside a decoder after a 1M prompt read whole is taken after one step (was: never while the lead decodes)");
+    check(steps_before_taken(40, 100, 75, 100, 40, 0) == 1,
+          "RED: --wait-bound-ms 100 (the estimate's start 100 + 75 passes it): an arrival is taken after one step (was: never)");
+    check(steps_before_taken(1900, 100, 50, 2000, 120, 1200) == 1,
+          "the turns keep an older group waiting (1,200 ms after the step): the arrival is still taken after one step");
+    check(steps_before_taken(1000, 100, 50, 2000, 40, 0) == 0, "a decoder well inside the bound: the arrival is taken at once, no step");
+    check(steps_before_taken(1900, 100, 50, 2000, 40, 0) == 1, "a decoder near the bound: one step first, then the arrival (the rule as designed)");
+    check(steps_before_taken(5000, est, 75, 0, 40, 0) == 0, "bound 0: never a step");
+    turns::BurstStep b;
+    b.step_ran();
+    b.arrival_taken();
+    check(b.due(1900, 100, 50, 2000), "the next arrival of a burst gets its own step");
+  }
   std::printf("%s\n", fails ? "turns_test FAILED" : "turns_test passed");
   return fails ? 1 : 0;
 }

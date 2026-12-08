@@ -181,6 +181,24 @@ inline bool step_before_prompt(double oldest_age_ms, double prompt_ms, double fi
   return G > 0 && oldest_age_ms + prompt_ms + first_step_ms > G;
 }
 
+// The loop's step before an arrival (serve.cpp burst_step_due): at most ONE decode step for each arrival that waits, then the arrival is
+// taken. step_before_prompt asked again after that step can still say yes: when the estimate of the prompt (the last prompt read whole)
+// and a run's start pass the bound on their own (a ~1M prompt read whole in an idle engine leaves ~29.5 s; --wait-bound-ms under the
+// estimate's start of 100 ms + 75 ms), or when the turns keep an older request waiting. A rule asked again after every step forces steps
+// for as long as anyone decodes, and the arrival is taken only when the last decoder ends (night 12-09 rows A4 and A6: requests 2 and 3
+// began one after another, each after the one before it ended, every run a single step). PICO_BURST_STEP_V1: that old rule (the RED).
+struct BurstStep {
+  bool stepped = false;  // the waiting arrival's step has run
+  bool due(double oldest_age_ms, double prompt_ms, double first_step_ms, double G) const {
+#ifndef PICO_BURST_STEP_V1
+    if (stepped) return false;
+#endif
+    return step_before_prompt(oldest_age_ms, prompt_ms, first_step_ms, G);
+  }
+  void step_ran() { stepped = true; }
+  void arrival_taken() { stepped = false; }
+};
+
 // ---- the sessions a step takes ----
 
 // How many entries a run holds: the slots served and the entries the engine compiles (ops::kMaxSess), less the test's control

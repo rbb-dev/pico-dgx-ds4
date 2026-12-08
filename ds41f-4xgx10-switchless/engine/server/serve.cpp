@@ -793,9 +793,11 @@ class Server {
         const double d0 = dec_end_;
         force_steps_ = 1;
         run();
+        burst_.step_ran();  // the arrival's one step: it is taken next (turns::BurstStep), whatever the estimate says
         if (dec_end_ == d0) burst_blocked_ = now_s() + 0.05;  // it decoded nothing (the pool): the prompt goes on
       } else if (io_.pop(e, rot_.empty() ? 250 : 0)) {
         const double t_p = now_s();
+        if (!e.release) burst_.arrival_taken();  // the next arrival gets its own step
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
@@ -2121,6 +2123,7 @@ class Server {
           wait_.pop_front();
           admit(std::move(rq));
         } else if (io_.pop(e, 0)) {
+          if (!e.release) burst_.arrival_taken();
           if (e.release) {
             if (flying_.count(e.session)) later_.insert(e.session);
             else release(e.session);
@@ -2221,6 +2224,7 @@ class Server {
     publish();  // a long prompt waits for a line: the loop's own publish is off while prompts are queued
     Event e;
     if (io_.pop(e, 50)) {
+      if (!e.release) burst_.arrival_taken();
       if (e.release) {
         if (flying_.count(e.session)) later_.insert(e.session);
         else release(e.session);
@@ -3452,8 +3456,9 @@ class Server {
   bool burst_step_due() {
     if (!o_.turn_rule || o_.wait_bound_ms <= 0 || rot_.empty() || !io_.submit_waiting()) return false;
     const double t = now_s();
-    return t >= burst_blocked_ && turns::step_before_prompt(oldest_wait_ms(t), prompt_ms_, first_ms_, (double)o_.wait_bound_ms);
+    return t >= burst_blocked_ && burst_.due(oldest_wait_ms(t), prompt_ms_, first_ms_, (double)o_.wait_bound_ms);
   }
+  turns::BurstStep burst_;       // one forced step an arrival: asked again after it, the rule would starve the arrival (turns.h)
   int force_steps_ = 0;          // a burst's decode step: the next run is one step (loop)
   double prompt_ms_ = 100.0;     // the time of the last prompt processed whole, ms (a burst: 92 to 107 ms each, measured)
   double burst_blocked_ = 0;     // no forced step before this time (a forced run that decoded nothing)
