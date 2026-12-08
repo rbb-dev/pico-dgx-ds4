@@ -180,7 +180,7 @@ nav.sections button[aria-current="page"] { background: transparent; color: var(-
 .etile .k { font-family: var(--mono); font-size: 9px; letter-spacing: .14em; color: var(--t4); white-space: nowrap; }
 .etile .v { font-family: var(--mono); font-size: 17px; font-weight: 500; color: var(--t1); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .etile .u { font-size: 12px; font-weight: 400; color: var(--t4); margin-left: 5px; }
-.etile .q { font-family: var(--mono); font-size: 10px; color: var(--t5); overflow-wrap: anywhere; }
+.etile .q { font-family: var(--mono); font-size: 10px; color: var(--t5); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .etile .q.warn { color: var(--warn); }
 .role.warn { color: #e0a33e; }
 .srows > .sfbody { padding: 12px 18px; margin-top: 0; }
@@ -1178,7 +1178,7 @@ function sessionsTiles() {
       const mm = st.memory, tg = (mm && mm.tenant_groups) || [], lent = (Number(tg[0]) || 0) + (Number(tg[1]) || 0) + (Number(tg[3]) || 0);
       const gbytes = mm ? Number(mm.group_numbers) * nb : 0;
       const poolStart = mm && Number(mm.store_numbers) > 0 ? gib(SPARKS * Number(mm.store_numbers) * nb) : '';
-      used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * pp.total * nb)} GiB`, `${one.format(100 * pp.taken / Math.max(1, pp.total))} % · ${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tok`,
+      used.set(gib(SPARKS * pp.taken * nb), `of ${gib(SPARKS * pp.total * nb)} GiB`, `${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tokens`,
         (poolStart ? `The pool is ${poolStart} GiB, taken when the engine started. ${gib(SPARKS * lent * gbytes)} GiB is lent out now (LENT OUT), so ${gib(SPARKS * pp.total * nb)} GiB is left for conversations; that total falls and rises as loans change. ` : '') +
         `${whole.format(pp.taken)} of the pool's ${whole.format(pp.total)} chunks a Spark are taken (${mib2.format(nb / 2 ** 20)} MiB each): ${gib(SPARKS * pp.taken * nb)} of ${gib(SPARKS * pp.total * nb)} GiB on the ${SPARKS} Sparks together, ${gib(SPARKS * pp.free * nb)} GiB free. ` +
         `They hold ${whole.format(tokTaken)} of the ${whole.format(Number(p.positions))} tokens the pool holds. The images of the requests running now (${whole.format(pp.images)} chunks a Spark, ${gib(SPARKS * pp.images * nb)} GiB on the ${SPARKS} Sparks) are inside the taken figure and freed when each request ends; the split cache's ${whole.format(Number(sp.quarter_slots) || 0)} quarter slots are too. Groups lent out (LENT OUT) are out of the pool. Memory handed back by a saved conversation counts as free here, even while it still holds that conversation's cache. Split cache: ${sp.on ? 'on' : 'off'}.${heldKindsText(ss.held)}`);

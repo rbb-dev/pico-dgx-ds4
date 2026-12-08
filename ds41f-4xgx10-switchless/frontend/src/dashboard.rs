@@ -2091,7 +2091,7 @@ mod tests {
         let Some(out) = node(&src) else { eprintln!("no node here"); return };
         assert_eq!(out, "[639631,0,0]");
         let page = include_str!("dashboard.html");
-        assert!(page.contains("`${one.format(100 * pp.taken / Math.max(1, pp.total))} % · ${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tok`"));
+        assert!(page.contains("`${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tokens`"));
     }
 
     #[test]
@@ -2727,7 +2727,7 @@ mod tests {
         }
         assert!(!page.contains("READ A 2ND PROMPT BESIDE UP TO"));
         // CONTEXT CACHE and LENT OUT say what they are of
-        assert!(page.contains("`${one.format(100 * pp.taken / Math.max(1, pp.total))} % · ${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tok`"));
+        assert!(page.contains("`${posFmt(tokTaken)} of ${posFmt(Number(p.positions))} tokens`"));
         assert!(page.contains("`of ${gib(SPARKS * Number(m.store_numbers) * nb)} GiB`"), "LENT OUT is of the pool the engine took at start");
         assert!(!page.contains("% full ·"), "the SSD tile's value already reads of its size: the qualifier does not repeat the per cent");
         assert!(!page.contains("Number(t.positions)"), "no converted token figure on the SSD tile");
