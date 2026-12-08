@@ -203,7 +203,7 @@ does. The ones you will most likely change:
 | `DSGB10_RING_RSBAL=1`, `DSGB10_PF_TUNE=hc,small,down` | pico-dgx-ds4's balanced reduce-scatter and prefill tuning, switched on in the served settings | leave out for the plain prefill and reduce-scatter |
 | `KEEP_GIB=64` | sessions a planned stop keeps | `0` keeps none |
 | `GPU_CLOCK=2200` | the GPU clock limit set at every start | `2400`, `2000` or `1800`; never unlocked |
-| `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`) | per your users |
+| `--thinking` / `--no-thinking`, `--max-tokens`, `--temperature`, `--top-p` in `FRONT_ARGS` | the front end's defaults for a request that names none (the effort is deepseek-recipe's: `high`); DeepSeek's sampling rules apply to them as to a request's: thinking on samples at temperature 1.0 and top_p at least 0.95, thinking off at top_p 1.0 | per your users; temperature 0 to 2, top_p above 0 and at most 1 |
 
 `--front-mib` must have the same number in `ENGINE_ARGS` and `FRONT_ARGS` (a start with `--pool-free-gib` is refused without it).
 `--media-mib` must match the container's `--memory` in `pico-media.service`. The front-end listens on loopback and on `LAN_ADDR`; repeat

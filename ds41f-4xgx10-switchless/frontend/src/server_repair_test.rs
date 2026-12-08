@@ -198,7 +198,7 @@ async fn on_a_reasoning_loop_ends_the_reasoning_and_the_model_answers() {
     let (_, n_prefix) = prefix.expect("the follow-up names the entry the engine holds");
     assert!(*n1 <= 2, "{s:?}");
     assert_eq!(n_prefix as usize + n1, n0 + reasoning_tokens as usize + 1, "the prompt, the reasoning the client got, </think>: {s:?}");
-    assert_eq!((*p0, *p1), (950, 1000), "the request's top_p (0.95 by default) and the follow-up's: {s:?}");
+    assert_eq!((*p0, *p1), (1000, 1000), "the request's top_p (1.0 by default) and the follow-up's: {s:?}");
 }
 
 /// A repaired reply with log-probabilities: the model's own tokens have theirs, the reasoning's before the repair and the answer's of
@@ -400,7 +400,8 @@ async fn when_the_engine_lost_the_conversation_the_follow_up_goes_whole() {
 }
 
 /// A seeded request on the ablated weights: the follow-up keeps the weights path and the seed flag, with a seed derived from the
-/// client's (the same every time), and samples at top_p 1.0 whatever the request asked.
+/// client's (the same every time), and samples at top_p 1.0 whatever the request asked (the request itself, thinking on, at 0.95:
+/// its 0.9 is below DeepSeek's floor for thinking mode).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_follow_up_keeps_the_seed_and_the_weights_path() {
     let r = rig("seed-ablit", true).await;
@@ -416,7 +417,7 @@ async fn the_follow_up_keeps_the_seed_and_the_weights_path() {
     let s = submits(&r);
     let (Seen::Submit { flags: f0, seed: s0, top_p_milli: p0, .. }, Seen::Submit { flags: f1, seed: s1, top_p_milli: p1, .. }) = (&s[0], &s[1]) else { unreachable!() };
     assert!(f0 & FLAG_ABLIT != 0 && f1 & FLAG_ABLIT != 0 && f1 & FLAG_SEED != 0, "{s:?}");
-    assert_eq!((*s0, *p0, *p1), (7, 900, 1000), "{s:?}");
+    assert_eq!((*s0, *p0, *p1), (7, 950, 1000), "{s:?}");
     assert_ne!(s1, s0, "a derived seed: {s:?}");
     let Seen::Submit { seed: s3, .. } = &s[3] else { unreachable!() };
     assert_eq!(s3, s1, "derived the same way every time: {s:?}");

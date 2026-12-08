@@ -9,10 +9,11 @@
 //! finds the same cached prefix whichever route it comes by.
 //!
 //! What this file adds, and nothing else: the served name and its ablit alias; the server's sampling defaults where a
-//! request names none (recipe would apply the official API's top_p rule); recipe's image token spelled as this checkpoint's
-//! placeholder (recipe's own special-token mapping); the rendered prompt kept with recipe's special ranges, so a control token's
-//! spelling in a client's text stays text (`TokenizerEncoder::encode_ids`'s contract); recipe's image sources as the media
-//! worker's records; the reply's text, its token counts and the engine's usage handed to recipe; each protocol's errors.
+//! request names none, with DeepSeek's sampling rules for the mode (recipe's) applied to them as to a request's; recipe's image
+//! token spelled as this checkpoint's placeholder (recipe's own special-token mapping); the rendered prompt kept with recipe's
+//! special ranges, so a control token's spelling in a client's text stays text (`TokenizerEncoder::encode_ids`'s contract);
+//! recipe's image sources as the media worker's records; the reply's text, its token counts and the engine's usage handed to
+//! recipe; each protocol's errors.
 
 use super::*;
 use deepseek_recipe::anthropic::MessagesRequest;
@@ -120,25 +121,11 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
     let (model, ablit) = resolve_model(cfg, r.get("model"));
     let key_label = key_label(r.get("user").or_else(|| r.get("metadata").and_then(|m| m.get("user_id"))));
     let fnum = |k: &str| r.get(k).filter(|v| !v.is_null()).map(|v| num_f64(v).ok_or(format!("{k} must be a number"))).transpose();
-    let mut temperature = fnum("temperature").map_err(bad)?.map_or(cfg.default_temperature, |t| t as f32);
+    let asked_temperature = fnum("temperature").map_err(bad)?;
     let asked_top_p = fnum("top_p").map_err(bad)?;
-    let mut top_p = asked_top_p.map_or(cfg.default_top_p, |t| t as f32);
-    if !(0.0..=100.0).contains(&temperature) || !(0.0..=1.0).contains(&top_p) {
-        return Err(bad("temperature must be >= 0 and top_p in [0, 1]".into()));
-    }
     // OpenAI's Responses API: `include` names the output text's log-probabilities
     let include_logprobs = r.get("include").and_then(Value::as_array).is_some_and(|i| i.iter().any(|v| v.as_str() == Some("message.output_text.logprobs")));
     let dump = if cfg.dump_dir.is_some() { req.clone() } else { Value::Null };
-    // top_p 0 (or one too small for the sampler's f32), the request's or the server's default, is greedy. OpenAI's chat and
-    // Responses APIs allow 0 (top_p minimum 0); DeepSeek's range starts above it, so recipe does not see a client's 0 there. Anthropic's
-    // reference lists no top_p: /v1/messages keeps recipe's range. The client's temperature stays for recipe's checks.
-    let greedy = top_p == 0.0;
-    if greedy && matches!(api, Api::Chat | Api::Responses) {
-        req.as_object_mut().unwrap().remove("top_p");
-    }
-    if greedy {
-        (temperature, top_p) = (0.0, 1.0);
-    }
     req.as_object_mut().unwrap().insert("model".into(), json!(model));
     let typed: T = serde_json::from_value(req).map_err(|e| bad(format!("invalid request body: {e}")))?;
     let cr = typed.convert(options(cfg)).map_err(|e: ConversionError| {
@@ -146,14 +133,17 @@ fn convert<T: ProtocolRequest + DeserializeOwned>(
         let r = e.into_error_response();
         ApiError(status, r.error.r#type, r.error.message)
     })?;
-    let mut cr = cr;
     if api == Api::Chat && lone_reasoning_prefix(&cr) {
         return Err(bad("a prefix that continues a reasoning needs a message before it: the template renders no reasoning for the first message".into()));
     }
-    // the Responses object echoes the top_p the client asked for (OpenAI's Response.top_p), not recipe's default for a missing one
-    if let (true, Some(e)) = (asked_top_p.is_some() && greedy && api == Api::Responses, cr.response_options.responses_echo.as_mut()) {
-        e.top_p = 0.0;
-    }
+    // The sampling the engine runs is DeepSeek's for this model, as recipe resolves it (recipe has already refused a temperature
+    // outside [0, 2] and a top_p outside (0, 1], DeepSeek's documented ranges, with its 400s): with thinking on the temperature is
+    // 1.0 whatever the request names, and top_p is raised to 0.95 at least; with thinking off top_p is 1.0 and the temperature the
+    // request's (0 is greedy). A value the mode ignores is accepted, not refused, as DeepSeek's API accepts it. Where the request
+    // names none, the server's defaults go in first. The Responses object echoes what the request named (recipe's echo).
+    let (thinking, tools) = (cr.conversation.thinking_mode, cr.parsing_options.parse_tool_calls);
+    let temperature = if thinking { cr.inference_options.temperature.unwrap_or(1.0) } else { asked_temperature.map_or(cfg.default_temperature, |t| t as f32) };
+    let top_p = cr.model_version.resolve_top_p(Some(asked_top_p.map_or(cfg.default_top_p, |p| p as f32)), thinking, tools);
     // log-probabilities (recipe has checked the ranges: top_logprobs 0 to 20, on chat only with logprobs true). Chat: `logprobs`.
     // Responses: `include`, or alternatives asked for; a bare top_logprobs of 0, OpenAI's default, asks for none. Anthropic has none.
     let io = &cr.inference_options;

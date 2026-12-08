@@ -20,7 +20,10 @@ fn usage() -> ! {
       --thinking                thinking on when a request does not say (the default)
       --no-thinking             thinking off when a request does not say (the later
                                 of --thinking and --no-thinking wins); requests can override it
-      --temperature T --top-p P sampling defaults: 1.0 and 0.95
+      --temperature T --top-p P sampling defaults for a request that names none: 1.0 and 1.0 (temperature
+                                0 to 2, top_p above 0 and at most 1). DeepSeek's rules apply to them as to a
+                                request's: with thinking on the temperature is 1.0 and top_p at least 0.95;
+                                with thinking off top_p is 1.0
       --no-loop-guard           do not stop repetition loops
       --loop-repair on|off      when the guard sees a loop in the reasoning, end the reasoning there and let the model answer in
                                 the same reply, and cut looped spans out of earlier turns' reasoning (default on; the dashboard's
@@ -203,6 +206,10 @@ fn serve(args: &[String]) {
         front_mib: parse_opt(args, "--front-mib", dsfront::served::FRONT_MIB),
         front_image_mib: parse_opt(args, "--front-image-mib", dsfront::server::DEFAULT_FRONT_IMAGE_MIB),
     };
+    if let Err(e) = dsfront::served::check_sampling(cfg.default_temperature, cfg.default_top_p) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     // the one memory cap bounds the table too, unless the table's own bound is given
     if cfg.front_table_mib == 0 {
         cfg.front_table_mib = dsfront::server::table_mib_from_front(cfg.front_mib, cfg.front_image_mib);
@@ -694,7 +701,7 @@ mod tests {
         assert_eq!(opt(&a, "--model-name").unwrap_or_else(|| served::MODEL_NAME.into()), "deepseek-v4.1-flash-1017");
         assert_eq!(parse_opt(&a, "--max-tokens", served::MAX_TOKENS), 1_048_576u32);
         assert_eq!(parse_opt(&a, "--temperature", served::TEMPERATURE), 1.0f32);
-        assert_eq!(parse_opt(&a, "--top-p", served::TOP_P), 0.95f32);
+        assert_eq!(parse_opt(&a, "--top-p", served::TOP_P), 1.0f32);
         assert_eq!(parse_opt(&a, "--front-mib", served::FRONT_MIB), 840usize);
         assert!(served::default_thinking(&a));
         let b = args("dsfront serve --max-tokens 32768 --no-thinking");

@@ -357,7 +357,8 @@ their second batch of weights while the exchange is still running.
 
 **The certified head for sampled requests.** pico-dgx-ds4's certified LM head (it reads a coarse copy of the head and computes the exact
 one only where the winner is in doubt) also serves requests sampled at temperature up to 1 with no top-k, top-p or log
-probabilities. With the served default of top_p 0.95, requests use it only when they set top_p to 1.
+probabilities. With the served default top_p of 1.0 (and top_p 1.0 whenever thinking is off), a request uses it unless it sets a
+top_p below 1 with thinking on.
 - Measured: a decode step at one user 0.7 % shorter; checked against the full head on 43,041 rows, 0 differences.
 
 **Wide steps: the shared expert beside the router, a lighter all-reduce, the head on rows normalised once.** Three switches for
@@ -734,6 +735,22 @@ reply's text; the session table, prefix reuse, the engine, stop strings, the loo
 - Test: `server_recipe_test` (9: whole and streamed replies, tool use and results, Responses, a conversation rendered alike by
   `/v1/messages` and `/v1/chat/completions`, `x-api-key`, `count_tokens`, errors and images in each protocol's shape).
 
+**Sampling follows DeepSeek's rules for this model.** On `/v1/chat/completions`, `/v1/messages` and `/v1/responses` the engine samples
+as DeepSeek documents for deepseek-flash ([thinking mode](https://api-docs.deepseek.com/guides/thinking_mode)) and as deepseek-recipe
+resolves it (`src/protocol/validation.rs`, `ModelVersion::resolve_top_p`): with thinking on, temperature 1.0 whatever the request
+names and top_p at least 0.95; with thinking off, top_p 1.0 and the request's temperature (0 is greedy). Ignored values are accepted,
+as DeepSeek's API accepts them; a temperature outside 0 to 2 or a top_p outside (0, 1] is a 400, so top_p 0 is no longer greedy
+sampling. The model's thinking mode is evaluated at temperature 1.0 and these top_p ranges; a low temperature makes its reasoning
+more repetitive and more likely to loop. [README, The front-end](README.md#the-front-end)
+- Settings: `--temperature` and `--top-p` are the defaults for a request that names none, now checked at start against the same
+  ranges. The `--top-p` default is now 1.0 (it was 0.95), DeepSeek's documented default for deepseek-flash in thinking mode
+  ([API reference](https://api-docs.deepseek.com/api/create-chat-completion): "In thinking mode, the default is 1.0"); a top_p a
+  request sends below 0.95 is still raised to 0.95.
+- Test: `server_recipe_test` (`thinking_samples_at_temperature_one_on_every_route`, `thinking_raises_top_p_to_its_floor_on_every_route`,
+  `without_thinking_top_p_is_one_and_the_temperature_is_the_requests`, `top_p_zero_is_refused_on_every_route`,
+  `a_temperature_outside_deepseeks_range_is_refused`: each on all three routes, the engine's values from the mock's record);
+  `served::sampling_defaults_in_deepseeks_ranges`.
+
 **Runtime abliteration as a second model name.** The engine serves `NAME-ablit` beside `NAME` from the same weights: the published
 abliteration edit (by mrfakename, for this checkpoint) is applied at run time, only to the requests that ask for that name, and both
 names run in one batch. The file is in this repository: `ds41f-4xgx10-switchless/tools/ablit/ablit.bin`.
@@ -744,7 +761,7 @@ names run in one batch. The file is in this repository: `ds41f-4xgx10-switchless
 **The served settings are the defaults.** A `--mode serve` start of the engine with no settings, and a `dsfront serve` with only
 its machine's values, run the configuration the measurements are of: the engine's window, lines, memory, SSD tier, drafters, copy,
 wide-step, exact-shared-step, ring and prefill switches and the split cache (`engine/server/served.h`), and the front-end's encoding 1017, served
-name, thinking on at effort 75, temperature 1.0, top_p 0.95, an output cap of 1,048,576 tokens and a memory cap of 840 MiB.
+name, thinking on at effort 75, temperature 1.0, top_p 1.0, an output cap of 1,048,576 tokens and a memory cap of 840 MiB.
 `deploy/pico.env.example` keeps only the files and addresses of one machine. A named setting wins over its default, and each
 switch turns off with its off value (`DSGB10_X=0`, `--no-draft-head4`, `--no-draft-markov8`, `--no-thinking`).
 - Settings: none new; `--no-draft-head4` and `--no-draft-markov8` are the off forms of the two drafter flags.

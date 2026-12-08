@@ -1987,7 +1987,7 @@ pub(crate) mod tests {
             max_tokens_cap: 32768,
             default_thinking: false,
             default_temperature: 1.0,
-            default_top_p: 0.95,
+            default_top_p: 1.0,
             loop_guard: None,
             loop_repair: false,
             loop_repair_file: None,

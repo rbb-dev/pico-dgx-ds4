@@ -1515,8 +1515,7 @@ async fn chat_limits_as_the_chat_route_read_them() {
     }
 }
 
-/// Sampling fields as the chat route took them: top_p 0 is greedy (OpenAI allows 0), a negative seed is an int64's bits, top_k must
-/// be a number.
+/// Sampling fields as the chat route took them: a negative seed is an int64's bits, top_k must be a number.
 #[tokio::test]
 async fn chat_sampling_fields_as_before() {
     let r = rig("chatsampling", None, false).await;
@@ -1527,7 +1526,7 @@ async fn chat_sampling_fields_as_before() {
         }
         b
     };
-    for ok in [json!({"top_p": 0}), json!({"seed": -1}), json!({"top_k": 40}), json!({"top_k": null})] {
+    for ok in [json!({"seed": -1}), json!({"top_k": 40}), json!({"top_k": null})] {
         let (status, text) = post(r.addr, "/v1/chat/completions", &ask(ok.clone()), &[]).await;
         assert_eq!(status, 200, "{ok}: {text}");
     }
@@ -1701,34 +1700,19 @@ async fn chat_a_forced_call_is_markup_from_its_first_id() {
     assert_eq!(c["message"]["tool_calls"][0]["function"]["arguments"].as_str(), Some("{\"path\": \"a STOP b\"}"), "{w}");
 }
 
-/// top_p 0 is greedy on the OpenAI protocols, chat and Responses (both allow 0), the client's temperature still checked; /v1/messages
-/// keeps recipe's (DeepSeek's) range (Anthropic's reference documents no top_p).
+/// A temperature outside DeepSeek's range, 0 to 2, is refused with recipe's 400 on every route, thinking on or off: the check comes
+/// before thinking mode sets the temperature (deepseek-recipe validation.rs), so an ignored value must still be a valid one.
 #[tokio::test]
-async fn top_p_zero_is_greedy_on_the_openai_routes() {
-    let r = rig("chattopp", None, false).await;
-    let (status, text) = post(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 20, "top_p": 0, "thinking": {"type": "disabled"},
-        "messages": [{"role": "user", "content": "hello"}]}), &[]).await;
-    assert_eq!(status, 400, "{text}");
-    let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "top_p": 0, "thinking": {"type": "disabled"},
-        "messages": [{"role": "user", "content": "hello"}]}), &[]).await;
-    assert_eq!(status, 200, "{text}");
-    // OpenAI's Responses API allows 0 as its chat API does
-    let (status, text) = post(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 20, "top_p": 0, "input": "hello"}), &[]).await;
-    assert_eq!(status, 200, "{text}");
-    // both sampled greedy: temperature 0, top_p 1, as the engine was sent them
-    let sent: Vec<(u32, u32)> = r.seen.lock().unwrap().iter()
-        .filter_map(|s| if let crate::mock::Seen::Submit { temperature_milli, top_p_milli, .. } = s { Some((*temperature_milli, *top_p_milli)) } else { None }).collect();
-    assert_eq!(sent, vec![(0, 1000), (0, 1000)], "{sent:?}");
-}
-
-/// top_p 0 leaves the client's temperature to its checks (OpenAI: 0 to 2): greedy is the sampler's, not a rewrite of the request.
-#[tokio::test]
-async fn chat_top_p_zero_keeps_the_temperature_check() {
-    let r = rig("chattemp", None, false).await;
-    let (status, text) = post(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "top_p": 0, "temperature": 3, "thinking": {"type": "disabled"},
-        "messages": [{"role": "user", "content": "hello"}]}), &[]).await;
-    assert_eq!(status, 400, "{text}");
-    assert!(text.contains("temperature"), "{text}");
+async fn a_temperature_outside_deepseeks_range_is_refused() {
+    for route in SAMPLING_ROUTES {
+        let r = rig(&format!("temp3-{route}"), None, false).await;
+        for thinking in [false, true] {
+            let (path, b) = sampling_ask(route, thinking, &json!({"temperature": 3}));
+            let (status, text) = post(r.addr, path, &b, &[]).await;
+            assert_eq!(status, 400, "{route} thinking {thinking}: {text}");
+            assert!(text.contains("the valid range of temperature is [0, 2]"), "{route}: {text}");
+        }
+    }
 }
 
 /// A history `reasoning` that is not a string is not taken as reasoning_content (the chat route used only a string).
@@ -1753,44 +1737,6 @@ async fn chat_the_dump_is_the_body_as_received() {
         .max().unwrap();
     let v: Value = serde_json::from_str(&std::fs::read_to_string(last).unwrap()).unwrap();
     assert_eq!((v["request"]["seed"].as_i64(), v["request"]["top_k"].as_i64()), (Some(-1), Some(5)), "{}", v["request"]);
-}
-
-/// /v1/responses with top_p 0, as OpenAI's Responses API takes it: the Response object echoes the 0 the client asked for, a key
-/// spelled with a JSON escape is the same key, the stream is served too, the client's temperature is still checked, and the dump
-/// keeps the request as sent.
-#[tokio::test]
-async fn responses_top_p_zero_as_openai_takes_it() {
-    let r = rig("respzero", None, true).await;
-    let v = whole(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 20, "top_p": 0, "input": "hello"})).await;
-    assert_eq!(v["top_p"].as_f64(), Some(0.0), "{v}");
-    let (status, text) = post(r.addr, "/v1/responses", &serde_json::from_str::<Value>(r#"{"model": "m", "max_output_tokens": 20, "top_p": 0, "input": "hello"}"#).unwrap(), &[]).await;
-    assert_eq!(status, 200, "{text}");
-    let (status, text) = post(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 400, "top_p": 0, "stream": true, "input": "hello"}), &[]).await;
-    assert_eq!(status, 200, "{text}");
-    assert!(text.contains("response.completed"), "{text}");
-    let (status, text) = post(r.addr, "/v1/responses", &json!({"model": "m", "max_output_tokens": 20, "top_p": 0, "temperature": 3, "input": "hello"}), &[]).await;
-    assert_eq!(status, 400, "{text}");
-    let dir = r.dumps.clone().unwrap();
-    let first = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
-        .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit())))
-        .min().unwrap();
-    let d: Value = serde_json::from_str(&std::fs::read_to_string(first).unwrap()).unwrap();
-    assert_eq!(d["request"]["top_p"].as_i64(), Some(0), "{}", d["request"]);
-}
-
-/// A server started with --top-p 0 samples greedy (temperature 0, top_p 1) on every route when the request names neither, and a
-/// top_p too small for the sampler's f32 is greedy as 0 is.
-#[tokio::test]
-async fn a_zero_top_p_default_and_a_tiny_top_p_are_greedy() {
-    let r = rig_with("defzero", None, false, |c| c.default_top_p = 0.0).await;
-    whole(r.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
-    whole(r.addr, "/v1/messages", &json!({"model": "m", "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
-    let r2 = rig("tinytopp", None, false).await;
-    whole(r2.addr, "/v1/chat/completions", &json!({"model": "m", "max_tokens": 20, "top_p": 1e-50, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
-    let sent = |r: &Rig| -> Vec<(u32, u32)> { r.seen.lock().unwrap().iter()
-        .filter_map(|s| if let crate::mock::Seen::Submit { temperature_milli, top_p_milli, .. } = s { Some((*temperature_milli, *top_p_milli)) } else { None }).collect() };
-    assert_eq!(sent(&r), vec![(0, 1000), (0, 1000)]);
-    assert_eq!(sent(&r2), vec![(0, 1000)]);
 }
 
 /// A reply the loop guard ends: the reply's text is exactly the ids the engine ran (its count), for loop texts with multi-byte
@@ -1910,7 +1856,8 @@ fn an_id_ending_inside_a_character_waits_for_the_one_that_completes_it() {
 }
 
 /// The values the client sent reach the engine's sampler as the client meant them: a negative seed as its int64 bits
-/// (OpenAI's seed is an int64), the temperature and top_p as given (mock's SUBMIT record, in thousandths).
+/// (OpenAI's seed is an int64), the temperature as given; top_p is 1.0 with thinking off, DeepSeek's rule for this model (mock's
+/// SUBMIT record, in thousandths).
 #[tokio::test]
 async fn chat_sampling_values_reach_the_engine() {
     let r = rig("chatsampled", None, false).await;
@@ -1918,7 +1865,7 @@ async fn chat_sampling_values_reach_the_engine() {
         "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]})).await;
     let sent: Vec<(u64, u32, u32)> = r.seen.lock().unwrap().iter()
         .filter_map(|s| if let crate::mock::Seen::Submit { seed, temperature_milli, top_p_milli, .. } = s { Some((*seed, *temperature_milli, *top_p_milli)) } else { None }).collect();
-    assert_eq!(sent, vec![(u64::MAX, 700, 900)], "{sent:?}");
+    assert_eq!(sent, vec![(u64::MAX, 700, 1000)], "{sent:?}");
 }
 
 /// A loop the guard ends in the answer reports the protocol's own "the reply ended here" on every route: chat stop, Anthropic
@@ -2579,4 +2526,93 @@ async fn the_dump_of_a_prefix_request_says_which_text_its_ids_are() {
     let c1 = w1["usage"]["completion_tokens"].as_u64().unwrap() as usize;
     assert_eq!(n, ids_of(&d[0]).len() + c1 - 1, "the prefix is the engine's history: {}", d[1]);
     assert!(p2.text[..b2].starts_with(&p1.text) && p2.text[b2..].starts_with("<｜end▁of▁sentence｜>"), "{:?} | {:?}", &p2.text[..b2], &p2.text[b2..]);
+}
+
+/// One request on `route` (chat, messages or responses) with thinking on or off and the sampling fields of `extra`, in each
+/// protocol's own spelling of the thinking switch.
+fn sampling_ask(route: &str, thinking: bool, extra: &Value) -> (&'static str, Value) {
+    let (path, mut b) = match route {
+        "chat" => ("/v1/chat/completions", json!({"model": "m", "max_tokens": 20, "thinking": {"type": if thinking { "enabled" } else { "disabled" }},
+            "messages": [{"role": "user", "content": "hello"}]})),
+        "messages" => ("/v1/messages", json!({"model": "m", "max_tokens": 2000,
+            "thinking": if thinking { json!({"type": "enabled", "budget_tokens": 1024}) } else { json!({"type": "disabled"}) },
+            "messages": [{"role": "user", "content": "hello"}]})),
+        _ => ("/v1/responses", json!({"model": "m", "max_output_tokens": 20, "reasoning": {"effort": if thinking { "high" } else { "none" }}, "input": "hello"})),
+    };
+    for (k, v) in extra.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    (path, b)
+}
+
+/// The engine's (temperature, top_p) of every request the mock was sent, in thousandths.
+fn sampled(r: &Rig) -> Vec<(u32, u32)> {
+    r.seen.lock().unwrap().iter()
+        .filter_map(|s| if let crate::mock::Seen::Submit { temperature_milli, top_p_milli, .. } = s { Some((*temperature_milli, *top_p_milli)) } else { None })
+        .collect()
+}
+
+const SAMPLING_ROUTES: [&str; 3] = ["chat", "messages", "responses"];
+
+/// DeepSeek's thinking mode takes no temperature (api-docs.deepseek.com/guides/thinking_mode: "setting these parameters will not
+/// trigger an error but will also have no effect"; deepseek-recipe validation.rs: "The temperature is 1.0 in thinking mode"): a
+/// request with thinking on samples at 1.0 whatever temperature it names, on every route, and is not refused.
+#[tokio::test]
+async fn thinking_samples_at_temperature_one_on_every_route() {
+    for route in SAMPLING_ROUTES {
+        let r = rig(&format!("think-t-{route}"), None, false).await;
+        let (path, b) = sampling_ask(route, true, &json!({"temperature": 0.3}));
+        whole(r.addr, path, &b).await;
+        assert_eq!(sampled(&r), vec![(1000, 1000)], "{route}: top_p the server's default, DeepSeek's 1.0");
+    }
+}
+
+/// deepseek-flash's top_p in thinking mode: "the effective range is 0.95 – 1.0; values below 0.95 are treated as 0.95" (the
+/// thinking-mode guide; deepseek-recipe's `ModelVersion::resolve_top_p`). On every route; the Responses object echoes the
+/// values the request named (OpenAI's Response.temperature / top_p, deepseek-recipe's echo), not the sampled ones.
+#[tokio::test]
+async fn thinking_raises_top_p_to_its_floor_on_every_route() {
+    for route in SAMPLING_ROUTES {
+        let r = rig(&format!("think-p-{route}"), None, false).await;
+        let (path, b) = sampling_ask(route, true, &json!({"top_p": 0.5, "temperature": 0.3}));
+        let v = whole(r.addr, path, &b).await;
+        assert_eq!(sampled(&r), vec![(1000, 950)], "{route}");
+        if route == "responses" {
+            assert_eq!((v["temperature"].as_f64(), v["top_p"].as_f64()), (Some(0.3), Some(0.5)), "{v}");
+        }
+        let (path, b) = sampling_ask(route, true, &json!({"top_p": 0.97}));
+        whole(r.addr, path, &b).await;
+        assert_eq!(sampled(&r)[1], (1000, 970), "{route}: a top_p inside the range is the request's");
+    }
+}
+
+/// deepseek-flash outside thinking mode: top_p "is fixed at 1.0 and your value is ignored", the temperature is the request's (0 is
+/// greedy, the reference sampler's T == 0), and a request that names none gets the server's default temperature.
+#[tokio::test]
+async fn without_thinking_top_p_is_one_and_the_temperature_is_the_requests() {
+    for route in SAMPLING_ROUTES {
+        let r = rig_with(&format!("nothink-{route}"), None, false, |c| c.default_temperature = 0.6).await;
+        for extra in [json!({"top_p": 0.5, "temperature": 0.3}), json!({"temperature": 0}), json!({})] {
+            let (path, b) = sampling_ask(route, false, &extra);
+            whole(r.addr, path, &b).await;
+        }
+        assert_eq!(sampled(&r), vec![(300, 1000), (0, 1000), (600, 1000)], "{route}");
+    }
+}
+
+/// top_p 0 is outside DeepSeek's range, "> 0 and <= 1" (api-docs.deepseek.com/api/create-chat-completion; deepseek-recipe
+/// validation.rs "the valid range of top_p is (0, 1.0]"): refused with that 400 on every route, thinking on or off, never a
+/// switch to greedy sampling (temperature 0 is that switch); nothing reaches the engine.
+#[tokio::test]
+async fn top_p_zero_is_refused_on_every_route() {
+    for route in SAMPLING_ROUTES {
+        let r = rig(&format!("topp0-{route}"), None, false).await;
+        for thinking in [false, true] {
+            let (path, b) = sampling_ask(route, thinking, &json!({"top_p": 0}));
+            let (status, text) = post(r.addr, path, &b, &[]).await;
+            assert_eq!(status, 400, "{route} thinking {thinking}: {text}");
+            assert!(text.contains("Invalid top_p value, the valid range of top_p is (0, 1.0]"), "{route}: {text}");
+        }
+        assert!(sampled(&r).is_empty(), "{route}");
+    }
 }
