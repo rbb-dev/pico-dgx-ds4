@@ -3,6 +3,7 @@
 #include "comm/host_gather.h"
 #include "comm/qp_retry.h"
 #include "comm/ring.h"
+#include "comm/flag_word.h"
 #include "comm/ring_repair.h"
 
 #include <arpa/inet.h>
@@ -1030,14 +1031,12 @@ struct Chain {
     n++;
   }
   void set_flag(const Link& l, int slot, uint64_t seq, uint32_t nbytes, uint32_t op, uint64_t remote_off) {
-    flag[slot].seq = seq;
-    flag[slot].nbytes = nbytes;
-    flag[slot].op = op;
+    flagword::stamp(flag[slot], seq, nbytes, op);  // and the check word: the relay reader's (flag_word.h)
     ibv_send_wr& w = wr[n];
     ibv_sge& s = sg[n];
     w = ibv_send_wr{};
     s.addr = (uint64_t)&flag[slot];
-    s.length = 16;
+    s.length = flagword::kSendBytes;
     s.lkey = 0;
     w.opcode = IBV_WR_RDMA_WRITE;
     w.sg_list = &s;
@@ -1048,19 +1047,17 @@ struct Chain {
     n++;
   }
   // Two flags that are neighbours in the region (remote_off is the first), in one inline write of the first
-  // flag's line and the second's {seq, nbytes, op}.
+  // flag's line and the second's {seq, nbytes, op} and check word (flag_word.h).
   void set_flag_pair(const Link& l, uint64_t seq, uint32_t nbytes, uint32_t op, uint64_t remote_off) {
     for (int k = 0; k < 2; k++) {
       memset(&flag[k], 0, sizeof(Flag));
-      flag[k].seq = seq;
-      flag[k].nbytes = nbytes;
-      flag[k].op = op;
+      flagword::stamp(flag[k], seq, nbytes, op);
     }
     ibv_send_wr& w = wr[n];
     ibv_sge& s = sg[n];
     w = ibv_send_wr{};
     s.addr = (uint64_t)&flag[0];
-    s.length = sizeof(Flag) + 16;
+    s.length = sizeof(Flag) + flagword::kSendBytes;
     s.lkey = 0;
     w.opcode = IBV_WR_RDMA_WRITE;
     w.sg_list = &s;
@@ -1324,7 +1321,7 @@ void Ring::Impl::proxy_loop() {
     }
     if (!direct) {
       Flag* f = flag(next_relay_prev % kSlots, kFromNextA);
-      if (load_acquire(&f->seq) == next_relay_prev) {
+      if (flagword::arrived(f, next_relay_prev)) {  // seq and the check word: nbytes and op are this post's
         if (done_relay_next + 1 >= next_relay_prev) {
           io_fence();
           post_relay(true, next_relay_prev, load_relaxed(&f->nbytes), load_relaxed(&f->op));
@@ -1339,7 +1336,7 @@ void Ring::Impl::proxy_loop() {
     }
     if (!direct) {
       Flag* f = flag(next_relay_next % kSlots, kFromPrevA);
-      if (load_acquire(&f->seq) == next_relay_next) {
+      if (flagword::arrived(f, next_relay_next)) {  // seq and the check word: nbytes and op are this post's
         if (done_relay_prev + 1 >= next_relay_next) {
           io_fence();
           post_relay(false, next_relay_next, load_relaxed(&f->nbytes), load_relaxed(&f->op));

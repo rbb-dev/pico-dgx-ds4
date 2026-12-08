@@ -16,6 +16,9 @@ target_link_libraries(ring_test PRIVATE dsgb10_comm_test)
 # built with -DPICO_OLD_RULES ties go the other way and it fails
 add_executable(argmax_row_test tests/argmax_row_test.cpp)
 target_include_directories(argmax_row_test PRIVATE ${CMAKE_SOURCE_DIR})
+# a relay proxy never takes a flag's new seq with the slot's old size and op (flag_word.h; host only)
+add_executable(flag_order_test tests/flag_order_test.cpp)
+target_include_directories(flag_order_test PRIVATE ${CMAKE_SOURCE_DIR})
 
 # comm/host_gather.h on four threads over socket pairs (host only): the framing of the host all-gather (call id and size on every hop)
 add_executable(host_gather_test tests/host_gather_test.cpp)
