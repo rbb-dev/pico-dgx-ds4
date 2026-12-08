@@ -99,6 +99,19 @@ int main() {
     check(lendpace::setting_now(true, true, false), "and from the idle branch with nothing running");
     check(!lendpace::setting_now(false, false, true) && !lendpace::setting_now(false, true, false), "nothing when the setting is in force");
   }
+  {
+    // the disk tier's size from the dashboard waits for a moment with no request in flight; the last size asked for is the one it ends at
+    const uint64_t gib128 = 128ull << 30;
+    int64_t p = lendpace::ssd_pending_after(256, gib128, 0);
+    check(p == 256, "a size other than the one in force waits");
+    check(lendpace::ssd_pending_after(384, gib128, p) == 384, "a second size replaces the one waiting");
+    check(lendpace::ssd_pending_after(128, gib128, p) == 0,
+          "red: the size in force asked for while another waits takes that one back (the old rule kept 256 waiting: the tier went to 256)");
+    check(lendpace::ssd_pending_after(-1, gib128, p) == p && lendpace::ssd_pending_after(0, gib128, p) == p && lendpace::ssd_pending_after(131072, gib128, p) == p,
+          "a field not sent or out of range keeps what waits");
+    check(lendpace::ssd_pending_after(256, 0, 0) == 0, "no disk tier: nothing waits");
+    check(lendpace::ssd_pending_after(128, gib128, 0) == 0, "the size in force with nothing waiting: nothing waits");
+  }
   {  // h6: a grow with no room pauses nothing and holds no queue; a busy answer backs off 1, 2, 4 ... 60 s
     // the server's tenants in queue order: the Engram cache's grow (no room), the prefill loan's give-back, a window's
     lendpace::Want w[3];

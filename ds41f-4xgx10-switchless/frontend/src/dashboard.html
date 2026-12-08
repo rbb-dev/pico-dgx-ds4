@@ -1354,11 +1354,18 @@ function settingsBox() {
     const check = opts === 'check';
     const sel = h(check ? 'input' : 'select', { type: check ? 'checkbox' : null, 'aria-label': label, disabled: true, onchange: async () => {
       const v = check ? sel.checked : key === 'on' ? sel.value === 'true' : Number(sel.value);
-      sel.disabled = true;
-      const r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [key]: v }) });
-      sel.disabled = false;
+      // held while it is sent: a status in between neither enables it (a second change could overtake this one) nor puts the old value back
+      sel.disabled = true, sel.dataset.sending = '1';
+      let r = NO_ANSWER;
+      try {
+        r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [key]: v }) });
+      } catch (e) {
+        // no answer (the network, the server gone): not set; the next status shows what the engine runs
+      } finally {
+        sel.disabled = false, delete sel.dataset.sending;
+      }
       note.classList.toggle('bad', !r.ok);
-      setText(note, r.ok ? label.toLowerCase() + ' set; the engine shows it within a second' : ((r.body && r.body.error && r.body.error.message) || 'not set: HTTP ' + r.status));
+      setText(note, r.ok ? label.toLowerCase() + (key === 'ssd_gib' ? ' set; the engine applies it when no request is in flight and shows it then' : ' set; the engine shows it within a second') : notSet(r));
     } }, check ? [] : opts.map(([v, text]) => h('option', { value: String(v), text })));
     sels[key] = sel;
     return h('label', { class: check ? 'field check' : 'field', title: tip }, h('span', { class: 'k', text: label }), sel);
@@ -1367,6 +1374,7 @@ function settingsBox() {
   function update(st) {
     const il = st && st.interleave;
     for (const [key, sel] of Object.entries(sels)) {
+      if (sel.dataset.sending) continue;
       sel.disabled = !il;
       if (!il || document.activeElement === sel) continue;
       if (sel.type === 'checkbox') { sel.checked = il[key] === true; continue; }
@@ -1406,12 +1414,18 @@ function fansBox() {
   // one change at a time, one key a request: the profile or the GPU clock limit
   const apply = async (sel, body, what) => {
     sel.disabled = true;
-    const r = await api('fans', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    sel.disabled = false;
+    let r = NO_ANSWER;
+    try {
+      r = await api('fans', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    } catch (e) {
+      // no answer: not set
+    } finally {
+      sel.disabled = false;
+    }
     note.classList.toggle('bad', !r.ok);
     note.classList.remove('warn');
     const failed = r.ok && r.body && r.body.nodes ? r.body.nodes.filter((n) => !n.ok) : [];
-    setText(note, !r.ok ? ((r.body && r.body.error && r.body.error.message) || 'not set: HTTP ' + r.status)
+    setText(note, !r.ok ? notSet(r)
       : failed.length ? `set on ${r.body.nodes.length - failed.length} of ${r.body.nodes.length} Sparks; Spark ${failed.map((n) => n.rank + 1).join(', ')} did not take it (${failed[0].error || 'no answer'}); choose it again when it is back`
       : what + ' set on all four; each Spark shows it within a few seconds');
     if (r.ok) { const f = await api('fans'); fansRead(f); }
@@ -1629,6 +1643,11 @@ const fansForHealth = () => (!fansOld() ? S.fans : { ...S.fans, nodes: S.fans.no
 const fansOld = () => !!S.fans && (S.fansFailed || Date.now() - S.fansAt > FANS_OLD_MS);
 const S = { tick: 0, fans: null, fansAt: 0, fansFailed: false, fansReading: false, fansDue: false, status: null, statusAt: 0, fails: 0, chartsDrawn: false };
 let refs = {};
+// What a change sent with api() reads when fetch itself failed (no answer at all), and the line a change not set shows
+const NO_ANSWER = { ok: false, status: 0, body: null };
+const notSet = (r) => (r.body && r.body.error && r.body.error.message) || (r.status ? 'not set: HTTP ' + r.status : 'not set: no answer from the server');
+// A request to the front's dashboard API. A fetch that gets no answer (the network, the server gone) rejects: a caller that holds a
+// control while it waits releases it in a finally.
 async function api(name, query, init) {
   const headers = Object.assign({}, (init && init.headers) || {}, KEY ? { Authorization: 'Bearer ' + KEY } : {});
   const res = await fetch(base + name + (query ? '?' + query : ''), { cache: 'no-store', ...init, headers });
@@ -1659,19 +1678,26 @@ function headSwitch(key, label, tip, note, notes) {
   reserve(word, ['off', 'on', '-']);
   reserve(t.q, notes.concat(['Not reported']));
   box.addEventListener('change', async () => {
-    box.disabled = true;
-    const r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [key]: box.checked }) });
-    box.disabled = false;
+    box.disabled = true, box.dataset.sending = '1';  // held while it is sent, as the settings box's fields
+    let r = NO_ANSWER;
+    try {
+      r = await api('settings', null, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [key]: box.checked }) });
+    } catch (e) {
+      // no answer: not set; the next status puts back what the engine runs
+    } finally {
+      box.disabled = false, delete box.dataset.sending;
+    }
     if (!r.ok) {
-      setText(t.q, (r.body && r.body.error && r.body.error.message) || 'not set: HTTP ' + r.status);
+      setText(t.q, notSet(r));
       setTip(t.q, t.q.textContent);
       t.q.classList.add('warn');
     }
   });
   function update(il, st) {
-    box.disabled = !il;
+    const sending = !!box.dataset.sending;
+    if (!sending) box.disabled = !il;
     if (!il) { setText(word, '-'); setText(t.q, 'Not reported'); t.q.classList.remove('warn'); return; }
-    if (document.activeElement !== box) box.checked = il[key] === true;
+    if (!sending && document.activeElement !== box) box.checked = il[key] === true;
     setText(word, il[key] === true ? 'on' : 'off');
     const [text, warn] = note(il, st || {});
     setText(t.q, text);

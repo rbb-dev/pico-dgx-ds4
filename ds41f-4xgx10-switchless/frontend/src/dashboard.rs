@@ -1516,6 +1516,29 @@ mod settings_tests {
     }
 
     #[test]
+    fn a_setting_being_sent_is_held_until_its_answer() {
+        // a status arriving while a change is sent neither enables the control (a second change of it could reach the engine first, and
+        // the first would win) nor puts the engine's old value back in it; the SSD size says when the engine applies it
+        let page = include_str!("dashboard.html");
+        let has = |t: &str| assert!(page.contains(t), "the page lacks: {t}");
+        has("sel.disabled = true, sel.dataset.sending = '1';");
+        has("sel.disabled = false, delete sel.dataset.sending;");
+        has("      if (sel.dataset.sending) continue;\n      sel.disabled = !il;");
+        has("box.disabled = true, box.dataset.sending = '1';");
+        has("box.disabled = false, delete box.dataset.sending;");
+        has("if (!sending) box.disabled = !il;");
+        has("if (!sending && document.activeElement !== box) box.checked = il[key] === true;");
+        has("key === 'ssd_gib' ? ' set; the engine applies it when no request is in flight and shows it then'");
+        // a change that gets no answer at all (fetch rejects: the network, the server gone) releases its control too: never left held
+        // and skipped by every status until the page is loaded again
+        has("} finally {\n        sel.disabled = false, delete sel.dataset.sending;\n      }");
+        has("} finally {\n      box.disabled = false, delete box.dataset.sending;\n    }");
+        has("} finally {\n      sel.disabled = false;\n    }");
+        assert_eq!(page.matches("delete sel.dataset.sending").count(), 1, "the settings box releases its field in the finally only");
+        assert_eq!(page.matches("delete box.dataset.sending").count(), 1, "the header switch releases its box in the finally only");
+    }
+
+    #[test]
     fn settings_are_checked_against_the_engine_flags() {
         let c = parse_settings(&json!({"share": 40, "gap_ms": 600}), 1 << 20).unwrap();
         assert_eq!((c.share, c.gap_ms, c.on, c.whole_rows), (40, 600, -1, -1), "only the given fields change");
@@ -1859,6 +1882,33 @@ mod tests {
         let out = std::process::Command::new("node").arg("-e").arg(src).output().ok()?;
         assert!(out.status.success(), "node: {}", String::from_utf8_lossy(&out.stderr));
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn a_switch_whose_change_gets_no_answer_is_released_and_says_so() {
+        // the header switch's change when fetch rejects (no answer: the network, the server gone): the box is enabled again and no
+        // longer marked as being sent, so the next status sets it; its line says the change was not set. DOM stand-ins: an element is a
+        // plain object with the fields the switch touches.
+        let page = include_str!("dashboard.html");
+        let consts: Vec<&str> = page.lines().filter(|l| l.starts_with("const NO_ANSWER") || l.starts_with("const notSet")).collect();
+        let src = format!(
+            "const els = [];\n\
+             function h(tag, attrs) {{ const e = {{ tag, dataset: {{}}, style: {{}}, textContent: '', firstChild: null, disabled: !!(attrs && attrs.disabled), checked: false,\n\
+               classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }}, append() {{}}, handlers: {{}}, addEventListener(t, f) {{ this.handlers[t] = f; }} }}; els.push(e); return e; }}\n\
+             function setText(el, t) {{ el.textContent = t; }}\nfunction setTip() {{}}\nconst document = {{ activeElement: null }};\n\
+             async function api() {{ throw new TypeError('Failed to fetch'); }}\n{}\n{}\n{}\n{}\n\
+             const sw = headSwitch('extend', 'X', 'tip', () => ['', false], []);\n\
+             const box = els.find((e) => e.tag === 'input');\n\
+             sw.update({{ extend: false }});\nbox.checked = true;\n\
+             const seen = () => JSON.stringify({{ disabled: box.disabled, sending: box.dataset.sending || null, line: els[1].textContent }});\n\
+             box.handlers.change().then(() => console.log('resolved ' + seen()), () => console.log('rejected ' + seen()));",
+            consts.join("\n"),
+            page_function("strip"),
+            page_function("reserve"),
+            page_function("headSwitch")
+        );
+        let Some(out) = node(&src) else { eprintln!("no node here: the switch's release is checked where node runs"); return };
+        assert_eq!(out, r#"resolved {"disabled":false,"sending":null,"line":"not set: no answer from the server"}"#);
     }
 
     #[test]

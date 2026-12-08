@@ -2209,10 +2209,11 @@ class Server {
       keep_age_s_ = c.keep_days * 86400.0;
       std::printf("serve: sessions unused for %lld days are dropped\n", (long long)c.keep_days);
     }
-    if (c.ssd_gib >= 1 && c.ssd_gib <= 131071 && m_.state_disk_capacity() &&  // the disk tier's size: when nothing runs
-        (size_t)c.ssd_gib << 30 != m_.state_disk_capacity()) {
-      ssd_pending_ = c.ssd_gib;
-      std::printf("serve: the disk tier goes to %lld GiB when no request is in flight\n", (long long)c.ssd_gib);
+    // the disk tier's size: when nothing runs (resize_idle); the size in force takes back a size still waiting
+    if (const int64_t sp = lendpace::ssd_pending_after(c.ssd_gib, m_.state_disk_capacity(), ssd_pending_); sp != ssd_pending_) {
+      ssd_pending_ = sp;
+      if (sp) std::printf("serve: the disk tier goes to %lld GiB when no request is in flight\n", (long long)sp);
+      else std::printf("serve: the disk tier stays at %lld GiB: the size that waited is not applied\n", (long long)c.ssd_gib);
     }
     if ((c.lossy == 0 || c.lossy == 1) && (c.lossy == 1) != lossy_want_) {  // the expert re-route: between two commands (lossy_apply)
       lossy_want_ = c.lossy == 1;

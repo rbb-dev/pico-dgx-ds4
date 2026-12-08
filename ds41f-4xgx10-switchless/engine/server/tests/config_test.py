@@ -15,6 +15,7 @@ CONFIG, STATS_REQ, STATS = 0x06, 0x05, 0x85
 IL = ['on', 'whole_rows', 'push_rows', 'gap_ms', 'share', 'burst_max_ms', 'reading', 'queued']
 EXTEND = 31  # STATS field index of `extend` (field 32 of 34; docs/protocol.md)
 CTX_LIMIT, RANKS = 32, 33  # the window a request may use now, and the ranks (fields 33 and 34)
+DISK_CAP = 12  # the disk tier's size in bytes (field 13)
 
 
 def config(e, **kw):
@@ -60,6 +61,7 @@ def stats(e):
                 d['extend'] = v[EXTEND]
             if n > RANKS:
                 d['ctx_limit'], d['ranks'] = v[CTX_LIMIT], v[RANKS]
+            d['disk_gib'] = v[DISK_CAP] >> 30
             return d
 
 
@@ -144,6 +146,23 @@ def main():
         print('after gap %d and share %d in one write: %s' % (gap, share, sd))
         both.append((sd.get('gap_ms'), sd.get('share')) == (gap, share))
     res['two CONFIG frames read before the loop takes either: both settings taken, the first not lost (two rounds)'] = all(both)
+    # the SSD size changed and changed back while a request is in flight (the dashboard's list, picked twice): the size waits for a moment
+    # with nothing in flight, and the second pick, the size in force, takes the first back. One GiB more, so a failure only grows the tier;
+    # it is not put back by the test (the engine log says "the disk tier goes to")
+    cap = stats(e).get('disk_gib', 0)
+    if cap:
+        rq = e.submit(S + 40, T[0:2000], max_new=400, keep=False, stop=())
+        time.sleep(1.0)
+        config(e, ssd_gib=cap + 1)
+        time.sleep(1.0)
+        config(e, ssd_gib=cap)
+        wait_done(e, rq[0])
+        time.sleep(1.0)
+        sz = stats(e).get('disk_gib')
+        print('SSD size %d GiB, %d asked then %d while a request ran: %s GiB after it' % (cap, cap + 1, cap, sz))
+        res['the SSD size asked back while another waits: the tier stays at the size asked last'] = sz == cap
+    else:
+        print('no disk tier: the SSD size check is not run')
     config(e, share=40, gap_ms=600, push_rows=131072)
     for name, ok in res.items():
         print('%s: %s' % ('ok  ' if ok else 'FAIL', name))
