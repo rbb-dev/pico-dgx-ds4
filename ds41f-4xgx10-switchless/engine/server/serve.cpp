@@ -264,7 +264,7 @@ class Io {
     std::lock_guard<std::mutex> l(smu_);
     stats_ = std::move(f);
   }
-  // The latest CONFIG frame, once (the main loop applies it)
+  // The CONFIG frames since the main loop last took one, as one (each field as the latest frame that sets it), once
   bool config_pending() {  // a CONFIG frame is waiting for the main loop
     std::lock_guard<std::mutex> l(cmu_);
     return cfg_new_;
@@ -434,6 +434,11 @@ class Io {
       int64_t* f = &x.on;
       for (size_t i = got; i < fe::kConfigFields; ++i) f[i] = -1;  // not sent: kept
       std::lock_guard<std::mutex> l(cmu_);
+      if (cfg_new_) {  // a frame the main loop has not taken yet: what this one keeps (a negative field) is as that one set it
+        const int64_t* w = &cfg_.on;
+        for (size_t i = 0; i < fe::kConfigFields; ++i)
+          if (f[i] < 0) f[i] = w[i];
+      }
       cfg_ = x, cfg_new_ = true;
     } else if (h.type == fe::kStatsReq) {
       std::vector<char> f;
@@ -498,7 +503,7 @@ class Io {
   std::mutex smu_;
   std::vector<char> stats_;  // the latest STATS frame (publish_stats)
   std::mutex cmu_;
-  fe::Config cfg_{};  // the latest CONFIG frame (take_config)
+  fe::Config cfg_{};  // the CONFIG frames not taken yet, merged (take_config)
   bool cfg_new_ = false;
   std::condition_variable wcv_;
   std::deque<std::pair<ConnP, std::vector<char>>> out_;

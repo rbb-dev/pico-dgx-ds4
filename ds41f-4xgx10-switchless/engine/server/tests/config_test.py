@@ -28,6 +28,22 @@ def config_v2(e, **kw):
     e.send(CONFIG, struct.pack('<II', 2, 8) + struct.pack('<8q', *[kw.get(k, -1) for k in order]))
 
 
+def config_frame(**kw):
+    """`config`'s frame as bytes, header and all, for sending several in one write."""
+    order = ['on', 'whole_rows', 'push_rows', 'gap_ms', 'share', 'burst_max_ms', 'ssd_gib', 'keep_days', 'extend']
+    p = struct.pack('<II', 3, 9) + struct.pack('<9q', *[kw.get(k, -1) for k in order])
+    return struct.pack('<IHH', len(p), CONFIG, 0) + p
+
+
+def wait_done(e, rid):
+    """Reads frames until request rid's DONE. Frames of other requests are skipped: decoder_rate returns at its first request's
+    DONE, and its second request's last TOKENS and DONE can come after it."""
+    while True:
+        t, p = e.frame()
+        if t == DONE and struct.unpack('<Q', p[:8])[0] == rid:
+            return
+
+
 def stats(e):
     time.sleep(0.7)  # the engine publishes at most twice a second; a CONFIG makes the next one current
     e.send(STATS_REQ, struct.pack('<II', 0, 0))
@@ -115,6 +131,19 @@ def main():
     r80, w80 = decoder_rate(e, S + 20, T, 80)
     print('decoder during a 200K read: share 20 -> %.1f tok/s (read %.1f s); share 80 -> %.1f tok/s (read %.1f s)' % (r20, w20, r80, w80))
     res['the share takes effect at once (share 80 gives the decoder at least twice share 20)'] = r80 >= 2 * r20 and w80 > w20
+    # two settings changed at almost the same moment (the dashboard's two controls): both frames reach the engine in one write while
+    # it reads a long prompt, so its loop takes neither before the second is read; each frame sets one field and keeps the others
+    # (twice, with other values: one round could pass without the fix if the loop took the first frame before the second was read)
+    both = []
+    for k, (gap, share) in enumerate(((777, 33), (888, 44))):
+        rq = e.submit(S + 30 + k, T[0:30000], max_new=2, keep=False)
+        time.sleep(0.5)
+        e.s.sendall(config_frame(gap_ms=gap) + config_frame(share=share))
+        wait_done(e, rq[0])
+        sd = stats(e)
+        print('after gap %d and share %d in one write: %s' % (gap, share, sd))
+        both.append((sd.get('gap_ms'), sd.get('share')) == (gap, share))
+    res['two CONFIG frames read before the loop takes either: both settings taken, the first not lost (two rounds)'] = all(both)
     config(e, share=40, gap_ms=600, push_rows=131072)
     for name, ok in res.items():
         print('%s: %s' % ('ok  ' if ok else 'FAIL', name))
