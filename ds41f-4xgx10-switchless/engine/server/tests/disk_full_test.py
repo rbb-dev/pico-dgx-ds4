@@ -3,12 +3,12 @@
 no command uses gives its images up (a conversation only on the disk is dropped whole: "dropped from the disk tier to make room"; one
 whose pieces are in the pool loses its images alone). The sequence, through rank 0's socket (serve_test.py's client), on a pool so
 small that two conversations do not fit and the smallest disk tier:
-  1. Conversations of 60,000 positions, one after the other, each in a session of its own and kept. With two lines the third one's
-     request takes the least recently used line; the first conversation's pieces then leave the pool piece by piece, as the next
-     request's prefill needs numbers (store_core.cpp take_nums -> evict_step -> evict_piece, each image written to the file). The
-     server's own spill at a request's end (serve.cpp evict) does not run for them: it skips a conversation with pieces already on the
-     disk. So no "serve: spill session" line is to be expected; the images accumulate until the file is full, and the next image finds no
-     free space (disk_take): the least recently used conversation is dropped whole. The run adds conversations until the log says
+  1. Conversations of 60,000 positions, one after the other, each in a session of its own and kept. The imager writes every
+     conversation's pieces and bookmarks to the file in the background (each Spark its own quarter); with two lines the third one's
+     request takes the least recently used line, and the first conversation's pieces leave the pool as the next requests need numbers
+     (store_core.cpp take_nums -> evict_step -> evict_piece, giving up imaged pieces). The server spills nothing at a request's end
+     (serve.cpp evict() returns with a disk tier), so no "serve: spill session" line is to be expected; the images accumulate until the
+     file is full, and the next image finds no free space (disk_take): the least recently used conversation is dropped whole. The run adds conversations until the log says
      "dropped from the disk tier to make room" (at most --conversations), and proves the file's fill from STATS (disk bytes in use
      against the cap) before it claims the drop.
   2. The log shows conversations "evicted to make room" (the dropped ones' ids) and STATS the file near full.
@@ -24,19 +24,23 @@ With --log the run proves each step from rank 0's log and STATS; a step that did
 the path"), never 0. Exit 0: every step ran and every turn equals cold. Exit 1: it ran and a turn differs.
 
 The arithmetic (the engine's constants: 8,192 entries a number, a number 2,916,352 B, a window bookmark 2 numbers, an end bookmark 3;
-a snapshot every --snap-every 4096 positions, thinned by serve.cpp keep_snap):
+a snapshot every --snap-every 4096 positions, thinned by serve.cpp keep_snap; on the disk tier every image is this Spark's quarter
+with its trailer, store_geom.h: a list piece 786,432 B (0.75 MiB), a window bookmark 786,432 B, the end bookmark 1,572,864 B):
   --pool-tokens 250000 = 77 numbers (STATS says so), 214 MiB, the store's budget between requests 0.
   one conversation of 60,000 positions (60,024 with its response): lists 3 x 4 + 8 = 20 numbers (reservation 20); the cold prefill's
      bookmarks at 4,096 .. 57,344 = 14 and one at its prompt's end = 15 -> 30 numbers (a recorded run: several are refused for want of room,
      "no room for a bookmark of session N at 40960 / 45056 / 49152"); end bookmark 3: 20 + 30 + 3 = 53 numbers at the peak, within 77.
-  what a conversation leaves on the disk is between its 20 lists (every bookmark refused) and its whole record of 47 images (20 lists +
-     12 bookmarks + end 3): 20 x 2.78 MiB = 55.6 MiB at the least. --disk-gib 1 = 1,024 MiB = 18.4 conversations at 55.6 MiB, 7.8 at
-     130.7 MiB: the default of 24 conversations passes the file in every case; the run stops at the first drop.
+  what a conversation leaves on a rank's file is between its 20 lists (every bookmark refused) and its whole record (20 lists, 12 kept
+     bookmarks, the end): 20 x 0.75 = 15.0 MiB at the least, 15.0 + 9.0 + 1.5 = 25.5 MiB whole (measured: 25.5 MiB a rank).
+     --disk-gib 1 = 1,024 MiB = 68.3 conversations at 15.0 MiB, 40.2 at 25.5 MiB: the default of 72 conversations passes the file in
+     every case; the run stops at the first drop (about the 41st).
 Engine settings (engine-test.sh takes them as one string):
-  MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1 --snap-every 4096" disk_full_test.py \\
-      --log ~/dsgb10/logs/engine-disk_full_test.log
+  MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 250000 --disk-gib 1 --snap-every 4096 --disk-tag g5full" \\
+      disk_full_test.py --log ~/dsgb10/logs/engine-disk_full_test.log
 
-  python3 engine/server/tests/disk_full_test.py --socket S --tokens T.npy --log engine.log [--conversations 24]
+  python3 engine/server/tests/disk_full_test.py --socket S --tokens T.npy --log engine.log [--conversations 72]
+  --arm flush: the victim that only loses its images (a pool that keeps every conversation, --kv-split off); its premise, checks and
+  settings are run_flush's.
 """
 import argparse
 import os
@@ -52,6 +56,10 @@ from stats_test import stats  # noqa: E402
 S0 = 0x6469736b66756c00  # 'diskful'
 N = 60000
 EVERY = 4096
+# the images on a rank's file (model/store_geom.h): every image is this Spark's quarter and its trailer, 12 grains of 64 KiB
+DISK_PIECE = 786432       # a list piece (kQuarterDiskBytes)
+DISK_SNAP = 786432        # a window bookmark (kBookmarkImageBytes)
+DISK_END = 2 * 786432     # the end bookmark (kEndImageBytes)
 
 
 def sid(k):
@@ -86,14 +94,12 @@ def run(a):
     peak = reservation(N + 24) + SNAP_NUMBERS * ((N - 1) // EVERY + 1) + END_NUMBERS
     need(peak <= total, 'a conversation of %d positions needs %d numbers at its peak, within the pool of %d' % (N, peak, total))
     kept = snaps_kept(N + 24, EVERY, N)
-    record = stored_lists(N + 24) + SNAP_NUMBERS * len(kept) + END_NUMBERS
-    per = record * s['number_bytes']
-    least = stored_lists(N + 24) * s['number_bytes']
+    per = stored_lists(N + 24) * DISK_PIECE + len(kept) * DISK_SNAP + DISK_END
+    least = stored_lists(N + 24) * DISK_PIECE
     need(least * a.conversations > s['disk_cap_bytes'],
-         'a conversation leaves %d to %d images on the disk (%d lists; the whole record adds %d bookmarks of %d and an end of %d) = %.1f to %.1f MiB: '
+         'a conversation leaves %d list images on a rank\'s file (%.2f MiB each), and with its whole record %d bookmarks and the end: %.1f to %.1f MiB: '
          '%d of them pass the file (%.0f MiB) even at the least' % (
-             stored_lists(N + 24), record, stored_lists(N + 24), len(kept), SNAP_NUMBERS, END_NUMBERS, least / 2**20, per / 2**20,
-             a.conversations, s['disk_cap_bytes'] / 2**20))
+             stored_lists(N + 24), DISK_PIECE / 2**20, len(kept), least / 2**20, per / 2**20, a.conversations, s['disk_cap_bytes'] / 2**20))
 
     print('1. conversations of %d positions, until the log says one was dropped for room (at most %d)' % (N, a.conversations))
     prompts = {}
@@ -174,60 +180,108 @@ def run(a):
     return 0 if all(ok) else 1
 
 
+def settle(e, seconds=60):
+    """STATS once the imager has nothing queued and the images counter stopped moving (it works whenever nothing is in flight:
+    serve.cpp imager_tick), at most `seconds`."""
+    end = time.time() + seconds
+    s = stats(e)[2]
+    while time.time() < end:
+        time.sleep(1)
+        t = stats(e)[2]
+        if t['image_pending'] == 0 and t['spill_bytes_total'] == s['spill_bytes_total']:
+            return t
+        s = t
+    return s
+
+
 def run_flush(a):
-    """ARM flush (the test `disk-victim-any` has waited for since an earlier run).
-    A pool that KEEPS conversations (it holds about 10 of 60,000 positions: nothing is squeezed out), --ssd-flush-s 2 and the smallest disk
-    tier. Each conversation is made, left idle, and its idle flush (2 s later) writes its pieces to the file; when the file is full the
-    flush of the newest conversation needs space and the least recently used idle conversation gives its images up (it keeps its pieces
-    in the pool: only a conversation already on the disk is dropped whole). The conversation being flushed and a conversation a request
-    runs on never give up their images (rules::disk_victim_ok). Premise (proved from STATS and rank 0's log, else exit 2): the file's use
-    reaches 90 % of its cap while no conversation is only on the disk and no "dropped from the disk tier" line exists.
-    Pass: (1) the newest conversation's next turn finds its pieces (`cached` = its history less one: its images were not taken while it
-    was flushed, and its pieces never left the pool); (2) the oldest conversation, whose images went, still has its pieces in the pool:
-    its next turn reuses its history (`cached` the same) and equals the same prompt prefilled cold; (3) no conversation was dropped whole.
-    Settings (engine-test.sh takes them as one string; the pool is --pool-tokens 1800000 = 549 numbers, 10 conversations of about 53):
-      MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 1800000 --disk-gib 1 --snap-every 4096 --ssd-flush-s 2" \\
-          disk_full_test.py --arm flush --log ~/dsgb10/logs/engine-disk_full_test.log
-    With --kv-split cache a conversation's flush is a quarter of the space, so the file fills after about four times as many: give
-    --conversations 40 and a pool of 3,400,000 tokens (--pool-tokens), and the same checks hold (the images given up are quarter images).
-    Not run in step C's build."""
+    """ARM flush: the disk victim that keeps its pieces (`disk-victim-any`, STORE-DESIGN 5.13 item 11), on today's engine.
+    A pool that KEEPS every conversation (nothing is evicted from it) and the smallest disk tier. Each conversation is made and left
+    idle; the imager writes its pieces and bookmarks to the file in the background, each Spark its own quarter (server/main.cpp
+    mo.imager: on whenever --disk-gib > 0; --ssd-flush-s does nothing under it: serve.cpp sends kStFlush only without the imager).
+    When the file is full, the next image's room comes from the least recently used conversation that no command uses
+    (store_core.cpp disk_take; never the conversation being imaged nor one a request runs on: pool_rules.h disk_victim_ok); one whose
+    pieces are all in the pool only loses its images (drop_images), it is dropped whole only when a piece of it is only on the disk
+    (pool_rules.h disk_victim_frees: out && off its line).
+    The start must say --kv-split off: under tiered or max the imager also marks an idle conversation (state.cu make_store
+    g.mark = imager && kv_split), its clean pieces become ghosts and its entries say "on the SSD" (store_core.cpp mark_conv), so every
+    idle conversation is `out` and a victim is freed whole: that is the full arm's path, not this one.
+    PREMISE (exit 2 when it does not hold, from STATS): STATS kv_split 0; the pool holds every conversation the file needs to overflow
+    by one whole conversation (computed: lists, kept bookmarks and end in numbers, x the conversations, + the start's 192 + one
+    prefill's peak); after every conversation no conversation is on the disk (the pool evicted nothing); the images written since the
+    start exceed the file by at least one conversation's whole record (the space was given back by victims: nothing else drops an
+    image here, no turn returns, nothing is released).
+    PASS (each a FAIL line when it does not hold): (1) no conversation was dropped whole: no "dropped from the disk tier" line and every
+    conversation made is still held; (2) the newest conversation's next turn reuses its whole history (`cached` = its history less
+    one at the least) and reads nothing from the disk; (3) the oldest conversation, the first victim (the least recently used), still
+    has its pieces in the pool: a turn that diverges inside its prompt restarts above 0, reads nothing from the disk (STATS
+    restores_total unchanged) and equals the same prompt prefilled cold (its history below the cut is prompt only: bit for bit).
+    Settings (engine-test.sh takes them as one string; --prefill-rows-max 0: the prefill's second row set would hold 23 groups of the
+    pool while it is free, the arithmetic leaves it out; --pool-tokens 10,000,000 = 3,052 numbers):
+      MAXCTX=100000 engine-test.sh BIN "--slots 2 --big-slots 0 --pool-tokens 10000000 --disk-gib 1 --snap-every 4096 --kv-split off \\
+          --prefill-rows-max 0 --disk-tag g5flush" disk_full_test.py --arm flush --log ~/dsgb10/logs/engine-disk_full_test.log"""
     T = [int(x) for x in load_npy_i32(a.tokens)]
     assert len(T) >= 200000, 'the token file is too short'
     e = Engine(a.socket)
     log = Log(a.log)
-    s = stats(e)[2]
-    need(0 < s['disk_cap_bytes'] <= 2**30, 'the disk tier is %.2f GiB (at most 1)' % (s['disk_cap_bytes'] / 2**30))
-    need(s['pool_numbers'] * s['number_bytes'] > 1500 * 2**20, 'the pool is %d numbers = %.0f MiB: it keeps conversations between requests' % (
-        s['pool_numbers'], s['pool_numbers'] * s['number_bytes'] / 2**20))
+    s0 = stats(e)[2]
+    cap = s0['disk_cap_bytes']
+    need(0 < cap <= 2**30, 'the disk tier is %.2f GiB (at most 1)' % (cap / 2**30))
+    need(s0['kv_split'] == 0, 'the start runs --kv-split off (STATS kv_split %d): with a split mode every idle conversation is marked, '
+         'its entries are on the SSD and a victim is dropped whole (the full arm)' % s0['kv_split'])
+    kept = snaps_kept(N + 24, EVERY, N)
+    per_num = stored_lists(N + 24) + SNAP_NUMBERS * len(kept) + END_NUMBERS
+    per_disk = stored_lists(N + 24) * DISK_PIECE + len(kept) * DISK_SNAP + DISK_END
+    peak = reservation(N + 24) + SNAP_NUMBERS * ((N - 1) // EVERY + 1) + END_NUMBERS
+    convs = cap // per_disk + 3  # the file holds cap // per_disk whole records; one more passes it, one more passes it by a whole record
+    want = convs * per_num + (peak - per_num) + 192
+    need(want <= s0['pool_numbers'], 'the pool keeps %d conversations (%d numbers each stored, %d at a prefill\'s peak, 192 the start\'s): '
+         '%d numbers wanted, %d in the pool' % (convs, per_num, peak, want, s0['pool_numbers']))
+    need(a.conversations >= convs, '--conversations %d reaches the %d the file needs' % (a.conversations, convs))
+    print('flush arm: a conversation leaves %.1f MiB of images on a rank\'s file of %.0f MiB; %d conversations overflow it by one' % (
+        per_disk / 2**20, cap / 2**20, convs))
     prompts, hist = {}, {}
     made = 0
+    s = s0
     for k in range(1, a.conversations + 1):
         prompts[k] = T[offset(k):offset(k) + N]
         o = turn(e, 'C%d cold' % k, sid(k), prompts[k])
         hist[k] = list(prompts[k]) + list(o['ids'])
         made = k
-        time.sleep(4)  # its idle flush (--ssd-flush-s 2) runs and the checkpoint after it
-        s = stats(e)[2]
-        print('  disk: %.0f of %.0f MiB in use, %d on the disk only, %d in memory' % (
-            s['disk_used_bytes'] / 2**20, s['disk_cap_bytes'] / 2**20, s['conv_on_disk'], s['conv_in_memory'] + s['conv_on_lines']))
-        if s['disk_used_bytes'] * 10 >= s['disk_cap_bytes'] * 9:
+        s = settle(e)
+        written = s['spill_bytes_total'] - s0['spill_bytes_total']
+        print('  disk: %.0f of %.0f MiB in use, %.1f MiB written since the start; %d on the disk, %d in memory, %d on lines; %d image jobs queued' % (
+            s['disk_used_bytes'] / 2**20, cap / 2**20, written / 2**20, s['conv_on_disk'], s['conv_in_memory'], s['conv_on_lines'], s['image_pending']))
+        need(s['conv_on_disk'] == 0, 'after C%d no conversation is on the disk: the pool evicted nothing (%d on the disk)' % (k, s['conv_on_disk']))
+        if written >= cap + per_disk:
             break
-    need(s['disk_used_bytes'] * 10 >= s['disk_cap_bytes'] * 9, 'the file is %.0f of %.0f MiB full after %d conversations' % (
-        s['disk_used_bytes'] / 2**20, s['disk_cap_bytes'] / 2**20, made))
+    written = s['spill_bytes_total'] - s0['spill_bytes_total']
+    need(written >= cap + per_disk, 'the images written since the start (%.1f MiB) pass the file (%.0f MiB) by a whole conversation (%.1f MiB) '
+         'after %d conversations: victims gave their images up' % (written / 2**20, cap / 2**20, per_disk / 2**20, made))
     need(made >= 3, 'at least 3 conversations were made (%d)' % made)
-    time.sleep(4)
-    s = stats(e)[2]
-    need(s['conv_on_disk'] == 0 and not re.search(r'dropped from the disk tier', log.text()),
-         'no conversation is only on the disk and none was dropped whole: the pool kept them all (%d on the disk only)' % s['conv_on_disk'])
     ok = []
+
+    def judge(cond, what):
+        ok.append(bool(cond))
+        print('  %s: %s' % ('ok' if cond else 'FAIL', what))
+
+    held = s['conv_in_memory'] + s['conv_on_lines'] + s['conv_on_disk']
+    judge(not re.search(r'dropped from the disk tier', log.text()) and held >= made,
+          'no conversation was dropped whole: no "dropped from the disk tier" line, %d conversations held of %d made' % (held, made))
     last = made
-    o1 = turn(e, "C%d's next turn (the newest, just flushed)" % last, sid(last), hist[last] + T[150000:150040])
-    ok.append(o1['cached'] >= len(hist[last]) - 1)
-    print('  %s: the newest conversation kept its images and pieces: cached %d of %d' % ('ok' if ok[-1] else 'FAIL', o1['cached'], len(hist[last])))
-    p = hist[1] + T[150100:150140]
-    o2 = turn(e, "C1's next turn (the oldest: its images were given up)", sid(1), p)
-    ok.append(o2['cached'] >= len(hist[1]) - 1)
-    print('  %s: the oldest conversation kept its pieces in the pool: cached %d of %d' % ('ok' if ok[-1] else 'FAIL', o2['cached'], len(hist[1])))
+    r0 = stats(e)[2]['restores_total']
+    o1 = turn(e, "C%d's next turn (the newest)" % last, sid(last), hist[last] + T[150000:150040])
+    r1 = stats(e)[2]['restores_total']
+    judge(o1['cached'] >= len(hist[last]) - 1 and r1 == r0,
+          'the newest conversation reused its history: cached %d of %d, %d read-backs' % (o1['cached'], len(hist[last]), r1 - r0))
+    q = N - 8000
+    p = prompts[1][:q] + T[150100:150400]
+    o2 = turn(e, "C1's turn diverging %d back (the oldest: its images were given up)" % (N - q), sid(1), p)
+    r2 = stats(e)[2]['restores_total']
+    below = [b for b in kept if b <= q]
+    judge(0 < o2['cached'] <= q and r2 == r1,
+          'the oldest conversation kept its pieces in the pool: restarted at %d (its latest kept bookmark under %d: %s), %d read-backs' % (
+              o2['cached'], q, below[-1] if below else 'none', r2 - r1))
     c = turn(e, 'same prompt cold', sid(200), p, keep=False)
     ok.append(same("the oldest's turn vs cold", o2, c))
     for k in list(range(1, made + 1)) + [200]:
@@ -240,7 +294,7 @@ def main():
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
     ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
     ap.add_argument('--log', required=True, help="rank 0's log from the engine's start (engine-test.sh keeps it)")
-    ap.add_argument('--conversations', type=int, default=24)
+    ap.add_argument('--conversations', type=int, default=72)
     ap.add_argument('--arm', choices=['full', 'flush'], default='full')
     a = ap.parse_args()
     try:

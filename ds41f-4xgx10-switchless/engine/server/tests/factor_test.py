@@ -9,11 +9,13 @@ A: a conversation of --a-len (1,040,000) positions, kept, one new token: its win
 (thinned by serve.cpp keep_snap), among them the one at --fork-at (1,034,240, a multiple of --snap-every 1024). B: A's tokens up to
 that bookmark and --b-len (1,048,300) positions in all, so under 1,048,576, with base = A and max_new --b-reply (800): the engine
 forks A at the bookmark (`state: session N forks M at 1034240: ... numbers shared`, the lists of the two share numbers by count)
-and B's reply crosses to factor 32 about 276 tokens in. Pass: B completes with all its tokens (reason length), its log has no
-`window waits on cache` line, the window of factor 32 is open within 10 s of the crossing line, and B's tokens and log-probabilities
+and B's reply crosses to factor 32 about 276 tokens in. Pass: B completes with all its tokens (reason length), the log has no
+line of B waiting for its window, the window of factor 32 is open within 10 s of the crossing line, and B's tokens and log-probabilities
 equal a cold run of the same prompt (C: a new session, no base: the comparison mode b makes). Stall: B has not completed
---stall-s (120) s after the crossing line: the test prints "stalled at the crossing" and the log's BUG lines (they name the holder:
-`; cut at N: case C (...)`; with the imager on, as served, case 4 naming the victim), cancels B, releases what it kept and exits 1.
+--stall-s (120) s after the crossing line: the test prints "stalled at the crossing" and the log's window lines of B
+(`serve: req N waits for the window of factor 32 (...)`, and `serve: BUG: the window of factor 32 answered busy though its room was
+counted: req N, G groups (the cut from F: number C, ... session H on line L: <why>; ...)`, which names the holder), cancels B,
+releases what it kept and exits 1.
 (e2) the control: the same B read cold (no A, no fork) crossing alike; it should land on today's build. Its pass checks are
 B's, with no `forks` line and no C (B is the cold run).
 (e3) the proof that no fork is needed: D (--d-len 60,000 tokens, kept, idle) is made first and, with DSGB10_ALLOC_TOP, sits at the
@@ -23,15 +25,21 @@ A at 1,040,000 + 1 token leaves its list of kv source 3 with number 127 unwritte
 under ALLOC_TOP: the RED is predicted to hold the whole --stall-s. If the window opens after a few BUG lines instead, the cause
 was plain pieces the idle rescue then imaged: report which.
 RED and GREEN are void (exit 2, not 0 or 1) without BOTH the `forks` and the `crosses` log lines of the request (e3: `crosses`).
---green (D417's build, DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1): CONFIG engram_mib --engram-mib (4096; the start's is 2032) at B's
-token --engram-at (100), before the crossing, so numbers move while the fork's are still shared with A (refs 2) under a running request:
-the log must show `move check: N numbers, 0 differ` (N > 0) before the crossing line and again after it (the window's), none with
-a nonzero differ; --rank-logs L1,L2,L3 checks ranks 1-3's logs the same way. B equals C before the crossing (token index
+--green (a fault build, -DDSGB10_TEST_FAULTS=ON, with DSGB10_ALLOC_TOP=1 DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1): CONFIG
+engram_mib --engram-mib (4096; the start's is 2032) at B's token --engram-at (100), before the crossing, so numbers move while the
+fork's are still shared with A (refs 2) under a running request. The premise (else void, exit 2): before the crossing line, the
+grow's line `store: Engram cache: N numbers moved below the cut (L on lines, K of them running requests, ...)` with N > 0 and K > 0.
+The checks: every `move check: N numbers, D differ` line says 0 differ, on rank 0 and on --rank-logs L1,L2,L3 (ranks 1-3). The
+window's take after the crossing moves only what is taken in its own cut, which lies below the grow's (lend.h cut_top: n0 - 64 x
+every group out); the grow moved what sat at or above its cut to the lowest free numbers (chunks Alloc::take_below), so when every
+number A and B held lay at or above the grow's cut (ALLOC_TOP hands out the highest free numbers first) the window's cut is empty
+and it moves nothing: the count after the crossing is reported, not asked. B equals C before the crossing (token index
 W16 - --b-len) as a check, and after it as a report (a restart from a bookmark is its own question).
 Both need a start whose factor-32 window is not open yet (the first crossing that lands leaves it open, so a later one needs
 no cut): run (e) on one start and (e2) on another (or the other order after a restart); the test refuses (exit 2) when the log
 already shows the window open. The engine serves one front-end connection at a time: stop dsfront first.
-Start: --max-ctx 4194304 --log engine.log; for the RED a fault build (-DDSGB10_TEST_FAULTS=ON) started with DSGB10_ALLOC_TOP=1
+Start: --max-ctx 4194304 --log engine.log with DSGB10_LOG_DETAIL=1 (the `factor N (window W)` lines (0), (a), (b) and (c)
+read are detail lines); for the RED a fault build (-DDSGB10_TEST_FAULTS=ON) started with DSGB10_ALLOC_TOP=1
 (take() hands out the highest free number, so the conversations sit in the cut); the GREEN needs the build that moves them.
 
   python3 engine/server/tests/factor_test.py --socket S --tokens T.npy --log engine.log [--only 0,a,b,c,d]
@@ -47,6 +55,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from serve_test import Engine, load_npy_i32, show  # noqa: E402
+from move_lib import MOVE_RE  # noqa: E402
 
 S0 = 0x6663743000000000  # 'fct0'
 W16 = 1048576
@@ -202,12 +211,12 @@ def fork_crossing(e, a, T, log, name):
         while th.is_alive() and time.time() - t_cross < a.stall_s:
             th.join(1.0)
         lines = log_from(log, off)
-        bug = [x for x in lines if re.search(r'window waits on cache: req %d\b' % rid, x)]
+        bug = [x for x in lines if re.search(r'serve: (req %d waits for the window of factor |BUG: the window of factor \d+ answered busy .*: req %d,)' % (rid, rid), x)]
         if th.is_alive():
             print('  FAIL: stalled at the crossing: B had not completed %d s after the crossing line' % a.stall_s)
             for x in bug[:3]:
                 print('    ' + x)
-            print('    (%d BUG lines for B in all)' % len(bug))
+            print('    (%d window lines for B in all)' % len(bug))
             fails += 1
             e.send(0x03, struct.pack('<Q', rid))  # CANCEL
             th.join(60)
@@ -216,11 +225,17 @@ def fork_crossing(e, a, T, log, name):
         show('B (crossing)', o)
         check(not o['error'] and o['reason'] == 'length' and o['completion'] == a.b_reply,
               'B completed with %d tokens, reason %s, error "%s"' % (o['completion'], o['reason'], o['error']))
-        check(not bug, 'no `window waits on cache` line for B (%d)' % len(bug))
+        check(not bug, 'no line of B waiting for its window (%d)' % len(bug))
         opened = wait_line(log, off, r'window: factor 32 open in', 10)
         check(opened is not None, 'the window of factor 32 opened (within 10 s of the crossing line, or earlier): %s' % (opened or 'no line'))
         if a.green and fork:
             check(bool(grown), 'the Engram grow (CONFIG engram_mib %d) went out at B\'s token %s' % (a.engram_mib, grown[0] if grown else '-'))
+            ci0 = next((i for i, x in enumerate(lines) if re.search(r'serve: req %d crosses' % rid, x)), len(lines))
+            gm = [m for m in (MOVE_RE.search(x) for x in lines[:ci0]) if m and m.group('who') == 'Engram cache']
+            if not any(int(m.group('n')) > 0 and int(m.group('K')) > 0 for m in gm):
+                return void('the premise: no `store: Engram cache: N numbers moved below the cut` line with N > 0 and running requests\' '
+                            'numbers among them before the crossing (%s)' % [(m.group('n'), m.group('K')) for m in gm])
+            print('  premise: the grow moved %s numbers, %s of them running requests\' (the fork shared)' % (gm[-1].group('n'), gm[-1].group('K')))
             logs = [lines] + [log_from(p, 0) for p in a.rank_logs.split(',') if p]
             for r, ls in enumerate(logs):
                 ci = next((i for i, x in enumerate(ls) if re.search(r'serve: req %d crosses' % rid, x)), len(ls)) if r == 0 else None
@@ -230,13 +245,16 @@ def fork_crossing(e, a, T, log, name):
                 if r == 0 and ci < len(ls):
                     before, after = move_lines(ls[:ci]), move_lines(ls[ci:])
                     check(any(n > 0 for n, _ in before), 'rank 0: numbers moved before the crossing (the Engram grow, fork shared)')
-                    # The window takes its groups through the same lender as the Engram grow (window.cu window_open, lend.h:76-90): its cut
-                    # (cut_top, lend.h:35) lies under the grow's, and the grow already made room below it, so the window may move
-                    # nothing (a move check line appears only when vacate moves numbers, store_core.cpp:3216). What holds is that
-                    # whatever it moves is exact: every line after the crossing says 0 differ; the count is reported.
+                    # The window's take (window.cu window_open, through the same Lender::take as the grow) vacates its own cut,
+                    # cut_top(n0, every group out + its own), which lies below the grow's; the grow moved what it found at or above its
+                    # cut to the lowest free numbers (Alloc::take_below), far under both. So the window moves only what was taken
+                    # between the two cuts, and nothing when the conversations' numbers all lay within the grow's cut; a move check
+                    # line appears only when vacate moves numbers (store_core.cpp, StoreCore::vacate). Asked: what it moves is exact.
                     check(all(d == 0 for _, d in after),
                           'rank 0: every move check line after the crossing (the window) says 0 differ (%d lines, %d numbers moved)' % (
                               len(after), sum(n for n, _ in after)))
+                    if not after:
+                        print('  report: the window moved nothing: its cut was empty after the grow')
         if fork:
             check(o['cached'] >= a.fork_at - 2048, 'B reused A: cached %d of %d' % (o['cached'], len(PB)))
             ridC, oC = submit(e, C, PB, max_new=a.b_reply, stop=(), n_top=1)  # cold, another session, no base
