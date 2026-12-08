@@ -401,6 +401,17 @@ void set_moe_down_async(int v);
 // and the controls of set_moe_down_async keep NCH 3.
 int moe_down_nch();
 void set_moe_down_nch(int v);  // tests: 1, 3 or 4
+// DSK_DOWN_F2=0|1 and DSK_DOWN_F3=0|1 (unset: 0; anything else dies; read once, at the first call; a line on stderr when either is on): the
+// NCH 4 form (DSGB10_DOWN_NCH=4) with F2, a tile's two shared half-units computed first and their outputs added to the routed sums at the
+// end, and F3, a unit's raw scale groups past its first four loaded with them before its MMAs (moe.cu, k_moe_down_ra): the same bits.
+// Returns bit 0 F2, bit 1 F3. F2 needs y 16-byte aligned (moe_rows dies otherwise). The setter is for tests; it also takes 5 and 10,
+// F2's and F3's controls that must give DIFFERENT bits (5: the shared outputs never added; 10: F3's later raw groups one group late).
+int moe_down_f();
+void set_moe_down_f(int v);
+// The NCH 4 launches with moe_down_f() & 3 == f so far in this process (controls counted with their form): the tests' proof that a form ran.
+size_t moe_down_f_launches(int f);
+// That form's blocks an SM (the design wants 2), registers a thread and local (spill) bytes a thread; f 1, 2 or 3.
+int moe_down_f_blocks_per_sm(int f, int* regs, size_t* local_bytes);
 // A 128 build's k_moe_down_ra at 97 to 128 rows with NCH 3: 4 warps a block (form 1, the default) or 7 (form 2), DSK_DOWN128=4|7, read
 // once at the first call; the setter is for tests. The same bits either way; in a build of 96 rows or fewer it chooses nothing.
 int down128_warps();

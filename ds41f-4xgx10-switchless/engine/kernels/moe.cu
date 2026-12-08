@@ -284,6 +284,27 @@ __device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_
     }
   }
 }
+// code_steps_down with every raw group of the unit already in registers (k_moe_down_ra's F3): y its first four (group lane / 8, word
+// lane % 8), z the next four, v the ninth (word lane % 8), all loaded before the unit's first MMA. No load inside the MMA sequence; the
+// same word reaches the same step's MMAs as in code_steps_down (the unit's raw group r is step p's when p is its r-th flagged step).
+template <class F>
+__device__ __forceinline__ void code_steps_down_r(uint32_t fi, uint32_t x, uint32_t y, uint32_t z, uint32_t v, int g, uint32_t base4,
+                                                  F&& step) {
+  if (fi == 0) {
+#pragma unroll
+    for (int p = 0; p < kP2; ++p) step(p, ((__shfl_sync(~0u, x, p) >> g) & 0x01010101u) + base4);
+  } else {
+#pragma unroll
+    for (int p = 0; p < kP2; ++p) {
+      const int r = __popc(fi & ((1u << p) - 1u));  // the unit's raw group r, if flagged (r <= p: steps below 4 read y, below 8 y or z)
+      const uint32_t src = (p < 4 || r < 4) ? y : (p < 8 || r < 8) ? z : v;
+      const uint32_t cx = __shfl_sync(~0u, x, p), cy = __shfl_sync(~0u, src, (r & 3) * 8 + g);
+      uint32_t sc = ((cx >> g) & 0x01010101u) + base4;
+      if (fi >> p & 1u) sc = cy;
+      step(p, sc);
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // moe_up. Task = (expert, 32 intermediate rows): 4 tiles of 16 rows (w1 2jb, 2jb+1, w3 2jb, 2jb+1),
@@ -1508,22 +1529,25 @@ __device__ __forceinline__ void build_union_w(UK& U, SC& S, const Params& a, int
 }
 __device__ __forceinline__ void build_union_w(UnionW& U, const Params& a, int M) { build_union_w(U, U, a, M); }
 
-// build_union_w for k_moe_down_ra's NCH 1 (128 threads), in two parts so that the kernel can ask for its first unit between them: the
-// same union (the sorted ids, the offsets, the picks in their order) except w, which that kernel never reads. Differences in the
-// order of the loads only: a pick's expert id is read from idx once, all of a thread's turns before the first is used (one wait in
-// place of three), and kept in registers for the later passes.
+// build_union_w for k_moe_down_ra's NCH 1 and its F2 form (NT threads: 128, or 224 in the 128-row form 2), in two parts so that the
+// kernel can ask for its first unit between them: the same union (the sorted ids, the offsets, the picks in their order) except w, which
+// that kernel never reads. Differences in the order of the loads only: a pick's expert id is read from idx once, all of a thread's turns
+// before the first is used (one wait in place of three), and kept in registers for the later passes.
 constexpr int kDownThreads = 128, kDownTurns = (kWPicks + kDownThreads - 1) / kDownThreads;
+template <int NT>
+constexpr int down_turns() { return (kWPicks + NT - 1) / NT; }
 // Part 1: the zeroing, the ids, the bitmap of the experts. On return U.mask is complete and visible to the whole CTA.
-template <class UK, class SC>
-__device__ __forceinline__ void build_union_d1(UK& U, SC& S, const Params& a, int M, int (&ids)[kDownTurns]) {
+template <int NT = kDownThreads, class UK, class SC>
+__device__ __forceinline__ void build_union_d1(UK& U, SC& S, const Params& a, int M, int (&ids)[down_turns<NT>()]) {
+  static_assert(NT % 32 == 0 && NT >= 32, "build_union_d1: whole warps");
   const int tid = threadIdx.x, ne = M * kTopK;
 #pragma unroll
-  for (int k = 0; k < kDownTurns; ++k) {
-    const int i = tid + k * kDownThreads;
+  for (int k = 0; k < down_turns<NT>(); ++k) {
+    const int i = tid + k * NT;
     ids[k] = i < ne ? __ldcg(a.idx + i) : 0;
   }
   if (tid < kMaskWords) S.mask[tid] = 0;
-  for (int i = tid; i < kUnionMax; i += kDownThreads) {
+  for (int i = tid; i < kUnionMax; i += NT) {
     S.rlo[i] = 0, S.rhi[i] = 0, U.off[i + 1] = 0;
 #if DSK_WIDE_ROWS > 64
     S.rx[i] = 0;
@@ -1535,8 +1559,8 @@ __device__ __forceinline__ void build_union_d1(UK& U, SC& S, const Params& a, in
   if (tid == 0) U.off[0] = 0;
   __syncthreads();
 #pragma unroll
-  for (int k = 0; k < kDownTurns; ++k)
-    if (tid + k * kDownThreads < ne) atomicOr(&S.mask[ids[k] >> 5], 1u << (ids[k] & 31));
+  for (int k = 0; k < down_turns<NT>(); ++k)
+    if (tid + k * NT < ne) atomicOr(&S.mask[ids[k] >> 5], 1u << (ids[k] & 31));
   __syncthreads();
 }
 __device__ __forceinline__ void build_union_d1(UnionW& U, const Params& a, int M, int (&ids)[kDownTurns]) {
@@ -1550,8 +1574,8 @@ __device__ __forceinline__ int union_first_id(const UnionScratch& U) {
   return 32 * fw + __ffs(__shfl_sync(0xffffffffu, m, fw)) - 1;
 }
 // Part 2: the ranks, the offsets and the picks of each expert, from build_union_w's second pass on.
-template <class UK, class SC>
-__device__ __forceinline__ void build_union_d2(UK& U, SC& S, int M, const int (&ids)[kDownTurns]) {
+template <int NT = kDownThreads, class UK, class SC>
+__device__ __forceinline__ void build_union_d2(UK& U, SC& S, int M, const int (&ids)[down_turns<NT>()]) {
   const int tid = threadIdx.x, ne = M * kTopK;
   if (tid < 32) {
     int c = tid < kMaskWords ? __popc(S.mask[tid]) : 0, incl = c;
@@ -1565,8 +1589,8 @@ __device__ __forceinline__ void build_union_d2(UK& U, SC& S, int M, const int (&
   }
   __syncthreads();
 #pragma unroll
-  for (int k = 0; k < kDownTurns; ++k) {
-    const int i = tid + k * kDownThreads;
+  for (int k = 0; k < down_turns<NT>(); ++k) {
+    const int i = tid + k * NT;
     if (i < ne) {
       const int id = ids[k];
       const int r = S.pre[id >> 5] + __popc(S.mask[id >> 5] & ((1u << (id & 31)) - 1));
@@ -1581,8 +1605,8 @@ __device__ __forceinline__ void build_union_d2(UK& U, SC& S, int M, const int (&
     for (int r = 0; r < U.n; ++r) U.off[r + 1] += U.off[r];
   __syncthreads();
 #pragma unroll
-  for (int k = 0; k < kDownTurns; ++k) {
-    const int i = tid + k * kDownThreads;
+  for (int k = 0; k < down_turns<NT>(); ++k) {
+    const int i = tid + k * NT;
     if (i < ne) {
       const int id = ids[k];
       const int r = S.pre[id >> 5] + __popc(S.mask[id >> 5] & ((1u << (id & 31)) - 1));
@@ -2081,6 +2105,18 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
 // unit in place of its next one, 4 a copy 16 bytes short, 8 the activation scale selectors swapped. Every output bit is NCH 3's.
 // NCH 3 takes FX 1 as well (DSGB10_DOWN_NCH=4: today's three copies and ring, with the pass's operand forms; FX 9 is its control, the
 // selectors swapped): the unit's weights and code words arrive as in NCH 3, only the passes change.
+// On that form (NCH 3, FX 1) two more bits, each the same output bits (DSK_DOWN_F2 / DSK_DOWN_F3, moe_down_f):
+// FX 32, F2: a tile's two shared half-units are its FIRST two units and the routed experts follow, so their eight passes run while the
+// next unit's copies are in flight and the last unit computed is a routed one (one pass) where today it is a shared half-unit (four
+// passes with nothing in flight). The add order stays: a shared half-unit's bf16-rounded outputs go to their own cells of y (each cell
+// of the tile's rows below M takes exactly one), and the end adds them to the routed sums, y = sum + shared, the add add2 makes last
+// today. The union is built in two parts (build_union_d1 / d2, as NCH 1) and shared half-unit 0, whose address needs no union, is asked
+// for between them. y: 16-byte aligned (moe_rows checks). A warp's stores to y and its lanes' later reads of them are ordered by the
+// __syncwarp that ends every unit.
+// FX 64, F3: a flagged unit's raw scale groups past its first four are loaded with the first four (z: groups 4..7, v: the ninth), right
+// after the next unit's request, where code_steps_down loads each one inside the MMA sequence, the MMA after it waiting for it.
+// Test controls (engine build; set_moe_down_f only) that must give other bits: FX 128 (on F2) the shared outputs never added; FX 256
+// (on F3) z holds the group after the right one.
 // RW: the rows the sums hold (the build's widest call; a 128 build also keeps the 96-row form for the calls of up to 96 rows). A 128
 // build's WB: the warps of a block (4; 7 in the 128-row form 2), each with its ring, sums and barriers.
 #if DSK_WIDE_ROWS > 96
@@ -2164,12 +2200,18 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   constexpr int kRWs = kWRows;
   constexpr int kWB = 4;
 #endif
-  static_assert(NCH == 1 || FX == 0 || ((FX == 1 || FX == 9) && CS && CTL == 0),
-                "k_moe_down_ra: FX (the pass forms and test controls) with NCH 1, or FX 1 / 9 with NCH 3, code scales, CTL 0");
+  constexpr int kFB = FX & (32 | 64 | 128 | 256);  // F2, F3 and their controls
+  static_assert(NCH == 1 || FX == 0 || (((FX & ~kFB) == 1 || FX == 9) && CS && CTL == 0),
+                "k_moe_down_ra: FX (the pass forms and test controls) with NCH 1, or FX 1 / 9 (+ F2 / F3) with NCH 3, code scales, CTL 0");
+  static_assert(kFB == 0 || (NCH == 3 && (FX & ~kFB) == 1), "k_moe_down_ra: F2 / F3 on NCH 3 with the pass's operand forms (FX 1) only");
+  static_assert(!(FX & 128) || (FX & 32), "k_moe_down_ra: FX 128 is F2's control");
+  static_assert(!(FX & 256) || (FX & 64), "k_moe_down_ra: FX 256 is F3's control");
 #ifndef DSK_DOWNFIX_TEST
-  static_assert(FX == 0 || FX == 1, "k_moe_down_ra: FX 0 or 1 (the controls 2, 4, 8 are for the DSK_DOWNFIX_TEST build)");
+  static_assert(FX == 0 || (FX & ~kFB) == 1, "k_moe_down_ra: FX 0 or 1, + F2 / F3 (the controls 2, 4, 8 are for the DSK_DOWNFIX_TEST build)");
 #endif
   constexpr bool kD2 = (FX & 1) != 0;  // the pass's operand forms (NCH 1 step 2, NCH 3 with D2)
+  constexpr bool kF2 = (FX & 32) != 0, kF3 = (FX & 64) != 0;  // the shared half-units first; a unit's raw groups in one batch
+  constexpr int kNT = 32 * kWB;                                // the block's threads (the union's two parts)
 #if DSK_WIDE_ROWS > 96
   S& sm = down_ra_smem<S, (RW > 96)>();
 #else
@@ -2191,10 +2233,10 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
     for (int i = lane; i < kRWs * 16 / 4; i += 32) reinterpret_cast<float4*>(&ys[0][0])[i] = make_float4(0.f, 0.f, 0.f, 0.f);
   };
   if constexpr (kWRows <= 64) clear_sums();  // at 96 and 128 rows the sums are cleared once the union is built (below): it was built in their place
-  // NCH 1: the union's part 1 (the bitmap) first; the first unit is asked for before part 2
+  // NCH 1 and F2: the union's part 1 (the bitmap) first; the first unit is asked for before part 2
   [[maybe_unused]] uint32_t cw = 0;  // NCH 1: this lane's code word min(lane, 9) of the routed unit being computed (loaded a unit ahead)
-  [[maybe_unused]] int ids[NCH == 1 ? kDownTurns : 1];
-  if constexpr (NCH == 1) build_union_d1(U, UW, a, M, ids);
+  [[maybe_unused]] int ids[NCH == 1 || kF2 ? down_turns<kNT>() : 1];
+  if constexpr (NCH == 1 || kF2) build_union_d1<kNT>(U, UW, a, M, ids);  // its __syncthreads also publish the barriers and zeros
   else {
     build_union_w(U, UW, a, M);  // the router finished before moe_up let this grid start; its __syncthreads also publish the barriers and zeros
     if constexpr (kWRows > 64) {
@@ -2202,7 +2244,11 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
       __syncwarp();
     }
   }
-  auto expert = [&](int ui) { return U.id[CTL == 1 ? U.n - 1 - ui : ui]; };  // routed unit ui's expert
+  // unit ui of the tile: F2 the shared half-units 0 and 1, then the routed experts; otherwise the routed experts, then the shared ones
+  auto is_sh = [&](int ui) { return kF2 ? ui < 2 : ui >= U.n; };
+  auto routed = [&](int ui) { return kF2 ? ui - 2 : ui; };  // a routed unit's place in the union's order
+  auto half = [&](int ui) { return kF2 ? ui : ui - U.n; };  // a shared unit's half (its 8 output columns: 8 x half ..)
+  auto expert = [&](int ri) { return U.id[CTL == 1 ? U.n - 1 - ri : ri]; };  // the expert of the routed unit ri in that order
   // NCH 1: the code words of routed expert e's tile (word min(lane, 9): lanes 0-8 the 9 steps' words, 9 and up the flags)
   auto code_word = [&](size_t e) { return ldg_stream32(a.w.c2.code + (e * kT2 + tile) * kB2 + min(lane, kP2)); };
   // NCH 1: the unit's weights, one copy of 4,608 bytes (the test control FX 4: 16 bytes short, the last 16 bytes of the stage keep
@@ -2215,14 +2261,14 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   };
   // one lane: unit ui's stages requested
   auto issue = [&](int ui) {
-    const bool sh = ui >= U.n;
+    const bool sh = is_sh(ui);
     const uint8_t *wp, *ep = nullptr;
     if (!sh) {
-      const size_t e = expert(ui);
+      const size_t e = expert(routed(ui));
       wp = a.w.w2 + e * kW2 + (size_t)tile * (kP2 * 512);
       ep = CS ? reinterpret_cast<const uint8_t*>(a.w.c2.code + (e * kT2 + tile) * kB2) : a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32);
     } else {
-      wp = a.w.sh_w2 + (size_t)(2 * tile + (ui - U.n)) * 8 * kInter;
+      wp = a.w.sh_w2 + (size_t)(2 * tile + half(ui)) * 8 * kInter;
     }
     if constexpr (NCH == 1) {
       issue1(wp);
@@ -2248,6 +2294,14 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
       __syncwarp();
     }
   } else {
+    if constexpr (kF2) {  // shared half-unit 0 (no union in its address) asked for before part 2, which runs under its fetch
+      if (lane == 0 && tile < kDim / 16) issue(0);
+      build_union_d2<kNT>(U, UW, M, ids);
+      if constexpr (kWRows > 64) {
+        clear_sums();
+        __syncwarp();
+      }
+    }
 #if DSK_WIDE_ROWS > 96
     if (kWB != 4 && tile >= kDim / 16) {  // form 2's last block: a warp past the tiles helped build the union and stops here
       pdl_wait();
@@ -2255,16 +2309,18 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
       return;
     }
 #endif
-    if (lane == 0) issue(0);
+    if constexpr (!kF2)
+      if (lane == 0) issue(0);
   }
-  const int nu = U.n + 2;  // this tile's units: the routed experts, then the shared half-units 0 and 1
+  const int nu = U.n + 2;  // this tile's units: the routed experts and the shared half-units 0 and 1 (F2: those first)
   pdl_wait();  // the activations (hq, hs) come from moe_up; the weights above do not wait for it
   pdl_launch_dependents();
   for (int ui = 0; ui < nu; ++ui) {
-    const bool sh = ui >= U.n;
+    const bool sh = is_sh(ui);
     // ---- drain: the unit's weights (and scales) from its stages into registers
     uint4 b[kP2];
     uint32_t s[kP2] = {}, x = 0, y = 0, fi = 0;
+    [[maybe_unused]] uint32_t z = 0, v = 0;  // F3: the unit's raw groups 4..7 (as y: group lane / 8, word lane % 8) and its ninth
 #pragma unroll
     for (int c = 0; c < NCH; ++c) mbar_wait(bar0 + 8 * c, (uint32_t)ui & 1u);
 #pragma unroll
@@ -2301,7 +2357,7 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
       if (lane == 0 && ui + 1 < nu) issue(ui + 1);
     }
     // ---- the scales that keep their plain loads
-    const int u = sh ? 0 : (CTL == 1 ? U.n - 1 - ui : ui);
+    const int u = sh ? 0 : (CTL == 1 ? U.n - 1 - routed(ui) : routed(ui));
     const size_t e = sh ? 0 : (size_t)U.id[u];
     const uint8_t* srb = sh ? nullptr : a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32);  // the tile's raw scales
     if (sh) {
@@ -2320,11 +2376,19 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
         if (r > 1) f &= f - 1;
         if (r > 2) f &= f - 1;
         if (f) y = ldg_stream32(srb + (__ffs(f) - 1) * 32 + (lane & 7) * 4);
+        if constexpr (kF3) {
+          if (__popc(fi) > 4) {  // warp-uniform: the groups past the fourth, 4 + lane / 8 (the control FX 256: one later), and the ninth
+            f &= f - 1, f &= f - 1, f &= f - 1, f &= f - 1;
+            if constexpr ((FX & 256) != 0) f &= f - 1;
+            if (f) z = ldg_stream32(srb + (__ffs(f) - 1) * 32 + (lane & 7) * 4);
+            if (__popc(fi) == kP2) v = ldg_stream32(srb + (kP2 - 1) * 32 + (lane & 7) * 4);  // all nine flagged: the ninth is step 8's
+          }
+        }
       }
     }
-    // ---- compute: k_moe_down_rg's comp, the outputs added into the tile's sums
+    // ---- compute: k_moe_down_rg's comp, the outputs added into the tile's sums (F2: a shared half-unit's into y)
     const int o0 = sh ? 0 : U.off[u], cnt = sh ? M : U.off[u + 1] - o0;
-    const int col = sh ? 8 * (ui - U.n) + 2 * t : 2 * t;  // the shared expert: one 8-column half per unit
+    const int col = sh ? 8 * half(ui) + 2 * t : 2 * t;  // the shared expert: one 8-column half per unit
 #pragma unroll 1
     for (int s0 = 0; s0 < cnt; s0 += kMaxRows) {
       float c[2][4] = {};
@@ -2360,7 +2424,8 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
             mma_e4m3_e2m1_sel(c[1], av[p][0].x, av2[p][0].x, av[p][0].y, av2[p][0].y, lz, hz, sw[p], kA0, sc, 2);
             mma_e4m3_e2m1_sel(c[1], av[p][1].x, av2[p][1].x, av[p][1].y, av2[p][1].y, lw, hw, sw[p], kA1, sc, 3);
           };
-          code_steps_down(fi, x, y, g, a.w.c2.base4, srb, step);
+          if constexpr (kF3) code_steps_down_r(fi, x, y, z, v, g, a.w.c2.base4, step);
+          else code_steps_down(fi, x, y, g, a.w.c2.base4, srb, step);
         } else {
 #pragma unroll
           for (int p = 0; p < kP2; ++p) {
@@ -2401,18 +2466,48 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
         o.y += CTL == 2 ? v1 : __bfloat162float(__float2bfloat16_rn(v1));
         *q = o;
       };
+      // F2: a shared half-unit's two outputs of row m, rounded as add2 rounds them, into y's cells (added to the sums at the end)
+      auto put2 = [&](int m, int cc, float v0, float v1) {
+        *reinterpret_cast<float2*>(&a.y[(size_t)m * kDim + 16 * tile + cc]) =
+            make_float2(__bfloat162float(__float2bfloat16_rn(v0)), __bfloat162float(__float2bfloat16_rn(v1)));
+      };
       if (live) {
-        add2(ma, col, c[0][0], c[0][1]);
+        if (kF2 && sh) put2(ma, col, c[0][0], c[0][1]);
+        else add2(ma, col, c[0][0], c[0][1]);
         if (!sh) add2(ma, col + 8, c[1][0], c[1][1]);
       }
       if (live2) {
-        add2(mb, col, c[0][2], c[0][3]);
+        if (kF2 && sh) put2(mb, col, c[0][2], c[0][3]);
+        else add2(mb, col, c[0][2], c[0][3]);
         if (!sh) add2(mb, col + 8, c[1][2], c[1][3]);
       }
     }
-    __syncwarp();  // this unit's sums are visible to every lane before the next unit (other lanes' cells) adds to them
+    __syncwarp();  // this unit's sums (F2: its cells of y) are visible to every lane before the next unit or the end reads them
   }
-  for (int i = lane; i < M * 16; i += 32) a.y[(size_t)(i >> 4) * kDim + 16 * tile + (i & 15)] = ys[i >> 4][i & 15];
+  if constexpr (kF2) {
+    // y = the routed sums + the shared expert's outputs y holds: add2's last add (the sum first), a float4 of a row's 16 columns a lane;
+    // a batch of y's cells read before any is written. The control FX 128 writes the sums alone.
+    constexpr int kBatch = 8;
+    for (int i0 = lane; i0 < M * 4; i0 += 32 * kBatch) {
+      float4 h[kBatch];
+#pragma unroll
+      for (int k = 0; k < kBatch; ++k) {
+        const int i = i0 + 32 * k;
+        if (i < M * 4) h[k] = *reinterpret_cast<const float4*>(&a.y[(size_t)(i >> 2) * kDim + 16 * tile + 4 * (i & 3)]);
+      }
+#pragma unroll
+      for (int k = 0; k < kBatch; ++k) {
+        const int i = i0 + 32 * k;
+        if (i < M * 4) {
+          float4 o = *reinterpret_cast<const float4*>(&ys[i >> 2][4 * (i & 3)]);
+          if constexpr ((FX & 128) == 0) o.x += h[k].x, o.y += h[k].y, o.z += h[k].z, o.w += h[k].w;
+          *reinterpret_cast<float4*>(&a.y[(size_t)(i >> 2) * kDim + 16 * tile + 4 * (i & 3)]) = o;
+        }
+      }
+    }
+  } else {
+    for (int i = lane; i < M * 16; i += 32) a.y[(size_t)(i >> 4) * kDim + 16 * tile + (i & 15)] = ys[i >> 4][i & 15];
+  }
 }
 
 // natural [N][K/2] packed e2m1 + [N][K/32] scales -> [N/16][K/64][32 lanes][16 B] + [N/16][K/64][8][4 B]
@@ -2799,6 +2894,32 @@ void set_moe_down_nch(int v) {
   if (v != 1 && v != 3 && v != 4) die("set_moe_down_nch(%d): 1, 3 or 4", v);
   g_down_nch = v;
 }
+// DSK_DOWN_F2 / DSK_DOWN_F3 (each 0 or 1, unset 0; anything else dies; read once, at the first call): bit 0 F2, bit 1 F3 of the NCH 4 form
+// (k_moe_down_ra's FX 32 / 64). The setter (tests) also takes the controls: 4 | 1 (F2 with the shared outputs never added), 8 | 2 (F3
+// with the group after the right one), which must give other bits.
+static int g_down_f = -1;  // -1: not read yet
+static size_t g_down_f_launches[4] = {0, 0, 0, 0};
+static int down_f_env(const char* name) {
+  const char* e = getenv(name);
+  if (!e || !e[0] || !strcmp(e, "0")) return 0;
+  if (!strcmp(e, "1")) return 1;
+  die("%s=%s: 0 or 1", name, e);
+}
+int moe_down_f() {
+  if (g_down_f < 0) {
+    g_down_f = down_f_env("DSK_DOWN_F2") | 2 * down_f_env("DSK_DOWN_F3");
+    if (g_down_f)
+      fprintf(stderr, "moe: the down kernel's NCH 4 form with%s%s (DSK_DOWN_F2=%d DSK_DOWN_F3=%d)\n",
+              g_down_f & 1 ? " the shared half-units first" : "", g_down_f & 2 ? " a unit's raw scale groups in one batch" : "", g_down_f & 1,
+              g_down_f >> 1 & 1);
+  }
+  return g_down_f;
+}
+void set_moe_down_f(int v) {
+  if (v != 0 && v != 1 && v != 2 && v != 3 && v != 5 && v != 10) die("set_moe_down_f(%d): 0..3, 5 or 10", v);
+  g_down_f = v;
+}
+size_t moe_down_f_launches(int f) { return f >= 0 && f < 4 ? g_down_f_launches[f] : 0; }
 #ifdef DSK_DOWNFIX_TEST
 // Test hooks of k_moe_down_ra's NCH 1 (tests/test_moedown.cu); compiled only into that binary (DSK_DOWNFIX_TEST), never into the engine.
 static int g_downfix_fx = 1;
@@ -2850,6 +2971,24 @@ int moe_up_form() {
 void set_moe_up_form(int v) {
   if (v < 0 || v > 3) die("set_moe_up_form(%d): 0..3", v);
   g_up_form = v;
+}
+// The NCH 4 form with F2 / F3 (f: 1, 2 or 3; the form of up to 96 rows in a wide build): blocks an SM, registers and local bytes a thread.
+int moe_down_f_blocks_per_sm(int f, int* regs, size_t* local_bytes) {
+  int occ = 0;
+  cudaFuncAttributes fa{};
+  auto get = [&](auto kernel) {
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, kernel));
+  };
+  switch (f) {
+    case 1: get(k_moe_down_ra<true, 3, 0, 1 | 32>); break;
+    case 2: get(k_moe_down_ra<true, 3, 0, 1 | 64>); break;
+    case 3: get(k_moe_down_ra<true, 3, 0, 1 | 32 | 64>); break;
+    default: die("moe_down_f_blocks_per_sm(%d): 1, 2 or 3", f);
+  }
+  *regs = fa.numRegs;
+  *local_bytes = fa.localSizeBytes;
+  return occ;
 }
 int moe_down_ra_blocks_per_sm(bool cs, int* regs, size_t* smem_bytes) {
   int occ = 0;
@@ -2939,12 +3078,21 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
         case 2: LAUNCH_DOWN_RA(false, 3, 2); break;
         case 3:
           if (moe_down_nch() == 4) {  // three bulk copies and the pass's operand forms (DSGB10_DOWN_NCH=4)
+            const int f = moe_down_f();
+            if ((f & 1) && ((uintptr_t)y & 15)) die("moe_rows: DSK_DOWN_F2 needs y 16-byte aligned (%p)", (void*)y);
+            ++g_down_f_launches[f & 3];
 #ifdef DSK_DOWNFIX_TEST
             if (g_downfix_fx == 9) LAUNCH_DOWN_RA(true, 3, 0, 9);
-            else LAUNCH_DOWN_RA(true, 3, 0, 1);
-#else
-            LAUNCH_DOWN_RA(true, 3, 0, 1);
+            else
 #endif
+              switch (f) {
+                case 1: LAUNCH_DOWN_RA(true, 3, 0, 1 | 32); break;              // F2
+                case 2: LAUNCH_DOWN_RA(true, 3, 0, 1 | 64); break;              // F3
+                case 3: LAUNCH_DOWN_RA(true, 3, 0, 1 | 32 | 64); break;         // both
+                case 5: LAUNCH_DOWN_RA(true, 3, 0, 1 | 32 | 128); break;        // F2's control
+                case 10: LAUNCH_DOWN_RA(true, 3, 0, 1 | 64 | 256); break;       // F3's control
+                default: LAUNCH_DOWN_RA(true, 3, 0, 1); break;
+              }
           } else if (moe_down_nch() == 1) {  // one bulk copy a unit (DSGB10_DOWN_NCH=1)
 #ifdef DSK_DOWNFIX_TEST
             switch (g_downfix_fx) {

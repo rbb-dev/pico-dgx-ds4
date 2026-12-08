@@ -2736,6 +2736,34 @@ static void test_rg() {
       return c;
     };
     const dsk::MoeWeights poolc = with_code(pool, "moe pool"), poolc98 = with_code(pool98, "moe pool98");
+    // pool39: pool98 with w2's raw scale groups as the model's layer 39 has them (records/measure-all/04-ktests/f3-scales.txt, rank 0:
+    // 86.93 % of its w2 groups coded, 43.07 % of its units (a tile's 9 groups) with a raw group, 8.71 % with more than four; layers 2-34:
+    // 8.4-12.6 % and 0.00-0.57 %). A unit is heavy with p 0.087 (each group raw with p 0.75) or light (p 0.051): about 43 % / 8 %.
+    // A raw group is a code group with one byte off the pair, as synth makes it. Its own generator: pool and pool98 keep their bytes.
+    dsk::MoeWeights pool39 = pool98;
+    {
+      std::vector<uint8_t> h(kPoolE * s2b);
+      uint32_t r39 = 3939;
+      auto rn = [&]() { r39 = r39 * 1664525u + 1013904223u; return r39 >> 8; };
+      size_t units = 0, flagged = 0, heavy = 0;
+      for (size_t u = 0; u < kPoolE * s2b / 288; ++u) {
+        const double pr = rn() % 1000 < 87 ? 0.75 : 0.051;
+        int nraw = 0;
+        for (int gi = 0; gi < 9; ++gi) {
+          uint8_t* grp = &h[u * 288 + gi * 32];
+          for (int i = 0; i < 32; ++i) grp[i] = rn() % 5 < 3 ? 120 : 121;
+          if ((double)(rn() % 100000) < pr * 100000) grp[rn() % 32] = (uint8_t)(116 + rn() % 4 + (rn() & 1) * 6), ++nraw;
+        }
+        ++units, flagged += nraw > 0, heavy += nraw > 4;
+      }
+      pool39.s2 = (const uint8_t*)to_dev(h);
+      printf("  moe pool39 (w2 as layer 39): %.2f %% of the units with a raw group, %.2f %% with more than four (layer 39: 43.07, 8.71)\n",
+             100.0 * flagged / units, 100.0 * heavy / units);
+    }
+    const dsk::MoeWeights poolc39 = with_code(pool39, "moe pool39");
+    // TK_DOWNF=1: of each routing only the F2 / F3 rows below (bits, controls, TIME-F); unset: they run with the rest
+    const bool downf_only = getenv("TK_DOWNF") && !strcmp(getenv("TK_DOWNF"), "1");
+    float *yf0 = dev_alloc<float>((size_t)kRgMax * D), *yf1 = dev_alloc<float>((size_t)kRgMax * D);
     auto* dx = reinterpret_cast<__nv_bfloat16*>(to_dev(rows64(x.as<uint16_t>(), D)));
     uint8_t *dq = dev_alloc<uint8_t>((size_t)kRgMax * D), *dqs = dev_alloc<uint8_t>((size_t)kRgMax * D / 32);
     dsk::act_quant(dx, kRgMax, D, dq, dqs, 0);
@@ -2755,6 +2783,15 @@ static void test_rg() {
         // two blocks an SM at every row count of up to 96 (80 and 96 share the 96-row kernel), in every build: a 128 build takes its
         // one-block form only for calls of 97 to 128 rows
         g_fail += occ < 2;
+      }
+      for (int f = 1; f <= 3; ++f) {  // F2, F3 and both: the same two blocks an SM, and no spills
+        int regs = 0;
+        size_t local = 0;
+        const int occ = dsk::moe_down_f_blocks_per_sm(f, &regs, &local);
+        const bool ok = occ >= 2 && local == 0;
+        g_fail += !ok;
+        printf("  k_moe_down_ra code NCH 4 + %s: %d registers a thread, %zu B local a thread, %d blocks an SM %s\n",
+               f == 1 ? "F2" : f == 2 ? "F3" : "F2 + F3", regs, local, occ, ok ? "ok" : "FAIL (2 blocks, 0 B local wanted)");
       }
     }
     const char* rname[] = {"moe spread", "moe shared", "moe same 6", "moe copy-like", "moe serving-like", "moe odd union"};
@@ -2871,6 +2908,78 @@ static void test_rg() {
       for (int r0 = 0; r0 < kRgMax; r0 += 8)  // the reference: 8-row calls (the engine's variants: up 0, down 4)
         dsk::moe(dq + (size_t)r0 * D, dqs + (size_t)r0 * D / 32, 8, didx + r0 * 6, dwts + r0 * 6, pool, ws8, y1 + (size_t)r0 * D,
                  dsk::MoeCfg{}, 0);
+      // F2 / F3 (DSK_DOWN_F2 / DSK_DOWN_F3: k_moe_down_ra's NCH 4 form with the shared half-units first, with a unit's raw scale groups in
+      // one batch, and both) against the NCH 4 form as served, bit for bit over the whole y: code scales, pools 51 % / 98 % / layer 39's
+      // raw groups, every row count, the 4- and 7-warp forms past 96 rows. Proof that the form ran: moe_down_f_launches(f) grows by one.
+      // Controls that must differ: F2 with the shared outputs never added (every pool); F3 with its later raw groups one group late (the
+      // pools with units of more than four raw groups: pool51, pool39; on pool98 it is reported, as it may find none).
+      {
+        const dsk::MoeWeights* PF[3] = {&poolc, &poolc98, &poolc39};
+        const char* pfn[3] = {"pool51", "pool98", "pool39"};
+        const int a0 = dsk::moe_down_async(), n0 = dsk::moe_down_nch(), w0 = dsk::down128_warps(), f0 = dsk::moe_down_f();
+        auto down = [&](const dsk::MoeWeights& pw, int m, float* yo) {
+          CUDA_CHECK(cudaMemset(yo, 0xFF, (size_t)kRgMax * D * 4));
+          CUDA_CHECK(cudaMemset(wsr, 0xAB, dsk::moe_rows_workspace_bytes()));
+          dsk::moe_rows(dq, dqs, m, didx, dwts, pw, wsr, yo, 0, 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+        };
+        dsk::set_moe_down_async(1), dsk::set_moe_down_nch(4);
+        for (int pi = 0; pi < 3; ++pi)
+          for (int m : kRgM) {
+            if (!rg_on(m)) continue;
+            for (int w128 : {4, 7}) {
+              if (w128 == 7 && m <= 96) continue;
+              dsk::set_down128_warps(w128);
+              dsk::set_moe_down_f(0);
+              down(*PF[pi], m, yf0);  // the served NCH 4 form
+              for (int f : {1, 2, 3, 5, 10}) {
+                dsk::set_moe_down_f(f);
+                const size_t l0 = dsk::moe_down_f_launches(f & 3);
+                down(*PF[pi], m, yf1);
+                const bool ran = dsk::moe_down_f_launches(f & 3) == l0 + 1;
+                const size_t d = diffd(yf0, yf1, (size_t)m * D);
+                char what[112];
+                snprintf(what, sizeof what, "%s (union %zu) NCH 4 + %s %s%s", rname[routing], nun,
+                         f == 1 ? "F2" : f == 2 ? "F3" : f == 3 ? "F2 + F3" : f == 5 ? "F2 CONTROL" : "F3 CONTROL", pfn[pi],
+                         m > 96 ? (w128 == 7 ? " 7 warps" : " 4 warps") : "");
+                if (f <= 3) {
+                  g_fail += d != 0 || !ran;
+                  printf("  %-56s M=%3d %s %zu outputs differ from NCH 4 (served)%s\n", what, m, d || !ran ? "FAIL" : "ok  ", d,
+                         ran ? "" : ", and the form did not run");
+                } else {
+                  const bool must = f == 5 || pi != 1;
+                  g_fail += !ran || (must && d == 0);
+                  printf("  %-56s M=%3d %s %zu outputs differ from NCH 4 (%s)\n", what, m,
+                         !ran ? "FAIL" : d ? "ok  " : must ? "FAIL" : "void", d, must ? "must be > 0, or the rows above cannot fail" : "reported");
+                }
+              }
+            }
+          }
+        // TIME-F: the down kernel alone (phase 4, after a whole call fills the workspace), us, median of 20 (TK_COLD=1: L2 evicted before
+        // each call); NCH 4 as served, F2, F3, both, NCH 4 again (the null); past 96 rows the served 7-warp form. Spread and serving-like
+        // routes, pool98 (the model's coded share) and pool39 (layer 39's raw groups).
+        if (routing == 0 || routing == 4)
+          for (int pi : {1, 2})
+            for (int m : {17, 32, 48, 64, 80, 96, 112, 128}) {
+              if (!rg_on(m)) continue;
+              dsk::set_down128_warps(7);
+              dsk::set_moe_down_f(0);
+              dsk::moe_rows(dq, dqs, m, didx, dwts, *PF[pi], wsr, yf0, 0, 0);
+              CUDA_CHECK(cudaDeviceSynchronize());
+              double t[5];
+              const int fs[5] = {0, 1, 2, 3, 0};
+              for (int k = 0; k < 5; ++k) {
+                dsk::set_moe_down_f(fs[k]);
+                t[k] = 1000.0 * time_ms([&] { dsk::moe_rows(dq, dqs, m, didx, dwts, *PF[pi], wsr, yf0, 0, 0, 4); }, 20);
+              }
+              printf("  TIME-F %-17s M=%3d (union %zu, %s code, %s): down alone, NCH 4 %.1f us | F2 %.1f (%+.1f) | F3 %.1f (%+.1f) |"
+                     " F2 + F3 %.1f (%+.1f) | NCH 4 again %.1f (null %+.1f)\n", rname[routing], m, nun, pfn[pi], g_cold ? "cold" : "warm",
+                     t[0], t[1], t[1] - t[0], t[2], t[2] - t[0], t[3], t[3] - t[0], t[4], t[4] - t[0]);
+            }
+        dsk::set_moe_down_f(f0), dsk::set_down128_warps(w0), dsk::set_moe_down_nch(n0), dsk::set_moe_down_async(a0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+      }
+      if (downf_only) continue;
       for (int cs = 0; cs < 2; ++cs)
         for (int gq : {0, 2, 4})
           for (int m : kRgM) {
