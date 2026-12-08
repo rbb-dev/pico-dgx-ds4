@@ -26,6 +26,11 @@ add_executable(engram_break_test tools/break_test.cpp)
 target_compile_definitions(engram_break_test PRIVATE DSGB10_TEST_FAULTS)
 target_link_libraries(engram_break_test PRIVATE engram)
 
+# SQEs an io_uring_enter left in the ring (EAGAIN, EBUSY, a short count) go with the next call (tools/uring_resubmit_test.cpp;
+# host only, needs io_uring)
+add_executable(engram_uring_resubmit_test tools/uring_resubmit_test.cpp)
+target_link_libraries(engram_uring_resubmit_test PRIVATE engram)
+
 foreach(tool hashcheck iobench rowcheck storecheck gathercheck cachesim e2e pack)
   add_executable(engram_${tool} tools/${tool}.cpp)
   target_link_libraries(engram_${tool} PRIVATE engram)

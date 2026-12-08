@@ -92,12 +92,16 @@ class Uring {
 
   // Publishes the queued SQEs and enters the kernel to submit them, optionally waiting for
   // `wait_nr` completions. Returns the number submitted.
+  // to_submit is every SQE published and not yet consumed (the tail less the kernel's head), as liburing's __io_uring_flush_sq
+  // computes it (src/queue.c, `return tail - IO_URING_READ_ONCE(*sq->khead)`): SQEs an EAGAIN / EBUSY or a short count left
+  // behind go with the next call. Counting only the ones queued since the last call left them in the ring for good, and a
+  // wait for a completion (store.cpp's submit(1)) whose reads were all among them never returned.
   int submit(unsigned wait_nr = 0) {
-    const unsigned n = local_tail_ - published_;
-    if (n) {
+    if (local_tail_ != published_) {
       __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
       published_ = local_tail_;
     }
+    const unsigned n = published_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
     if (!n && !wait_nr) return 0;
     for (;;) {
       const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
