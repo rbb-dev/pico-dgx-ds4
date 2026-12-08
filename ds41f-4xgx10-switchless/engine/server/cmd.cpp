@@ -70,6 +70,7 @@ struct MemWatchState {
   std::string over;
   uint64_t ids = 0;  // rank 0: the server's token ids, in the heap but a line of their own (mem_watch_note)
   uint64_t seq = 0;  // watches read by rank 0
+  double note_at = 0;  // rank 0: when the standing line was printed last (memwatch::note_due)
 };
 MemWatchState g_watch;
 
@@ -81,6 +82,11 @@ void mem_watch_run(int rank) {
   if (rank != 0) return;
   const bool report = g_watch.w.observe(all, comm::kRanks);
   g_watch.seq++;
+  if (const double t = now_s(); memwatch::note_due(true, t, g_watch.note_at)) {
+    g_watch.note_at = t;
+    std::printf("%s\n", memwatch::note_line(all, comm::kRanks, g_watch.ids).c_str());
+    std::fflush(stdout);
+  }
   if (!report) return;
   std::string over = g_watch.over;
   for (int r = 0; r < comm::kRanks; ++r)

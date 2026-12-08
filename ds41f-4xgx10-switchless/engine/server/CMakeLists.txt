@@ -69,6 +69,10 @@ target_include_directories(img_hold_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(ids_file_test tests/ids_file_test.cpp)
 # ids_file.h's Keeper under a kept index: superseded files go at the next put (host only; builds against 1dab8da's header too)
 add_executable(ids_keeper_test tests/ids_keeper_test.cpp)
+# ids_file.h, alt_map.h, mem_watch.h: what keeps rank 0's host memory from growing with the conversations served while requests never
+# stop (host only; -DPICO_OLD_DRIFT builds it without the rules and the cases marked "red" fail, -DPICO_OLD_ENDWORK without the
+# bounds on one call's work and the cases marked "work" fail)
+add_executable(drift_test tests/drift_test.cpp)
 
 # common/byte_account.h: the byte account at ready: meminfo and status texts, the remainder, its bound (host only)
 add_executable(byte_account_test tests/byte_account_test.cpp)

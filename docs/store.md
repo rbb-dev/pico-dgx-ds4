@@ -100,7 +100,7 @@ dropped), a **governor** (the process sheds load when its reading passes the cap
 | image process outside the engine (rank 0) | 512 MiB (media worker) or 1,260 MiB (encoder container) | `--media-mib`, `--encoder-mib` | hard cap: its container's memory limit |
 | front-end output queue (rank 0) | 64 MiB a connection | | refusal: the connection is dropped past it |
 | request frames (rank 0) | twice `--frame-stage-mib` (400) | `--frame-stage-mib` | refusal: a larger frame is answered `too-large` and skipped unread |
-| server token ids (rank 0) | 1,024 MiB | `--ids-host-mib` | governor: idle conversations' ids go to files past it |
+| server token ids (rank 0) | 1,024 MiB | `--ids-host-mib` | governor: idle conversations' ids go to files past it: at every request's end (a file for the request's conversation and one for its base, then up to 8 files or 4 MiB more), and while idle the rest |
 | state gather buffer | computed | | |
 | the kernel's own growth | 0.75 GiB | `--pool-slack-gib` | not enforced; shown as observed plus margin |
 | the split cache's buffers | computed | | counted |

@@ -11,11 +11,19 @@
 //
 // PICO_OLD_RULES (never defined by the engine) builds the policy without the rule: nothing is moved out and a removed
 // conversation's file stays, so the tests can show they fail on it.
+// PICO_OLD_DRIFT (never defined by the engine either) builds it without the rules that keep the ids' memory bounded while requests
+// never stop: a request's end sends out its budget whatever the request brought in (end_need), a freed conversation's files stay
+// until the next index (Keeper::drop), and the files stay in the page cache (uncache, Keeper::settle).
+// PICO_OLD_ENDWORK (never defined by the engine either) builds those rules without the bounds on what one call does on the server's
+// thread: a request's end writes up to 512 files for its need, a read-back and a file's turn drop the file's pages without looking
+// at them, a turn that finds its file removed is not counted, the idle pass has no limit and the queue of turns no length.
+// tests/drift_test.cpp fails on each: the cases marked "red" on the first, those marked "work" on the second.
 #pragma once
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <set>
@@ -130,8 +139,53 @@ inline bool sweep(const std::string& dir, const Named& keep, std::string* why) {
 // The directory made and emptied of files an earlier run left.
 inline bool prepare(const std::string& dir, std::string* why) { return ensure_dir(dir, why) && sweep(dir, {}, why); }
 
-// ids written to the conversation's file (under a temporary name, then renamed: the file is whole or absent). Buffered: the
-// page cache holds it and is reclaimable, so there is no sync.
+// What the page cache holds of a file: its pages there, and those of them that are dirty or being written (cachestat, Linux 6.5).
+// known false: the kernel has no such call.
+struct Pages {
+  bool known = false;
+  uint64_t cached = 0, busy = 0;
+};
+inline Pages page_state(int fd) {
+#ifdef SYS_cachestat
+  constexpr long kCall = SYS_cachestat;
+#else
+  constexpr long kCall = 451;  // the same number on every architecture
+#endif
+  struct {
+    uint64_t off, len;
+  } range{0, 0};  // the whole file
+  struct {
+    uint64_t cache, dirty, writeback, evicted, recently_evicted;
+  } st{};
+  if (syscall(kCall, fd, &range, &st, 0u) != 0) return {};
+  return {true, st.cache, st.dirty + st.writeback};
+}
+
+// The file's pages leave the page cache (POSIX_FADV_DONTNEED), when all of them are clean. An ids file is read once, when its
+// conversation comes back, so the cache gains nothing by holding it, and the engine's own footprint then does not grow by every ids
+// file it ever wrote. A file with a dirty page is left as it is (kLater): the kernel writes it in its own time, and dropping it
+// meanwhile would start its write-out from this thread, free nothing and have the kernel drain every CPU's page lists.
+// kDone: nothing of the file is in the cache now, or the kernel cannot say (then the pages are dropped unseen).
+// PICO_OLD_DRIFT: nothing (the pages stay until the kernel wants them). PICO_OLD_ENDWORK: dropped unseen, and always kLater.
+enum class Cool : uint8_t { kDone, kLater };
+inline Cool uncache(int fd) {
+#if defined(PICO_OLD_DRIFT)
+  (void)fd;
+  return Cool::kDone;
+#elif defined(PICO_OLD_ENDWORK)
+  posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  return Cool::kLater;
+#else
+  const Pages p = page_state(fd);
+  if (p.known && p.cached == 0) return Cool::kDone;
+  if (p.known && p.busy != 0) return Cool::kLater;
+  posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  return Cool::kDone;
+#endif
+}
+
+// ids written to the conversation's file (under a temporary name, then renamed: the file is whole or absent). Buffered, no sync:
+// the kernel writes it in its own time and Keeper::settle then takes its pages out of the page cache.
 inline bool write(const std::string& dir, int handle, const std::vector<int32_t>& ids, std::string* why, uint64_t* sum = nullptr, uint64_t seq = 0) {
   const std::string p = path(dir, handle, seq), tmp = p + ".new";
   unlink(tmp.c_str());
@@ -219,6 +273,9 @@ inline bool read(const std::string& dir, int handle, std::vector<int32_t>* out, 
   }
   out->resize((size_t)h.count);
   ok = all(out->data(), (size_t)(h.count * kIdBytes)) && keepfile::fnv(out->data(), (size_t)(h.count * kIdBytes)) == h.sum;
+#ifdef PICO_OLD_ENDWORK
+  uncache(fd);
+#endif  // the read put the file in the page cache: its caller gives it a turn (Keeper::cool), nothing is dropped here
   close(fd);
   if (!ok) {
     out->clear();
@@ -261,21 +318,36 @@ struct Cand {
 // leave; a sum that stays over the cap with every candidate out is a running request's, which the cap does not touch.
 // `budget`: at most about this many bytes go out in one call (always at least one conversation), and at most `max_files` files, so a
 // call at a request's end stays short (4 MiB of 8 KB histories would be 512 files); the idle call has neither.
+// `need`, `need_files` (end_need, end_files): before the budget and the file count are counted, up to `need_files` conversations go
+// out while fewer than `need` bytes have: what the request that just ended brought in. So one call writes at most
+// `need_files` + `max_files` files. PICO_OLD_DRIFT: no need. PICO_OLD_ENDWORK: the need in up to 512 files.
 inline std::vector<int> pick_out(std::vector<Cand> c, uint64_t in_memory_bytes, uint64_t cap_bytes, uint64_t budget = UINT64_MAX,
-                                 int max_files = INT_MAX) {
+                                 int max_files = INT_MAX, uint64_t need = 0, int need_files = 0) {
   std::vector<int> out;
+#ifdef PICO_OLD_DRIFT
+  need = 0;
+#endif
+#ifdef PICO_OLD_ENDWORK
+  if (need) need_files = 512;
+#endif
 #ifndef PICO_OLD_RULES
   std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.used != b.used ? a.used < b.used : a.handle < b.handle; });
-  uint64_t gone = 0;
+  uint64_t for_need = 0, gone = 0;  // bytes out on the need's account, and on the budget's
+  int n_need = 0, n = 0;            // files on each
   for (const Cand& x : c) {
-    if (in_memory_bytes <= cap_bytes || (!out.empty() && gone >= budget) || (int)out.size() >= std::max(1, max_files)) break;
+    if (in_memory_bytes <= cap_bytes) break;
     if (x.positions == 0) continue;
+    if (for_need < need && n_need < need_files) {
+      ++n_need, for_need += x.positions * kIdBytes;
+    } else {
+      if ((n > 0 && gone >= budget) || n >= std::max(1, max_files)) break;
+      ++n, gone += x.positions * kIdBytes;
+    }
     out.push_back(x.handle);
     in_memory_bytes -= std::min(in_memory_bytes, x.positions * kIdBytes);
-    gone += x.positions * kIdBytes;
   }
 #else
-  (void)c, (void)in_memory_bytes, (void)cap_bytes, (void)budget, (void)max_files;  // without the rule: the ids stay in memory whatever their sum
+  (void)c, (void)in_memory_bytes, (void)cap_bytes, (void)budget, (void)max_files, (void)need, (void)need_files;  // without the rule: the ids stay in memory whatever their sum
 #endif
   return out;
 }
@@ -296,6 +368,34 @@ inline bool trim_due(bool idle, bool request_ended) {
 // (a 4M-window history, 16 MiB, ~20 ms) still goes alone: the call's line says so when it takes 5 ms or more.
 constexpr uint64_t kEndBudget = 4ull << 20;
 constexpr int kEndFiles = 8;
+// The files whose turn one call takes (Keeper::settle), at a request's end and in the idle pass alike (the idle pass runs every
+// idle tick, four times a second): more than one end writes, so the turns keep up with the writes.
+// PICO_OLD_ENDWORK: the idle pass takes every turn that is due.
+constexpr int kSettleFiles = 16;
+inline int settle_cap(bool at_end) {
+#ifdef PICO_OLD_ENDWORK
+  return at_end ? kSettleFiles : INT_MAX;
+#else
+  (void)at_end;
+  return kSettleFiles;
+#endif
+}
+// What a request's end sends out before its budget and its file count are counted (pick_out's `need` and `need_files`): as many
+// bytes as the request may have brought into memory, the buffers of its conversation's ids and of its fork base's (made for it, or
+// read back from their files at its start), in at most one file for each of the two. The budget alone does not keep up with every
+// request: a fork of a conversation that was in a file brings two histories, and 4 MiB send one of 4 MiB or more.
+// So one end writes at most 2 + kEndFiles files and about its request's own bytes and the budget, whatever is over the cap; what
+// it leaves over the cap the next ends send, kEndFiles files each, and the idle call the rest.
+// PICO_OLD_DRIFT: no need.
+inline uint64_t end_need(uint64_t own_bytes, uint64_t base_bytes) {
+#ifdef PICO_OLD_DRIFT
+  (void)own_bytes, (void)base_bytes;
+  return 0;
+#else
+  return own_bytes + base_bytes;
+#endif
+}
+inline int end_files(uint64_t own_bytes, uint64_t base_bytes) { return (own_bytes != 0) + (base_bytes != 0); }
 
 // The whole pages inside a history's buffer that is about to be freed go back to the system now (MADV_DONTNEED). Freeing alone returns
 // them only when malloc took the buffer from mmap: glibc raises its mmap threshold to the size of the largest mapped block freed (up to
@@ -336,6 +436,9 @@ inline void free_history(std::vector<int32_t>* v) {
 // when `committed` says an index naming the survivors is on the disk. After a crash the last index finds every file it names whole.
 // PICO_OLD_RULES: a put replaces the conversation's one file (<handle>.ids) in place, so an index written before it names a
 // file that no longer matches.
+// A freed conversation's files go at once too (drop), again but the one the last index names; and a file leaves the page cache once
+// the kernel has written it (settle). PICO_OLD_DRIFT: under an index a freed conversation's files and their entries here
+// stay until the next index, which is written only while the engine idles, and no file leaves the page cache.
 class Keeper {
  public:
   struct Ref {
@@ -345,7 +448,8 @@ class Keeper {
   Keeper(std::string dir, bool index_on, uint64_t seq0) : dir_(std::move(dir)), index_on_(index_on), seq_(seq0) {}
 
   // The ids written to a new file; *out names it. The conversation's earlier files stay until an index that does not name them is on disk.
-  bool put(int handle, const std::vector<int32_t>& ids, Ref* out, std::string* why) {
+  // `now`: the caller's clock, seconds (settle's): the file's turn to leave the page cache is kCoolS after it.
+  bool put(int handle, const std::vector<int32_t>& ids, Ref* out, std::string* why, double now = 0) {
 #ifndef PICO_OLD_RULES
     const uint64_t seq = ++seq_;
 #else
@@ -364,21 +468,69 @@ class Keeper {
       else ++it;
     }
     out->seq = seq, out->sum = sum;
+    cool(handle, seq, now);
     return true;
   }
+  // A file that is in the page cache now (written, or read back) gets its turn kCoolS from `now`. The queue holds kCoolMax turns: past
+  // that the oldest is dropped, and its file's pages stay until the kernel wants them.
+  static constexpr double kCoolS = 40;
+  static constexpr size_t kCoolMax = 4096;
+  void cool(int handle, uint64_t seq, double now) {
+#ifndef PICO_OLD_DRIFT
+    cool_.push_back({handle, seq, now + kCoolS, 0});
+#ifndef PICO_OLD_ENDWORK
+    while (cool_.size() > kCoolMax) cool_.pop_front();
+#endif
+#else
+    (void)handle, (void)seq, (void)now;
+#endif
+  }
+  // The turns that are due, at most `max_turns` of them a call (settle_cap): each file's clean pages leave the page cache (uncache).
+  // With the kernel's usual settings a dirty page is written within about 35 s, so at its turn the file is clean and goes. A file
+  // with a dirty page still has one more turn, kCoolS later, and after that is the kernel's. A turn whose file is removed counts
+  // like any other: a call looks at `max_turns` files at most. Returns the turns taken.
+  // So the page cache holds the ids files of the last two periods and of the turns still queued, however many go out.
+  int settle(double now, int max_turns = INT_MAX) {
+    int n = 0;
+    while (!cool_.empty() && cool_.front().due <= now && n < max_turns) {
+      const Turn c = cool_.front();
+      cool_.pop_front();
+      const int fd = open(path(dir_, c.handle, c.seq).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+#ifndef PICO_OLD_ENDWORK
+      ++n;
+      if (fd < 0) continue;
+#else
+      if (fd < 0) continue;
+      ++n;
+#endif
+      const Cool r = uncache(fd);
+      close(fd);
+      if (r == Cool::kLater && c.turn == 0) cool_.push_back({c.handle, c.seq, now + kCoolS, 1});
+    }
+    return n;
+  }
+  size_t cooling() const { return cool_.size(); }
   // A file the loaded index names (and its seq counts for the next one).
   void adopt(int handle, uint64_t seq) {
     files_[handle].insert(seq);
     named_[handle] = seq;
     seq_ = std::max(seq_, seq);
   }
-  // The conversation is freed: its files go (now, or with the next index that does not name them).
+  // The conversation is freed: its files go now, but the one the last index on the disk names (with an index: a crash comes back
+  // to that conversation and its file), which goes with the next index. So the files on the disk and their entries here are those of
+  // the conversations that live and of those the last index names, however long the engine goes without writing an index.
   void drop(int handle) {
+#ifdef PICO_OLD_DRIFT
     if (index_on_) return;
+#endif
     const auto it = files_.find(handle);
     if (it == files_.end()) return;
-    for (const uint64_t q : it->second) remove(dir_, handle, q);
-    files_.erase(it);
+    const auto nm = named_.find(handle);
+    for (auto q = it->second.begin(); q != it->second.end();) {
+      if (index_on_ && nm != named_.end() && nm->second == *q) ++q;
+      else remove(dir_, handle, *q), q = it->second.erase(q);
+    }
+    if (it->second.empty()) files_.erase(it);
   }
   // An index that names `named` (handle -> seq) is on the disk: every other file is removed.
   void committed(const std::map<int, uint64_t>& named) {
@@ -411,6 +563,13 @@ class Keeper {
   uint64_t seq_;
   std::map<int, std::set<uint64_t>> files_;
   std::map<int, uint64_t> named_;  // the files the last index on the disk names (adopt, committed): never removed before the next
+  struct Turn {
+    int handle;
+    uint64_t seq;
+    double due;  // settle's clock at its turn
+    int turn;    // 0: its first, 1: its second and last
+  };
+  std::deque<Turn> cool_;  // the files that may be in the page cache, in the order of their turns (settle); at most kCoolMax
 };
 
 }  // namespace idsfile

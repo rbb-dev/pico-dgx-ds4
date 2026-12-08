@@ -8,6 +8,8 @@
 //
 // PICO_OLD_RULES (never defined by the engine) builds the report without the rule: every reading under the threshold prints, and the
 // watch never rides a run (a watch that is due ends the run, as a pause; the bit is never set).
+// PICO_OLD_DRIFT (never defined by the engine) builds it without the standing line (note_due): the log then says nothing of the
+// heaps unless a reading is low.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -197,6 +199,32 @@ inline std::string low_line(int rank, uint64_t avail, uint64_t keep, const std::
   std::snprintf(b, sizeof b, "memory: rank %d has %.2f GiB available, under the %.2f GiB left to the host; lines over their cap: ", rank,
                 avail / 1073741824.0, keep / 1073741824.0);
   return std::string(b) + (over.empty() ? "none known" : over);
+}
+
+// The standing line: every kNoteS rank 0 prints the four ranks' heap lines and MemAvailable and the token ids in memory, whether or
+// not a reading is low. Read an hour apart, two of them say which line a rank's memory went to: its heap's live bytes (this line), the
+// ids (their own figure), or neither, and then what the rank's resident memory gained is pages its allocator holds free, or the
+// kernel's. PICO_OLD_DRIFT: never.
+constexpr double kNoteS = 600;
+inline bool note_due(bool on, double now, double last) {
+#ifdef PICO_OLD_DRIFT
+  (void)on, (void)now, (void)last;
+  return false;
+#else
+  return on && now - last >= kNoteS;
+#endif
+}
+inline std::string note_line(const Sample* s, int n, uint64_t ids) {
+  std::string heap, avail;
+  char b[64];
+  for (int r = 0; r < n; ++r) {
+    std::snprintf(b, sizeof b, " %.0f", s[r].heap / 1048576.0);
+    heap += b;
+    std::snprintf(b, sizeof b, " %.2f", s[r].avail / 1073741824.0);
+    avail += b;
+  }
+  std::snprintf(b, sizeof b, "%.1f", ids / 1048576.0);
+  return "memory: heap by rank" + heap + " MiB (rank 0's less its token ids, " + b + " MiB in memory); available" + avail + " GiB";
 }
 
 }  // namespace memwatch

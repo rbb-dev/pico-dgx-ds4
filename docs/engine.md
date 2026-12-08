@@ -347,8 +347,10 @@ is read again from the history the client sends. The indexes stay after a start:
 **What the indexes hold.** The server's index, `server.<tag>.index`, names each session's id, its restart ranges, when it was
 last used, its epoch and the history size its last DONE reported, and the count and sum of its ids file
 (`<disk-dir>/ids/<handle>.<seq>.ids`: the token ids live in that file, not in the index). A file an index names is never
-changed: every write of a conversation's ids is a new file, and a file no index names is removed only after the next index is
-on the disk.
+changed: every write of a conversation's ids is a new file. A file no index names goes when its conversation writes a newer one
+or is freed; the file the last index names goes once the next index is on the disk. A file written or read back 40 s ago or longer is taken
+out of the page cache once the kernel has written it (it is read once, when its conversation comes back); a few files a request's
+end and an idle moment, never on a request's way in.
 
 **The front-end's table.** dsfront saves its session table while serving and at its own stop (`--table-file`;
 `run/front.table` under the units): each session's cut points, with no text and no ids

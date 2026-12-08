@@ -101,6 +101,7 @@
 #include "common/frontend_protocol.h"
 #include "common/keepfile.h"
 #include "server/ids_file.h"
+#include "server/alt_map.h"
 #include "server/frames.h"
 #include "server/mem_watch.h"
 #include "server/pixels.h"
@@ -1001,6 +1002,7 @@ class Server {
       if (wall - it->second.t_used > keep_age_s_) {
         v.push_back({kStFree, it->second.h, 0, 0});
         drop_ids(it->second);
+        altmap::forget(alt_, it->second.owner, it->second.factor, it->first);
         it = sess_.erase(it);
         ++old;
         continue;
@@ -1021,6 +1023,7 @@ class Server {
       } else {
         v.push_back({kStFree, s.h, 0, 0});
         drop_ids(sess_.at(id));
+        altmap::forget(alt_, s.owner, s.factor, id);
         sess_.erase(id);
         ++freed;
       }
@@ -1188,6 +1191,7 @@ class Server {
       if (S.slot < 0 && keep_age_s_ > 0 && S.t_used > 0 && now - S.t_used > keep_age_s_) {  // a line's is kept
         v.push_back({kStFree, S.h, 0, 0});
         drop_ids(S);
+        altmap::forget(alt_, S.owner, S.factor, it->first);
         it = sess_.erase(it);
         ++expired;
         continue;
@@ -1274,6 +1278,7 @@ class Server {
           std::printf("serve: session %016llx evicted to make room\n", (unsigned long long)it->first);
           if (it->second.slot >= 0) v.push_back({kStRelease, 0, it->second.slot, 0}), slot_[it->second.slot] = 0;
           drop_ids(it->second);
+          altmap::forget(alt_, it->second.owner, it->second.factor, it->first);
           sess_.erase(it);
           break;
         }
@@ -1295,11 +1300,18 @@ class Server {
   // When the ids in memory pass the cap, the least recently used idle conversations' ids go to their files and are freed (their pages
   // given back at once: idsfile::free_history). Only a conversation on no line and in no flight goes: nothing reads the ids of a
   // conversation a request is not using, and a request's use starts with unspill, which reads them back. Called while idle (no limit)
-  // and at every request's end (`budget` bytes at most, and never the conversation `skip` that just ended, whose held requests
-  // may follow at once). A call that wrote anything outside the idle path says so when it took 5 ms or more, or with the detail log.
-  void ids_to_files(uint64_t budget = UINT64_MAX, uint64_t skip = 0, int max_files = INT_MAX) {
-    if (o_.ids_dir.empty()) return;
+  // and at every request's end: first what the request brought in (`need` bytes in at most `need_files` files: idsfile::end_need,
+  // end_files), then `budget` bytes and `max_files` files at most; never the conversation `skip` that just ended, whose held
+  // requests may follow at once. So one end writes at most need_files + max_files files; what it leaves over the cap the next ends
+  // and the idle call send. A call that wrote anything outside the idle path says so when it took 5 ms or more, or with the detail log.
+  // Every call also gives a few ids files their turn to leave the page cache (Keeper::settle, idsfile::settle_cap).
+  void ids_to_files(uint64_t budget = UINT64_MAX, uint64_t skip = 0, int max_files = INT_MAX, uint64_t need = 0, int need_files = 0) {
     const bool at_end = budget != UINT64_MAX;
+    const double ts = now_s();
+    if (const int cooled = keeper_.settle(ts, idsfile::settle_cap(at_end)); cooled && at_end)
+      if (const double ms = 1e3 * (now_s() - ts); g_log_detail || ms >= 5.0)
+        std::printf("serve: the turns of %d ids files to leave the page cache at a request's end in %.1f ms\n", cooled, ms);
+    if (o_.ids_dir.empty()) return;
     if (at_end && now_s() < ids_fail_until_) return;  // a write failed a moment ago (a full disk): the request ends do not try each time
     const uint64_t total = ids_bytes();
     if (total <= o_.ids_host_bytes) return;  // the common case at a request's end: one pass over the conversations, nothing more
@@ -1313,7 +1325,7 @@ class Server {
     }
     int n = 0;
     uint64_t moved = 0;
-    for (const int h : idsfile::pick_out(std::move(c), total, o_.ids_host_bytes, budget, max_files)) {
+    for (const int h : idsfile::pick_out(std::move(c), total, o_.ids_host_bytes, budget, max_files, need, need_files)) {
       Session& s = *by_h.at(h);
       std::string why;
       if (!ids_file_now(s, &why)) {
@@ -1338,7 +1350,7 @@ class Server {
     if (s.file_ok) return true;
     if (o_.ids_dir.empty()) return *why = "no ids directory", false;
     idsfile::Keeper::Ref r;
-    if (!keeper_.put(s.h, s.hist, &r, why)) return false;  // a new file: the one the last index names is left as it is
+    if (!keeper_.put(s.h, s.hist, &r, why, now_s())) return false;  // a new file: the one the last index names is left as it is
     s.file = r, s.file_ok = true;
     return true;
   }
@@ -1354,6 +1366,7 @@ class Server {
       x.hist = std::move(v);
       x.ids_out = false, x.ids_n = 0;  // the file stays: it holds the history until a run changes it (the kept index may name it)
       --ids_files_;
+      keeper_.cool(x.h, x.file.seq, now_s());  // the read put it in the page cache: it leaves at its turn, not on this request's path
       return true;
     }
     std::printf("serve: session %016llx: its ids file %s; the conversation is freed\n", (unsigned long long)key, why.empty() ? "is gone or holds another count" : why.c_str());
@@ -1368,9 +1381,10 @@ class Server {
     if (it->second.slot >= 0) v.push_back({kStRelease, 0, it->second.slot, 0}), slot_[it->second.slot] = 0;
     state(v);
     drop_ids(it->second);
+    altmap::forget(alt_, it->second.owner, it->second.factor, key);
     sess_.erase(it);
   }
-  // The conversation is freed: its ids files go (at once, or with the next index, which does not name them).
+  // The conversation is freed: its ids files go at once, but the one the last index names, which goes with the next index.
   void drop_ids(Session& x) {
     if (x.ids_out) --ids_files_;
     keeper_.drop(x.h);
@@ -1409,6 +1423,7 @@ class Server {
       v.push_back({kStFree, victim->second.h, 0, 0});
       if (victim->second.slot >= 0) v.push_back({kStRelease, 0, victim->second.slot, 0}), slot_[victim->second.slot] = 0;
       drop_ids(victim->second);
+      altmap::forget(alt_, victim->second.owner, victim->second.factor, victim->first);
       sess_.erase(victim);
     }
     if (!v.empty()) state(v);
@@ -4271,7 +4286,12 @@ class Server {
       if (it->h.session_id == h.session_id) ready_.push_back(std::move(*it)), it = held_.erase(it);
       else ++it;
     evict(h.session_id);
-    if (idsfile::trim_due(false, true)) ids_to_files(idsfile::kEndBudget, h.session_id, idsfile::kEndFiles);  // the cap holds under steady traffic too
+    if (idsfile::trim_due(false, true)) {  // the cap holds under steady traffic too: this end sends out what its request brought in, in two files at most, and a budget more
+      const Session* own = find_at(h.session_id, f.fac);
+      const Session* base = h.base_session_id ? find_at(h.base_session_id, f.fac) : nullptr;
+      const uint64_t ob = own ? idsfile::held_bytes(own->hist) : 0, bb = base ? idsfile::held_bytes(base->hist) : 0;
+      ids_to_files(idsfile::kEndBudget, h.session_id, idsfile::kEndFiles, idsfile::end_need(ob, bb), idsfile::end_files(ob, bb));
+    }
   }
 
   Session* find(uint64_t id) {
