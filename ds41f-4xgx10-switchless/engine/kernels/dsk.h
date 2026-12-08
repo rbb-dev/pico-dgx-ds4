@@ -23,14 +23,19 @@ constexpr int kLowRows = 8;
 constexpr int kMaxRows = 16;
 constexpr int kTopK = 6;                      // routed experts per row
 constexpr int kMaxUnion = kMaxRows * kTopK;  // distinct experts one MoE call can touch
-// The most rows a wide (row-group) call takes: 4 groups of 16 rows. DSK_WIDE_ROWS=96 (a test build: cmake -DDSK_WIDE_ROWS=96)
-// builds the row-group kernels for 5 and 6 groups, that is for calls of 65 to 96 rows; the engine's build leaves it at 64, and
-// then every kernel is the one it was before. The check of every wide entry point below is against this constant.
+// The most rows a wide (row-group) call takes: 4 groups of 16 rows. DSK_WIDE_ROWS=96 (cmake -DDSK_WIDE_ROWS=96, the engine's build)
+// builds the row-group kernels for 5 and 6 groups, that is for calls of 65 to 96 rows; DSK_WIDE_ROWS=128 for 7 and 8 groups as well
+// (calls of 97 to 128 rows); without it every kernel is the 64-row build's. The check of every wide entry point below is against this
+// constant.
 #ifndef DSK_WIDE_ROWS
 #define DSK_WIDE_ROWS 64
 #endif
 constexpr int kWideRows = DSK_WIDE_ROWS;
-static_assert(kWideRows == 64 || kWideRows == 96, "DSK_WIDE_ROWS: 64 (4 groups of 16 rows) or 96 (6 groups)");
+static_assert(kWideRows == 64 || kWideRows == 96 || kWideRows == 128,
+              "DSK_WIDE_ROWS: 64 (4 groups of 16 rows), 96 (6 groups) or 128 (8 groups)");
+// The widest call that keeps the 96-row build's kernels (6 groups): in a 128 build a call of 97 rows or more takes the forms of 7 and 8
+// groups, and a call of 96 rows or fewer the ones it had.
+constexpr int kMidWideRows = kWideRows < 96 ? kWideRows : 96;
 // The rows a call's kernels are built for: 8 up to 8 rows, 16 above.
 constexpr int row_budget(int M) { return M <= kLowRows ? kLowRows : kMaxRows; }
 
@@ -219,8 +224,8 @@ void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float 
 // byte of mask is non-zero: those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
                             int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st);
-// wide64, the coded-head GEMM: gemv_bf16x_norm (coded) / gemv_bf16_norm over M <= 64 rows, fp32 out, the weights read
-// once for every group of 16 rows; the bits of calls of 16 rows in row order (M <= 16: that call).
+// wide64, the coded-head GEMM: gemv_bf16x_norm (coded) / gemv_bf16_norm over M <= kWideRows rows, fp32 out, the weights read
+// once for every group of 16 rows (twice past 96 rows); the bits of calls of 16 rows in row order (M <= 16: that call).
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
                          bool coded, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st,
                          __nv_bfloat16* pre = nullptr);
@@ -232,15 +237,18 @@ void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, fl
 void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
               __nv_bfloat16* y, GemvCfg cfg, bool cuda_cores, cudaStream_t st, uint8_t* q = nullptr,
               uint8_t* qs = nullptr);
-// exact wide steps (docs/copy.md): the row-group kernels of an exact wide step. M <= kWideRows rows (64; 96 in the test build); the weights are read once
+// exact wide steps (docs/copy.md): the row-group kernels of an exact wide step. M <= kWideRows rows (64, 96 or 128 by the build); the weights are read once
 // for every group of 16 rows and each row's outputs are those of a call of at most 16 rows (so of an 8-row call), bit
 // for bit. M <= 16: that call. gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
-// mt 1); gemv_woa_rows = gemv_woa (mt 1).
+// mt 1); gemv_woa_rows = gemv_woa (mt 1). In a 128 build a call of 97 to 128 rows: gemv_fp8_rows' slice-serial path (cfg.rs) takes
+// 7 and 8 groups in one launch, its passes over the weight tile of 3 groups (DSK_RS_PASS=3, the default) or 4 (DSK_RS_PASS=4); the
+// other row-group calls (gemv_fp8_rows without cfg.rs, gemv_bf16_rows, gemv_woa_rows, gemv_bf16_norm_rows) run rows 0..95 and then
+// rows 96.. as two calls of the 96-row build's forms: each row's arithmetic is its group's either way, the weights are read twice.
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
 // The activation tile of the slice-serial kernel (gemv_fp8.cu): xq [M][K] and xs [M][K / 32] in the MMA's operand order for
-// G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes for groups 0..3 and, in the 96-row build,
-// another (K / 64) 128 bytes for groups 4..7 right behind them (atile_scale_bytes). Dead rows: zeros and the scale 127.
+// G = ceil(M / 16) groups; at holds (K / 64) G 1,024 bytes, sc (K / 64) 128 bytes for groups 0..3 and, in the 96- and 128-row
+// builds, another (K / 64) 128 bytes for groups 4..7 right behind them (atile_scale_bytes). Dead rows: zeros and the scale 127.
 // gemv_fp8_rs: the row-group kernel's outputs (M 17..kWideRows) from the tile, bit for bit; cfg.rs = warps a block, cfg.wk the slices.
 // ctl (tests only, tiled weights, wk <= 16): 1 moves each interior slice end one step, 2 sums the slices in reverse.
 inline size_t atile_bytes(int K, int G) { return (size_t)(K / 64) * G * 1024; }
@@ -248,6 +256,10 @@ inline size_t atile_scale_bytes(int K) { return (size_t)(K / 64) * 128 * (kWideR
 void atile_fp8(const uint8_t* xq, const uint8_t* xs, int M, int K, uint8_t* at, uint8_t* sc, bool pdl, cudaStream_t st);
 void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg, cudaStream_t st,
                  int ctl = 0);
+// The groups a pass of the slice-serial kernel walks at 7 and 8 groups (a 128 build): DSK_RS_PASS=3 (the default) or 4, read once at
+// the first call; the setter is for tests (3 or 4). The same bits either way.
+int rs_pass();
+void set_rs_pass(int v);
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st);
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q = nullptr, uint8_t* qs = nullptr);
@@ -363,7 +375,7 @@ constexpr size_t moe_hs_offset(int M) { return (size_t)(row_budget(M) * kTopK + 
 // its first use (the kernels leave its task counters at zero).
 void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
          float* y, MoeCfg cfg, cudaStream_t st);
-// exact wide: moe() for M <= 64 rows with the decode kernels' arithmetic and each expert of the step's union read once
+// exact wide: moe() for M <= kWideRows rows with the decode kernels' arithmetic and each expert of the step's union read once
 // (moe.cu, k_moe_up_rg / k_moe_down_rg): y is, row by row, what moe() gives for any call of 1..16 rows holding that row,
 // bit for bit. idx / wts from router_topk. ws: moe_rows_workspace_bytes() (no initialisation). gq: 0 (2 groups of 16
 // row slots a pass up to 32 rows, 4 above), or 2 / 4, or 1 (M <= 16 and the code scales in form 3 only; else 0); + 16: read the raw scales even when w carries their 1-bit code
@@ -389,6 +401,13 @@ void set_moe_down_async(int v);
 // and the controls of set_moe_down_async keep NCH 3.
 int moe_down_nch();
 void set_moe_down_nch(int v);  // tests: 1, 3 or 4
+// A 128 build's k_moe_down_ra at 97 to 128 rows with NCH 3: 4 warps a block (form 1, the default) or 7 (form 2), DSK_DOWN128=4|7, read
+// once at the first call; the setter is for tests. The same bits either way; in a build of 96 rows or fewer it chooses nothing.
+int down128_warps();
+void set_down128_warps(int v);
+// The launches of form 2 (k_moe_down_ra in 7 warps a block, 97 to 128 rows, NCH 3) so far in this process: the tests' proof that the
+// form ran (0 in a build of 96 rows or fewer). The first one prints the start line "moe: the down kernel of 97 to 128 rows in 7 warps".
+size_t down128_form2_launches();
 // DSK_MOE_UPF=0..3 (unset: 3, the served form): how the exact MoE's up kernel (k_moe_up_rg) brings a routed task's operands
 // to its MMAs (moe.cu); the same bits in every form. set_moe_up_form: the kernel test's way to time each form in one run.
 int moe_up_form();

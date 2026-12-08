@@ -14,8 +14,10 @@
 //                                       router (1), or inside the routed up kernel (0); unset follows DSGB10_WIDE_SH
 //   DSGB10_R16_EXACT        0..63       test only: the 9..16-row families run as two groups of 8 rows (bits as WIDE_EXACT, 32 the head)
 #pragma once
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace model::exact {
 
@@ -64,7 +66,7 @@ inline int wide_gq(const char* e) {
   return parse_uint(e, &v) && (v & ~16) <= 4 && ((v & 15) == 0 || (v & 15) == 2 || (v & 15) == 4) ? v : -1;
 }
 // DSGB10_WIDE (model/spec.cu): the rows a batch spec step may reach. Unset, empty, or at most `decode` rows (kDecodeRows): 0, the steps
-// stay within `decode` rows. Above: the value, at most `build` (the build's kMaxRows, 64 or 96: a larger value is that limit). `clamped`
+// stay within `decode` rows. Above: the value, at most `build` (the build's kMaxRows, 64, 96 or 128: a larger value is that limit). `clamped`
 // (optional) is set when the value was above the build's: a start says so, so that a limit asked of a 64 build is never read as in force.
 inline int wide_rows(const char* e, int decode, int build, bool* clamped = nullptr) {
   const int v = e && *e ? std::atoi(e) : 0;
@@ -90,6 +92,81 @@ inline int narrow_moe(const char* e) {
   int v;
   if (!parse_uint(e, &v)) return -1;
   return v == 0 || (v <= 63 && (v & 31) >= 2 && (v & 31) <= 16) ? v : -1;
+}
+
+// The wide steps' settings the four ranks must share (server/main.cpp compares them at the start): the build's row limit (kMaxRows:
+// 64, 96 or 128), the limit in force (DSGB10_WIDE after the build's clamp) and the measured prices of the bodies past 96 rows
+// (DSGB10_WIDE_PRICE; zeros: off). A rank built for 96 beside ranks built for 128 captures other bodies and another StepIn, and a step
+// past 96 rows then waits for a collective the other rank never makes: a hang, not an error. So a difference ends the start.
+// The gate's other per-rank inputs: DSGB10_WIDE_COST (cost), DSGB10_WIDE_SMIN (smin), DSGB10_BATCH_TRIM (trim16)
+// and DSGB10_BATCH_TRIM_COST (tc): each rank fills its own StepIn / gate graph from them, and the gate chooses the rows from them.
+// The other inputs of a step's rows, its gates and its draft pass that each rank reads from its own environment (a DSGB10_
+// line in rank 0's pico.env reaches no other rank, and a rank that chooses other rows or drafts waits at the first step where the
+// choices part). Compared by their texts as each rank sees them, one hash a name; the confidence network's file by its content.
+inline constexpr const char* kAgreeEnv[] = {"DSGB10_BUDGET",   "DSGB10_WIDE_S",  "DSGB10_BATCH_CAL", "DSGB10_BATCH_CF",  "DSGB10_CF_ALPHA",
+                                            "DSGB10_RELAX_THRESH", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN",
+                                            "DSGB10_DRAFT1",   "DSGB10_HEAD4_C1", "DSGB10_CERT",      "DSGB10_TF_SESSROWS",
+                                            "DSGB10_CF_TAIL",  "DSGB10_WIDE_AR",  "DSGB10_RING_RSBAL"};
+inline constexpr int kAgreeEnvN = (int)(sizeof kAgreeEnv / sizeof kAgreeEnv[0]);
+inline uint32_t fnv32(const void* p, size_t n, uint32_t h = 2166136261u) {
+  const unsigned char* b = (const unsigned char*)p;
+  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 16777619u;
+  return h;
+}
+inline uint32_t env_text_hash(const char* v) { return v ? fnv32(v, std::strlen(v)) | 1u : 0u; }  // 0: unset (never a set text's hash)
+struct WideAgree {
+  int build_rows = 0, wide_rows = 0;
+  float price[4] = {0.f, 0.f, 0.f, 0.f};
+  float cost[4] = {0.f, 0.f, 0.f, 0.f};
+  float smin = 0.f;
+  int trim16 = 0;
+  float tc[2] = {0.f, 0.f};
+  uint32_t env[kAgreeEnvN] = {};  // env_text_hash of each kAgreeEnv name
+  uint32_t cf_file = 0;           // DSGB10_CF_MLP's file by content (0: none)
+};
+// The first difference between rank 0 and another of the n ranks, in words, into msg; 0 when all agree. Built with -DPICO_OLD_RULES
+// (the test's RED: no comparison) it says 0 always.
+inline int wide_disagree(const WideAgree* all, int n, char* msg, size_t len) {
+#ifndef PICO_OLD_RULES
+  for (int r = 1; r < n; ++r) {
+    if (all[r].build_rows != all[0].build_rows)
+      return std::snprintf(msg, len, "the build's row limit (DSK_WIDE_ROWS) is %d on rank 0 and %d on rank %d: build every Spark's engine "
+                           "alike", all[0].build_rows, all[r].build_rows, r), 1;
+    if (all[r].wide_rows != all[0].wide_rows)
+      return std::snprintf(msg, len, "the row limit in force (DSGB10_WIDE) is %d on rank 0 and %d on rank %d: set it alike on every Spark",
+                           all[0].wide_rows, all[r].wide_rows, r), 1;
+    for (int i = 0; i < 4; ++i)
+      if (all[r].price[i] != all[0].price[i])
+        return std::snprintf(msg, len, "DSGB10_WIDE_PRICE's ratio %d is %g on rank 0 and %g on rank %d: set it alike on every Spark (or on "
+                             "none)", i + 1, all[0].price[i], all[r].price[i], r), 1;
+#ifndef PICO_AGREE_LIMITS_ONLY  // the gate's inputs (the RED: -DPICO_AGREE_LIMITS_ONLY compares the row limits and prices only)
+    for (int i = 0; i < 4; ++i)
+      if (all[r].cost[i] != all[0].cost[i])
+        return std::snprintf(msg, len, "DSGB10_WIDE_COST's term %d is %g on rank 0 and %g on rank %d: set it alike on every Spark (or on "
+                             "none)", i + 1, all[0].cost[i], all[r].cost[i], r), 1;
+    if (all[r].smin != all[0].smin)
+      return std::snprintf(msg, len, "DSGB10_WIDE_SMIN is %g on rank 0 and %g on rank %d: set it alike on every Spark (or on none)",
+                           all[0].smin, all[r].smin, r), 1;
+    if (all[r].trim16 != all[0].trim16 || all[r].tc[0] != all[0].tc[0] || all[r].tc[1] != all[0].tc[1])
+      return std::snprintf(msg, len, "the batch gate's trim (DSGB10_BATCH_TRIM %d, DSGB10_BATCH_TRIM_COST %g,%g on rank 0; %d, %g,%g on rank "
+                           "%d): set them alike on every Spark (or on none)", all[0].trim16, all[0].tc[0], all[0].tc[1], all[r].trim16,
+                           all[r].tc[0], all[r].tc[1], r), 1;
+#endif
+#if !defined(PICO_AGREE_LIMITS_ONLY) && !defined(PICO_AGREE_NO_ENV)  // the environment's inputs (RED: -DPICO_AGREE_NO_ENV leaves them out)
+    for (int i = 0; i < kAgreeEnvN; ++i)
+      if (all[r].env[i] != all[0].env[i])
+        return std::snprintf(msg, len, "%s is not the same on rank 0 and rank %d (%s): each rank reads it itself, so set it with --setenv "
+                             "(every rank), never only in rank 0's environment", kAgreeEnv[i], r,
+                             all[0].env[i] && all[r].env[i] ? "another value" : all[0].env[i] ? "unset on that rank" : "unset on rank 0"), 1;
+    if (all[r].cf_file != all[0].cf_file)
+      return std::snprintf(msg, len, "DSGB10_CF_MLP's file is not the same on rank 0 and rank %d (%s): copy the same file to every Spark", r,
+                           all[0].cf_file && all[r].cf_file ? "other contents" : "set on one only"), 1;
+#endif
+  }
+#else
+  (void)all, (void)n, (void)msg, (void)len;
+#endif
+  return 0;
 }
 
 // The first setting of the six whose text is outside its range, as "NAME=text: what it takes" in msg; 0 when all are fine.

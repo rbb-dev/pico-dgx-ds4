@@ -1,6 +1,7 @@
-# DSK_WIDE_ROWS (64 or 96: the most rows of a wide, row-group call) is set in the engine's top CMakeLists.txt and reaches every target,
-# this folder's included: the library, the tests and the second moe.cu object agree with the model on one limit.
-# Kernels' gate for steps of 65 to 96 rows: tests/wide_sass_compare.sh, tests/wide_res_check.py; configure a separate build directory with -DDSK_WIDE_ROWS=96.
+# DSK_WIDE_ROWS (64, 96 or 128: the most rows of a wide, row-group call) is set in the engine's top CMakeLists.txt and reaches every
+# target, this folder's included: the library, the tests and the second moe.cu object agree with the model on one limit.
+# Kernels' gate for steps of 65 to 96 rows and of 97 to 128 rows: tests/wide_sass_compare.sh, tests/wide_res_check.py; configure a
+# separate build directory with -DDSK_WIDE_ROWS=96 or 128.
 
 add_library(dsk_kernels STATIC
   act_quant.cu
@@ -34,6 +35,11 @@ target_link_libraries(test_moedown dsk_kernels)
 add_executable(test_kernels_red EXCLUDE_FROM_ALL tests/test_kernels.cu)
 target_compile_definitions(test_kernels_red PRIVATE TK_RG_MAX=96)
 target_link_libraries(test_kernels_red dsk_kernels)
+# The RED run of the 112- and 128-row gate: the test asks for 97 to 128 rows of the library built for 96. Built on request only, in the
+# 96-row build directory.
+add_executable(test_kernels_red128 EXCLUDE_FROM_ALL tests/test_kernels.cu)
+target_compile_definitions(test_kernels_red128 PRIVATE TK_RG_MAX=128)
+target_link_libraries(test_kernels_red128 dsk_kernels)
 
 add_executable(bench_kernels tests/bench_kernels.cu)
 target_link_libraries(bench_kernels dsk_kernels)

@@ -212,7 +212,8 @@ struct StepTable {
     return at[n - 1].rate;
   }
 };
-// The table of the row limit a step runs under (the body's rows): 64 or fewer, 80, 96 and more.
+// The table of the row limit a step runs under (the body's rows): 64 or fewer, 80, 96 and more (a limit of 112 or 128 reads the 96-row
+// points: one group takes the steps there, as at 96; not measured past 96 rows: the served 128 limit runs on them, as its arms did).
 inline const StepTable& step_table(int rows_limit) {
   static const StepTable t64 = {4, {{12, 0.419}, {16, 0.4253}, {24, 0.4273}, {32, 0.4112}}};
   static const StepTable t80 = {3, {{16, 0.434}, {24, 0.4709}, {32, 0.4690}, {32, 0.4690}}};

@@ -12,6 +12,7 @@
 #include "comm/ring.h"
 #include "engram/engram.h"
 #include "model/config.h"
+#include "model/exact_rule.h"
 #include "model/ops.h"
 #include "weights/loader.h"
 
@@ -49,6 +50,9 @@ using ops::SampleOut;
 // DSGB10_MIX_SPLIT (model.cu; a test control, on unless 0): the FFN's mixes at 1..16 rows posted by hc_project's last block and finished
 // by a one-block kernel behind it (1), or by a one-block collective of their own (0). Read once; a value other than 0 or 1 ends the start.
 int mix_split_setting();
+// spec.cu: the wide steps' settings of this rank (the build's kMaxRows, DSGB10_WIDE in force, DSGB10_WIDE_PRICE), read once; server/main.cpp
+// compares them across the four ranks at the start (exact::wide_disagree)
+exact::WideAgree wide_agree_settings();
 const ops::GSettings& gsample_settings();  // model.cu: DSGB10_GSAMPLE, DSGB10_GCOUPLE, DSGB10_GCOUPLE_CF, read once; a bad value ends the start
 inline int gsample_mode() { return gsample_settings().mode; }
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {

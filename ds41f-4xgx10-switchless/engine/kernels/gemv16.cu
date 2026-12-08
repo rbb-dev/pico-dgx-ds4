@@ -1165,6 +1165,14 @@ void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, fl
     return;
   }
   if (M > kWideRows || cfg.wn * cfg.wk > 16 || K % 256) die("gemv_bf16_norm_rows: unsupported call M=%d K=%d", M, K);
+#if DSK_WIDE_ROWS > 96
+  if (M > kMidWideRows) {  // 7 and 8 groups: rows 0..95, then the rest, each a call of the 96-row forms (each group's rows normed alone)
+    gemv_bf16_norm_rows(x, norm_w, eps, kMidWideRows, W, coded, N, K, yf, cfg, st, pre);
+    gemv_bf16_norm_rows(x + (size_t)kMidWideRows * K, norm_w, eps, M - kMidWideRows, W, coded, N, K, yf + (size_t)kMidWideRows * N, cfg,
+                        st, pre ? pre + (size_t)kMidWideRows * K : nullptr);
+    return;
+  }
+#endif
   const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
   if (pre) {  // the rows normalised once, by a CTA of the head kernel's shape per group of 16
     const int G = (M + kMaxRows - 1) / kMaxRows;
@@ -1185,12 +1193,28 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st) {
   if (M <= kMaxRows) return gemv_bf16(x, M, W, N, K, yf, nullptr, cfg, false, st);
+#if DSK_WIDE_ROWS > 96
+  if (M > kWideRows) die("gemv_bf16_rows: %d rows", M);
+  if (M > kMidWideRows) {  // 7 and 8 groups: rows 0..95, then the rest, each a call of the 96-row forms
+    gemv_bf16_rows(x, kMidWideRows, W, N, K, yf, cfg, st);
+    return gemv_bf16_rows(x + (size_t)kMidWideRows * K, M - kMidWideRows, W, N, K, yf + (size_t)kMidWideRows * N, cfg, st);
+  }
+#endif
   dispatch16rgx<kBF16>(x, M, W, nullptr, N, K, N, yf, nullptr, nullptr, nullptr, cfg, st);
 }
 
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs) {
   if (M <= kMaxRows) return gemv_woa(x, M, W, S, N, K, group_rows, y, cfg, false, st, q, qs);
+#if DSK_WIDE_ROWS > 96
+  if (M > kWideRows) die("gemv_woa_rows: %d rows", M);
+  if (M > kMidWideRows) {  // 7 and 8 groups: rows 0..95, then the rest, each a call of the 96-row forms (x's rows are K * N / group_rows apart)
+    const size_t r = kMidWideRows, ldx = (size_t)K * (N / group_rows);
+    gemv_woa_rows(x, kMidWideRows, W, S, N, K, group_rows, y, cfg, st, q, qs);
+    return gemv_woa_rows(x + r * ldx, M - kMidWideRows, W, S, N, K, group_rows, y ? y + r * N : nullptr, cfg, st, q ? q + r * N : nullptr,
+                         qs ? qs + r * (N / 32) : nullptr);
+  }
+#endif
   dispatch16rgx<kWOA>(x, M, W, S, N, K, group_rows, nullptr, y, q, qs, cfg, st);
 }
 

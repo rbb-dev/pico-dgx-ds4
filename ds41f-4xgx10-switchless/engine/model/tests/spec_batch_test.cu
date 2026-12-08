@@ -5,6 +5,7 @@
 // one-session rule; a given step's row0 and verdicts too. Runs of 17 to 32 entries (a step takes every decoder): the layout, the
 // verdicts and the draft passes' compact list and bodies (one for every count).
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 
@@ -62,7 +63,7 @@ int main() {
       else ok = ok && b >= kDecodeRows && (b == kDecodeRows ? kDecodeRows : wide_bucket_rows(b - kDecodeRows - 1)) < R;
     }
     check(ok, "wide bodies: every row count of 1 to 96 has the smallest body that holds it", 0);
-    check(kNumWideBuckets == 10 && wide_bucket_rows(8) == 80 && wide_bucket_rows(9) == 96, "wide bodies: the list ends 64, 80, 96", 0);
+    check(wide_bucket_rows(7) == 64 && wide_bucket_rows(8) == 80 && wide_bucket_rows(9) == 96, "wide bodies: 64, 80, 96 follow each other", 0);
     check(spec_body(64) == kDecodeRows + 7 && spec_body_rows(64) == 64, "wide bodies: 64 rows keep the 64-row body (body 23)", 0);
     check(spec_body(65) == kDecodeRows + 8 && spec_body_rows(65) == 80, "wide bodies: 65 rows run the 80-row body (body 24)", 0);
     check(spec_body(80) == kDecodeRows + 8 && spec_body_rows(80) == 80, "wide bodies: 80 rows run the 80-row body", 0);
@@ -71,6 +72,62 @@ int main() {
     for (int R = 17; R <= 64; ++R)  // the steps of 64 rows or fewer run the bodies they ran with eight buckets
       check(spec_body_rows(R) == (R <= 20 ? 20 : R <= 24 ? 24 : R <= 28 ? 28 : R <= 32 ? 32 : R <= 40 ? 40 : R <= 48 ? 48 : R <= 56 ? 56 : 64),
             "wide bodies: 17 to 64 rows run the same bodies as before", R);
+  }
+  // the wide bodies of 97 to 128 rows (the list is the build's whatever its limit): every R from 1 to 128 has the smallest body that holds
+  // it; 112 and 128 rows are bodies of their own, 96 stays its own (RED: with ten buckets a step of 97 rows fell into the 96-row body,
+  // which holds 96)
+  {
+    bool ok = true;
+    for (int R = 1; R <= 128; ++R) {
+      const int b = spec_body(R), rows = spec_body_rows(R);
+      ok = ok && rows >= R && b >= 0 && b < kDecodeRows + kNumWideBuckets;
+      if (R <= kDecodeRows) ok = ok && b == R - 1 && rows == R;
+      else ok = ok && b >= kDecodeRows && (b == kDecodeRows ? kDecodeRows : wide_bucket_rows(b - kDecodeRows - 1)) < R;
+    }
+    check(ok, "wide bodies: every row count of 1 to 128 has the smallest body that holds it", 0);
+    check(kNumWideBuckets == 12 && wide_bucket_rows(10) == 112 && wide_bucket_rows(11) == 128, "wide bodies: the list ends 96, 112, 128", 0);
+    check(spec_body(96) == kDecodeRows + 9 && spec_body_rows(96) == 96, "wide bodies: 96 rows keep the 96-row body (body 25)", 0);
+    check(spec_body(97) == kDecodeRows + 10 && spec_body_rows(97) == 112, "wide bodies: 97 rows run the 112-row body (body 26)", 0);
+    check(spec_body(112) == kDecodeRows + 10 && spec_body_rows(112) == 112, "wide bodies: 112 rows run the 112-row body", 0);
+    check(spec_body(113) == kDecodeRows + 11 && spec_body_rows(113) == 128, "wide bodies: 113 rows run the 128-row body (body 27)", 0);
+    check(spec_body(128) == kDecodeRows + 11 && spec_body_rows(128) == 128, "wide bodies: 128 rows run the 128-row body", 0);
+    for (int R = 65; R <= 96; ++R)  // the steps of 65 to 96 rows run the bodies they ran with ten buckets
+      check(spec_body_rows(R) == (R <= 80 ? 80 : 96), "wide bodies: 65 to 96 rows run the same bodies as before", R);
+  }
+  // the prices of the bodies past 96 rows (wide_step_price): a table of zeros gives the line at every row count and session count, the
+  // trims then choosing as without it; a measured table prices the 112- and 128-row bodies by the 96-row body's line price times its ratio
+  // at the step's sessions; and a step whose tokens' gain sits between the line's ratio and the table's goes wide with the table only
+  // (RED: without wide_step_price the gate has only the line)
+  {
+    const float wc[4] = {15.5f, 3.33f, 57.f, 1.1f};  // the served line (server/served.h DSGB10_WIDE_COST)
+    // the equalities below on a line whose products and sums are exact in fp32 (eighths): whether the compiler fuses a multiply and an
+    // add (one rounding or two) then changes no bit, so the checks compare the code paths, not the host compiler's contraction
+    const float wx[4] = {16.f, 3.25f, 57.f, 1.125f};
+    const float zero[4] = {0.f, 0.f, 0.f, 0.f}, tab[4] = {1.09f, 1.17f, 1.08f, 1.15f};
+    bool ok = true;
+    for (int S = 1; S <= kMaxSess; ++S)
+      for (int R = 1; R <= 128; ++R)
+        ok = ok && wide_step_price(wx, zero, S, R) == (R <= kDecodeRows ? wx[0] + wx[1] * R : wx[2] + wx[3] * spec_body_rows(R));
+    check(ok, "prices: a table of zeros gives the line at every row count and session count", 0);
+    const float p96 = wc[2] + wc[3] * 96;
+    ok = true;
+    for (int R = 1; R <= 96; ++R)
+      for (int S : {8, 24, 32}) ok = ok && wide_step_price(wx, tab, S, R) == wide_step_price(wx, zero, S, R);
+    check(ok, "prices: a table changes no price of a body of 96 rows or fewer", 0);
+    auto near = [](float a, float b) { return std::fabs(a - b) <= 1e-5f * b; };
+    check(near(wide_step_price(wc, tab, 24, 100), p96 * 1.09f) && near(wide_step_price(wc, tab, 24, 128), p96 * 1.17f) &&
+              near(wide_step_price(wc, tab, 32, 112), p96 * 1.08f) && near(wide_step_price(wc, tab, 32, 113), p96 * 1.15f),
+          "prices: 112 and 128 rows at 24 and 32 sessions are the 96-row body's price times the table's ratio", 0);
+    check(near(wide_step_price(wc, tab, 16, 128), p96 * 1.17f) && near(wide_step_price(wc, tab, 40, 128), p96 * 1.15f) &&
+              near(wide_step_price(wc, tab, 28, 128), p96 * 1.16f),
+          "prices: below 24 sessions the 24-session ratio, above 32 the 32-session one, linear between", 0);
+    // tokens 1.18 x the 96-row step's in the 128-row body at 32 sessions: the line (1.22 x) keeps 96 rows, the table (1.15 x) goes to 128
+    const float t96 = 82.7f, t128 = 82.7f * 1.18f;
+    const bool line_wide = t128 / wide_step_price(wc, zero, 32, 128) > t96 / wide_step_price(wc, zero, 32, 96);
+    const bool tab_wide = t128 / wide_step_price(wc, tab, 32, 128) > t96 / wide_step_price(wc, tab, 32, 96);
+    check(!line_wide && tab_wide, "prices: a gain between the line's ratio and the table's goes wide with the table, not with the line", 0);
+    float half[4] = {1.09f, 0.f, 1.08f, 1.15f};
+    check(wide_step_price(wc, half, 32, 128) == wc[2] + wc[3] * 128, "prices: a body whose ratios are not both set keeps the line", 0);
   }
   // the layout of steps of 65 to 96 rows (a 96 build: the entries' rows up to kMaxRows): entries of 8 rows, each its bonus and 7 drafts;
   // the pad rows of the body repeat the last row, token too
@@ -113,6 +170,48 @@ int main() {
     }
   } else {
     std::printf("spec_batch_test: the layout blocks of 65 to 96 rows are skipped (a 64 build: kMaxRows %d)\n", kMaxRows);
+  }
+  // the layout of steps of 97 to 128 rows (a 128 build): 12 to 15 entries of 8 rows and a last of 1 or 8 (97 .. 128 rows); the pad rows of
+  // the 112- and 128-row bodies repeat the last row, token too; every entry accepts its rows alone
+  if (kMaxRows >= 128) {
+    for (int rows_of_last : {1, 8}) {
+      for (int full : {12, 13, 14, 15}) {
+        StepIn d{};
+        SpecState ss[kMaxSess]{};
+        const int ns = full + 1;
+        d.nsess = ns, d.spec = kSpecVerify, d.sbatch = 1;
+        int want = 0;
+        for (int k = 0; k < ns; ++k) {
+          d.sess_on[k] = 1, d.sess_slot[k] = k + 1;
+          ss[k].next_rows = k < full ? 8 : rows_of_last;
+          ss[k].next_pos0 = 100 * (k + 1);
+          for (int j = 0; j < 8; ++j) ss[k].next_tok[j] = 1000 * (k + 1) + j;
+          want += ss[k].next_rows;
+        }
+        int row0[kMaxSess];
+        const int R = spec_batch_layout(d, ss, row0);
+        check(R == want && d.rows == R && R > 96 && R <= 128, "layout 97..128: the rows are the entries' sum", R);
+        bool ok = true;
+        for (int k = 0, r = 0; k < ns; r += ss[k].next_rows, ++k) {
+          ok = ok && row0[k] == r;
+          for (int j = 0; j < ss[k].next_rows; ++j)
+            ok = ok && d.tokens[r + j] == ss[k].next_tok[j] && d.pos[r + j] == ss[k].next_pos0 + j && d.sess[r + j] == k && d.slot[r + j] == k + 1;
+        }
+        check(ok, "layout 97..128: every entry's rows, positions, slot and entry index", R);
+        for (int r = R; r < spec_body_rows(R); ++r)
+          ok = ok && d.tokens[r] == d.tokens[R - 1] && d.pos[r] == d.pos[R - 1] && d.slot[r] == d.slot[R - 1] && d.sess[r] == d.sess[R - 1];
+        check(ok && spec_body_rows(R) >= R, "layout 97..128: the pad rows of the body repeat the last row, its token too", R);
+        int32_t fb[kMaxRows];
+        for (int r = 0; r < kMaxRows; ++r) fb[r] = d.tokens[std::min(r + 1, kMaxRows - 1)];  // every draft accepted
+        SpecVerdict v[kMaxSess];
+        spec_batch_verdicts(d, fb, true, v);
+        bool all = true;
+        for (int k = 0; k < ns; ++k) all = all && v[k].row0 == row0[k] && v[k].step_rows == ss[k].next_rows && v[k].rows == ss[k].next_rows;
+        check(all, "verdicts 97..128: every entry accepts its rows alone, whole", R);
+      }
+    }
+  } else {
+    std::printf("spec_batch_test: the layout blocks of 97 to 128 rows are skipped (kMaxRows %d)\n", kMaxRows);
   }
   constexpr int kIters = 20000;
   for (int it = 0; it < kIters; ++it) {

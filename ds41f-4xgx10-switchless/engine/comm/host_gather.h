@@ -22,6 +22,7 @@ enum HostCall : uint32_t {
   kCallKeepIndex = 20, kCallCheckpointIndex = 21, kCallDiskRoom = 22, kCallUnspill = 23, kCallJoin = 24,  // the store's agreements (store_core.cpp)
   kCallTenant0 = 30,  // tenant.cu: 30 and 31 the two tenant minimums, 32 the lend's vote
   kCallVit = 40, kCallWindowMin = 50, kCallWindowMax = 51, kCallCopyAgree = 60, kCallGSampleAgree = 61, kCallRowAttnAgree = 62, kCallMixSplitAgree = 63,
+  kCallWideAgree = 64,
 };
 
 inline const char* host_call_name(uint32_t id) {
@@ -35,6 +36,7 @@ inline const char* host_call_name(uint32_t id) {
     case kCallGSampleAgree: return "Gumbel sampler settings";
     case kCallRowAttnAgree: return "prompt attention settings";
     case kCallMixSplitAgree: return "the FFN's mixes (DSGB10_MIX_SPLIT)";
+    case kCallWideAgree: return "the settings of the steps' rows, gates and drafts (exact::WideAgree)";
     case 10: case 11: case 12: case 13: case 14: case 15: return "start-up (main.cpp)";
     case kCallKeepIndex: return "kept index write (keep)";
     case kCallCheckpointIndex: return "kept index write (checkpoint)";

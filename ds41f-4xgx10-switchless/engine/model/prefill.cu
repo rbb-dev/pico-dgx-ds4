@@ -235,7 +235,7 @@ static int feat_rank() {
 }
 constexpr int kFeatRow = dspark::kMainK + kDim;  // bf16 values per row: main_hidden, then the final collapse
 // The draft tap's rows a call of a prompt's pieces: 64, the piece of the build before the steps of 65 to 96 rows. It is not dspark::kMaxHidden
-// (a batch spec step's rows, up to kMaxRows): the prompt path's launches are the same in a 64 and a 96 build.
+// (a batch spec step's rows, up to kMaxRows): the prompt path's launches are the same in a 64, a 96 and a 128 build.
 constexpr int kFeatPiece = 64;
 static_assert(kFeatPiece <= dspark::kMaxHidden, "a prompt's piece fits the main_hidden tap");
 static uint16_t *g_feat = nullptr, *g_feat_all = nullptr;

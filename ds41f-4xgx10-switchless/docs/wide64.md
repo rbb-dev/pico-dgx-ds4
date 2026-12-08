@@ -166,3 +166,35 @@ A start with `DSGB10_WIDE=64` on a 96 build runs the same bodies as the 64 build
 path stays 64 rows (`kFeatPiece`, `model/prefill.cu`). The start line "spec: batch step graphs: ..." ends with the row limit in force, the
 build's limit and the widest body. A dump of `DSGB10_ROUTE_DUMP` of a 96 build has records of 46,856 bytes (31,240 in a 64 build): read it
 with `tools/route_rows.py`.
+
+## The 128-row build (steps of 97 to 128 rows)
+
+`-DDSK_WIDE_ROWS=128` (the default build; `-DDSK_WIDE_ROWS=96` is a build directory of its own) makes `model::kMaxRows` and the kernels' widest row-group call
+128 rows: two more wide bodies (112 and 128 rows) join the list, and `DSGB10_WIDE` may be set up to 128. A start with `DSGB10_WIDE=96` on a
+128 build runs the 96 build's bodies, the steps of 65 to 96 rows on the 96-row sampler (`ops::row_budget`: 8, 16, 64, 96, else 128); the
+128-row sampler runs 32 blocks of 4 rows. The kernels at 7 and 8 groups, each row's arithmetic that of its group of 16 rows:
+- the slice-serial FP8 kernel (`k_gemv_fp8_rs`, served for wq_a + wkv, wq_b, wo_b) takes 7 and 8 groups in one launch, in passes of 3 groups
+  over the warp's weight tile (`DSK_RS_PASS=3`, the default) or of 4 (`DSK_RS_PASS=4`); a pass after the first reads the tile again, from L2;
+- the bf16 row-group kernels (the router's gate, wo_a, the head) and the FP8 row-group kernel without the slice-serial path run rows 0..95
+  and then rows 96.. as two calls of the 96-row forms: the weights are read twice;
+- the experts' union keeps a fourth word of row bits (rows 96..127); `k_moe_down_ra`'s block (about 55 KiB: the sums of 128 rows) is the
+  launch's dynamic shared memory and an SM holds one block of 4 warps (two at 96 rows in a 96 build): its adds and their order are the same.
+A dump of `DSGB10_ROUTE_DUMP` of a 128 build has records of 62,472 bytes (`tools/route_rows.py` tells the three sizes apart).
+
+Served: `DSGB10_WIDE=128` and `DSK_DOWN128=7` (form 2 of `k_moe_down_ra` past 96 rows: 7 warps a block; it says so at its
+first launch, which `DSGB10_DOWN_NCH=1` never makes). Not tuned past 96 rows: `DSGB10_WIDE_PRICE` (the measured prices of the 112- and
+128-row bodies) ships off, and no measurement has used it; the step-group table (`server/turns.h` `step_table`) reads the 96-row points at
+limits of 112 and 128. The arms of 12-08 (code-like 32 users +6.5 to +7.6 %) ran exactly so. At the start the four ranks compare the build's
+row limit, the limit in force, the price table, the gate's cost (`DSGB10_WIDE_COST`, `DSGB10_WIDE_SMIN`) and the batch trim
+(`DSGB10_BATCH_TRIM`, `DSGB10_BATCH_TRIM_COST`) (a difference ends the start: a rank that chooses other rows would wait at the first step
+where the choices part), and each rank checks that the widest sampler's 32 blocks of 1,024 threads fit at once **on an idle GPU**.
+
+What can run beside a wide step's sampler (the residency check is an idle-GPU bound, so this is what makes it sufficient; read from the
+code): the sampler is the last node of the step, on the model's stream `st`, after `forward()` has joined every side stream
+(`model/model.cu`: `sa` and `sb`, three fork/join pairs each; `sc`, the L2 prefetch, joined at the end of `forward()`). A prompt's chunk
+runs on `st` and its comm stream `p.cs`, and every `cs_after` has its `rs_join` into `st` before the chunk ends (`model/prefill.cu`).
+The image encoder's and the store's all-gathers are on `st` (`model/vit_cmd.cu`, `model/state.cu`). The decode loops queue the next
+step on the same `st`. The one stream not joined into `st` is the imager's `sg` (`model/state.cu`: quarter copies and their sums). It
+runs no collective and waits for nothing, so it can delay a sampler block but never block it. The ring proxies are host threads.
+`k_l2pf` (one warp, `kernels/l2pf.cu`) polls the ring's words only to stop early, and its budget ends it in any case. So nothing that
+spin-waits on other work is resident when the sampler runs.

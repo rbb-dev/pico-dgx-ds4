@@ -14,13 +14,18 @@
 //     mix_ranks of the gathered sums against the same hc_finish of the rank-order sums, bit for bit;
 //   - mix_allreduce (the mixes by a collective of their own) against the same, bit for bit;
 //   - every output is the same bits whichever rank computes it.
-// Rows past 16 (test mode: --rows 17,32,64 test, and 80,96 in a 96 build, the build's model::kMaxRows): every collective of the wide step
-// against the separate kernels, as at 1 to 8 rows; the ring is 4 MiB there, so that 96 rows of fp32 partials (1.9 MiB) fit. A 64 build
-// stops a row count past 64 at the collectives' own check ("allreduce_hc: 80 rows ..."): that is this test's RED.
+// Rows past 16 (test mode: --rows 17,32,64 test, 80,96 in a 96 build and 112,128 in a 128 build, the build's model::kMaxRows): every
+// collective of the wide step against the separate kernels, as at 1 to 8 rows; the ring is 4 MiB there, so that 128 rows of fp32 partials
+// (2.6 MiB) fit. A build stops a row count past its own at the collectives' own check ("allreduce_hc: 80 rows ..." in a 64 build,
+// "112 rows" in a 96 build): that is this test's RED.
 // wide (four boxes, --mode ring; engine/comm/run4.sh build/model/coll_tests --mode ring --rows 17,32,64,80,96 wide): the wide steps'
-// all-reduce (DSGB10_WIDE_AR), ops::allreduce_hc_bulk at 17..kMaxRows rows (96 in a 96 build), mode 1 (fp32 partials: allreduce_bulk_f32 and
+// all-reduce (DSGB10_WIDE_AR), ops::allreduce_hc_bulk at 17..kMaxRows rows (96 or 128 by the build), mode 1 (fp32 partials: allreduce_bulk_f32 and
 // f32_to_bf16, also in place as the engine runs it) and mode 2 (allreduce_bulk_f32_bf16), bf16 partials too, against
 // ops::allreduce_hc on the same partials, bit for bit in stream, yraw and sub, and the same bits on all four ranks.
+// resident (one box, no ring): the wide steps' sampler waits for all its blocks, so each wide instance's grid must be resident at once
+// (ops::sample_resident_room, which every rank checks at its start): the least room >= 0; and the arithmetic's control, a grid one
+// block past what the GPU holds of a 1,024-thread kernel, must come out at -1. --red puts that over-large grid in the sampler's place:
+// the run must then FAIL (the start's refusal, shown able to fire).
 // posted: the FFN's mixes as a step of at most 16 rows sends them (DSGB10_MIX_SPLIT): ops::hc_project_post (hc_project, whose last block posts
 // this rank's partial sums as collective m), ops::mix_finish behind it on the side stream (m's wait, sums and Sinkhorn, consumed) and
 // the unchanged allreduce_hc (m + 1) after the join, against hc_project + mix_allreduce + allreduce_hc on the same inputs, bit for bit, laid out as the engine's step has them (a side stream
@@ -156,8 +161,20 @@ __global__ void __launch_bounds__(kArThreads) k_allreduce_hc(comm::DevChannel ch
   *reinterpret_cast<uint4*>(yraw + (size_t)r * kDim + d0) = o;
 }
 
+// The rows this kernel can take on this GPU: it runs a block of 128 threads per 8 x 128 columns (5 a row) and every block waits for the
+// whole grid's posts, so every block must be resident at once; past (blocks an SM x SMs) / 5 rows the grid waits for itself forever.
+int rows_resident(bool f32) {
+  int dev = 0, sms = 0, occ = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  if (f32) CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_allreduce_hc<true>, kArThreads, 0));
+  else CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_allreduce_hc<false>, kArThreads, 0));
+  return occ * sms / kArBlocks;
+}
+
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const uint16_t* res, const float* post,
                   const float* comb, const float* pre, uint16_t* stream, uint16_t* yraw, uint16_t* sub, cudaStream_t s) {
+  if (R > rows_resident(f32)) die("legacy::allreduce_hc: %d rows need %d resident blocks (at most %d rows here)", R, kArBlocks * R, rows_resident(f32));
   const uint8_t* p = static_cast<const uint8_t*>(part);
   if (f32)
     attn::launch(k_allreduce_hc<true>, dim3(kArBlocks * R), dim3(kArThreads), 0, s, true, ch, p, R, res, post, comb,
@@ -382,11 +399,18 @@ RankOut test_rank(const comm::Ring& ring, const Inputs& in) {
     same(t + "allreduce_hc stream", ref.stream, got.stream);
     same(t + "allreduce_hc yraw", ref.yraw, got.yraw);
     same(t + "allreduce_hc sub", ref.sub, got.sub);
-    prime(ring, in, f32, false);
-    legacy::allreduce_hc(ch, in.part(rank, f32), f32, R, in.x.p, in.post.p, in.comb.p, in.pre.p, old.stream.p,
-                         old.yraw.p, old.sub.p, g_s);
-    same(t + "legacy stream", old.stream, got.stream);
-    same(t + "legacy yraw", old.yraw, got.yraw);
+    // the kernel allreduce_hc replaced, where all its blocks can be resident (its grid grows with the rows and waits for itself): at
+    // most rows_resident rows; past them the comparison against the separate kernels above stands alone
+    if (R <= legacy::rows_resident(f32)) {
+      prime(ring, in, f32, false);
+      legacy::allreduce_hc(ch, in.part(rank, f32), f32, R, in.x.p, in.post.p, in.comb.p, in.pre.p, old.stream.p,
+                           old.yraw.p, old.sub.p, g_s);
+      same(t + "legacy stream", old.stream, got.stream);
+      same(t + "legacy yraw", old.yraw, got.yraw);
+    } else if (rank == 0) {
+      std::printf("  %slegacy kernel not run: %d rows need %d resident blocks, this GPU holds %d rows' worth\n", t.c_str(), R,
+                  legacy::kArBlocks * R, legacy::rows_resident(f32));
+    }
     ro.add(got);
     // without yraw and sub: those buffers are left alone
     Outs bare(R);
@@ -970,7 +994,12 @@ std::vector<int> parse_list(const std::string& s) {
 
 }  // namespace
 
+__global__ void __launch_bounds__(1024) probe_kernel(int* p) {
+  if (p) p[threadIdx.x] = 0;
+}
+
 int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a line as it is printed, also into a file: a run cut short shows how far it got
   comm::Options o;
   o.mode = comm::Options::kLoopProxy;
   o.proxy_cpu = 7;  // not core 5: a running engine's proxy spins there
@@ -1003,14 +1032,15 @@ int main(int argc, char** argv) {
     if (w == "test") {
       if (o.mode == comm::Options::kRing) die("test runs in loop mode (one box)");
       if (!rows.empty() && *std::max_element(rows.begin(), rows.end()) > 16)
-        o.cap = std::max<size_t>(o.cap, 4u << 20);  // the wide rows' fp32 partials: 64 rows are 1.3 MiB, 96 rows 1.9 MiB
+        o.cap = std::max<size_t>(o.cap, 4u << 20);  // the wide rows' fp32 partials: 64 rows are 1.3 MiB, 96 rows 1.9 MiB, 128 rows 2.6 MiB
       test(rows.empty() ? std::vector<int>{1, 6, 8} : rows, o);
     } else if (w == "wide") {
       if (o.mode != comm::Options::kRing) die("wide runs on the four boxes (--mode ring: engine/comm/run4.sh)");
-      o.cap = std::max<size_t>(o.cap, 4u << 20);  // the engine's ring size (--ring-cap's default): 96 rows of fp32 partials fit (1.9 MiB)
+      o.cap = std::max<size_t>(o.cap, 4u << 20);  // the engine's ring size (--ring-cap's default): 128 rows of fp32 partials fit (2.6 MiB)
       comm::Ring ring(o);
       std::vector<int> def = {17, 32, 64};
-      if (model::kMaxRows >= 96) def.insert(def.end(), {80, 96});  // the 96 build's wide bodies
+      if (model::kMaxRows >= 96) def.insert(def.end(), {80, 96});    // the 96 build's wide bodies
+      if (model::kMaxRows >= 128) def.insert(def.end(), {112, 128});  // the 128 build's
       wide(ring, rows.empty() ? def : rows);
     } else if (w == "posted") {
       const std::vector<int> r = rows.empty() ? std::vector<int>{1, 2, 7, 8, 9, 12, 16} : rows;
@@ -1021,6 +1051,21 @@ int main(int argc, char** argv) {
       } else {
         posted(r, o, red);
       }
+    } else if (w == "resident") {
+      // the wide steps' sampler waits for all its blocks: every wide instance's grid must be resident at once (ops::sample_resident_room,
+      // which the engine's start checks), and the arithmetic's control: a grid one block past what the GPU holds comes out negative.
+      // --red: ask that over-large grid of the real check's arithmetic as if it were the sampler's (the RED: it must FAIL)
+      char what_s[200] = "";
+      const int room = model::ops::sample_resident_room(what_s, sizeof what_s);
+      const int tight = model::ops::resident_room((const void*)probe_kernel, 1024, 0);  // blocks held at once
+      const int over = model::ops::resident_room((const void*)probe_kernel, 1024, tight + 1);
+      const int judged = red ? over : room;
+      ++g_checks;
+      g_fail += judged < 0;
+      ++g_checks;
+      g_fail += !(over == -1);
+      std::printf("resident: %s; least room %d (must be >= 0)%s; control: a grid of %d blocks of 1,024 threads has room %d (must be -1)\n",
+                  what_s, judged, red ? " [RED: the over-large grid in the sampler's place]" : "", tight + 1, over);
     } else if (w == "bench") {
       comm::Ring ring(o);
       bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);

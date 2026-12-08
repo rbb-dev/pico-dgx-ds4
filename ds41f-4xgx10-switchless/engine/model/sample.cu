@@ -35,7 +35,8 @@ struct RowCand {   // one rank's view of one row
 };
 static_assert(sizeof(RowCand) % 16 == 0, "RowCand");
 constexpr int kHdr = 16;  // rank 0's control word, padded
-// a rank's contribution: the control word and a RowCand per row (RB = sample's max_rows: kLowRows, kDecodeRows, kStdWideRows or kMaxRows)
+// a rank's contribution: the control word and a RowCand per row (RB = sample's max_rows: kLowRows, kDecodeRows, kStdWideRows, kMidWideRows
+// or kMaxRows)
 template <int RB>
 constexpr uint32_t kBytes = kHdr + RB * sizeof(RowCand);
 constexpr int kChunks = sizeof(RowCand) / 16;
@@ -95,10 +96,12 @@ __device__ __forceinline__ int bin_of(float m, float l) {
 // RB rows (the step's at most RB): the instance of kLowRows is the kernel of before B4, launch and bytes alike,
 // the one of kDecodeRows serves steps of 9..16 rows; both a block per row (G = RB). wide64: kStdWideRows rows in G = 16
 // blocks (a kernel that waits must have every block resident), block g taking rows g, g + 16, .. in turn, each row
-// by the same arithmetic; the 96-row instance (a 96 build, steps of 65 to 96 rows) is the same kernel with 6 rows a block, and
-// the instance of 64 stays for the steps of 17 to 64 rows.
+// by the same arithmetic; the 96-row instance (steps of 65 to 96 rows) is the same kernel with 6 rows a block, and the instance of 64
+// stays for the steps of 17 to 64 rows. The 128-row instance (a 128 build, steps of 97 to 128 rows) runs 32 blocks of 4 rows: 16
+// blocks of 8 would pass the 16 KiB of candidates a block holds (8 rows x 4 ranks x 560 B); 32 blocks of 1,024 threads are all
+// resident on the GPU's 48 SMs, as a kernel that waits needs.
 template <int RB>
-constexpr int sample_grid() { return RB < 16 ? RB : 16; }
+constexpr int sample_grid() { return RB < 16 ? RB : RB <= 96 ? 16 : 32; }
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint64_t* ctl, SampleOut* outs,
@@ -436,6 +439,44 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
 
 }  // namespace
 
+int resident_room(const void* kernel, int threads, int grid) {
+  int dev = 0, sms = 0, occ = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, threads, 0));
+  return occ * sms - grid;
+}
+
+int sample_resident_room(char* what, size_t len) {
+  const struct {
+    const void* k;
+    int grid, rows;
+  } inst[] = {
+      {(const void*)k_sample<kStdWideRows>, sample_grid<kStdWideRows>(), kStdWideRows},
+      {(const void*)k_sample<kMidWideRows>, sample_grid<kMidWideRows>(), kMidWideRows},
+      {(const void*)k_sample<kMaxRows>, sample_grid<kMaxRows>(), kMaxRows},
+  };
+  int least = INT_MAX;
+  for (const auto& i : inst) {
+    const int r = resident_room(i.k, kThreads, i.grid);
+    if (r < least) {
+      least = r;
+      if (what) std::snprintf(what, len, "the sampler of steps of up to %d rows: %d blocks of %d threads, room %d against what an idle GPU holds at once",
+                              i.rows, i.grid, kThreads, r);
+    }
+  }
+  return least;
+}
+
+void sample_check_resident() {
+  char what[200] = "";
+  if (sample_resident_room(what, sizeof what) < 0)
+    die("sample: %s. It waits until all its blocks have posted, so its grid must fit at once on an idle GPU, and it does not: the steps of "
+        "these rows would wait for themselves forever, and the start stops here (a build whose sampler takes more registers or shared "
+        "memory a block, or a GPU with fewer SMs). On an idle GPU is the case that matters: nothing that waits for other work runs beside "
+        "a step's sampler (docs/wide64.md)", what);
+}
+
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows) {
   // c1fast: DSGB10_RELAX=G (logit gap) and/or DSGB10_RELAX_P=P (the draft's probability floor); either on turns the
@@ -461,11 +502,14 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
   else if (max_rows == kStdWideRows)
     attn::launch(k_sample<kStdWideRows>, dim3(sample_grid<kStdWideRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
                  outs, fb, counter, ss, relax, lpmin);
-  else if (kMaxRows > kStdWideRows && max_rows == kMaxRows)  // a 96 build: the instance of the steps of 65 to 96 rows
+  else if (kMidWideRows > kStdWideRows && max_rows == kMidWideRows)  // a 96 or 128 build: the instance of the steps of 65 to 96 rows
+    attn::launch(k_sample<kMidWideRows>, dim3(sample_grid<kMidWideRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
+                 outs, fb, counter, ss, relax, lpmin);
+  else if (kMaxRows > kMidWideRows && max_rows == kMaxRows)  // a 128 build: the instance of the steps of 97 to 128 rows
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
                  outs, fb, counter, ss, relax, lpmin);
   else
-    die("sample: max_rows %d (%d, %d, %d or %d)", max_rows, kLowRows, kDecodeRows, kStdWideRows, kMaxRows);
+    die("sample: max_rows %d (%d, %d, %d, %d or %d)", max_rows, kLowRows, kDecodeRows, kStdWideRows, kMidWideRows, kMaxRows);
 }
 
 }  // namespace model::ops

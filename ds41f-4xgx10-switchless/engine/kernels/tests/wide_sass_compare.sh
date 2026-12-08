@@ -1,6 +1,7 @@
 #!/bin/bash
-# The 96-row gate's pass line 5: built with the wide limit at 64, every kernel's SASS is the head's.
-# usage: wide_sass_compare.sh HEAD_BUILD_DIR THIS_BUILD_DIR   (two build trees of the engine, both configured with 64 rows)
+# The wide gates' pass line 5: built with the same wide limit as the head (64 for the 96-row gate, 96 for the 128-row gate), every
+# kernel's SASS is the head's.
+# usage: wide_sass_compare.sh HEAD_BUILD_DIR THIS_BUILD_DIR   (two build trees of the engine, configured with the same DSK_WIDE_ROWS)
 # Dumps `cuobjdump -sass` of the kernel objects in each, with the anonymous-namespace hash normalised and the identifier lines dropped,
 # and diffs them. Prints SASS EQUAL, or the first lines of the difference and exits 1.
 set -u

@@ -1003,6 +1003,20 @@ int main(int argc, char** argv) {
       std::printf("model: in steps of 1..16 rows the FFN's mixes %s (DSGB10_MIX_SPLIT=%d)\n",
                   mine ? "are posted by hc_project and finished beside it (mix_finish)" : "take a collective of their own", (int)mine);
   }
+  // 3a''''. the settings of the steps' rows, gates and drafts alike on the four ranks (exact::wide_disagree: the build's row limit, the
+  // limit in force, the prices, costs and trim, exact::kAgreeEnv, the confidence network's file): a rank that differs captures other
+  // bodies or chooses other rows or drafts, and the first step
+  // past its limit waits for a collective the others never make: the start ends here instead. Then this rank's sampler of the widest
+  // steps: a kernel that waits for all its blocks, so all of them must be resident at once (ops::sample_check_resident). Every rank
+  // makes both.
+  {
+    const model::exact::WideAgree mine = model::wide_agree_settings();
+    model::exact::WideAgree all[comm::kRanks];
+    ring.allgather_host(&mine, all, sizeof mine, comm::kCallWideAgree);
+    char msg[320];
+    if (model::exact::wide_disagree(all, comm::kRanks, msg, sizeof msg)) die("rank %d: %s", a.rank, msg);
+    model::ops::sample_check_resident();
+  }
   // 3b. --vision-weights: this rank's quarter of the image encoder (dsw_convert --vision), into device memory before the
   // store is sized, so the pool's offer is taken from what is left. The file is checked against the 266 tensors this rank
   // must hold, and the four ranks compare a digest of their files before any byte is read: a file of another rank, another

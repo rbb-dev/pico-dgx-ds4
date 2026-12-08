@@ -336,12 +336,16 @@ void h4_settings() {
   say(cap_idx(8) == 0 && cap_idx(32) == 1 && cap_idx(64) == 2, "H4: the ladder's top by ROWS");
   say(exact_mask(8) == 0 && exact_mask(32) == (1 << 3) && exact_mask(64) == ((1 << 3) | (1 << 7)), "H4: the exact buckets by ROWS");
   say(bucket_rows(kBucket32) == 32 && bucket_rows(kBucket64) == 64, "H4: the bucket indices name 32 and 64 rows");
-  // the table of ten (the wide bodies of a 96 build): the eight before, then 80 and 96 rows; a copy step never reaches them (63 drafts at most)
+  // the table of twelve (the wide bodies of a 96 and a 128 build): the eight before, then 80, 96, 112 and 128 rows; a copy step never
+  // reaches them (63 drafts at most). RED on the table of ten: bucket 10 is not 112 rows, 97 rows fall into the 96-row bucket
   {
-    const int want[10] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96};
-    bool ok = true;
-    for (int i = 0; i < 10; ++i) ok = ok && bucket_rows(i) == want[i];
-    say(ok, "H4: the buckets are 20 24 28 32 40 48 56 64 80 96 rows");
+    const int want[12] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128};
+    bool ok = kNumBuckets == 12;
+    for (int i = 0; i < 12 && ok; ++i) ok = ok && bucket_rows(i) == want[i];
+    say(ok, "H4: the buckets are 20 24 28 32 40 48 56 64 80 96 112 128 rows");
+    say(bucket_of_rows(97) == 10 && bucket_of_rows(112) == 10 && bucket_of_rows(113) == 11 && bucket_of_rows(128) == 11,
+        "H4: 97 to 112 rows are bucket 10, 113 to 128 bucket 11");
+    say(copy_fit(127, exact_mask(64)) == 63, "H2: 127 drafts fit to 63 (the 64-row body), never to a body of 112 or 128 rows");
     say(bucket_of_rows(17) == 0 && bucket_of_rows(33) == 4 && bucket_of_rows(64) == 7, "H4: 17 to 64 rows keep their buckets");
     say(bucket_of_rows(65) == 8 && bucket_of_rows(80) == 8 && bucket_of_rows(81) == 9 && bucket_of_rows(96) == 9,
         "H4: 65 to 80 rows are bucket 8, 81 to 96 bucket 9");

@@ -35,10 +35,11 @@ constexpr int kMaxSess = 32;
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for the step's budget past them (row_budget below, as dsk's):
 // a step of at most 8 rows runs the kernels and launches it ran.
 constexpr int kLowRows = 8;
-// 17 to 64 rows keep the instance of the 64-row step (kStdWideRows), a step of 65 to 96 rows the 96-row one: a 96 build runs every
-// step of 64 rows or fewer on the sampler and the collectives it had, and a 64 build has no other.
+// 17 to 64 rows keep the instance of the 64-row step (kStdWideRows), a step of 65 to 96 rows the 96-row one (kMidWideRows), a step of 97
+// to 128 rows the 128-row one: a 96 build runs every step of 64 rows or fewer on the sampler and the collectives it had, a 128 build every
+// step of 96 rows or fewer, and a 64 build has no other.
 constexpr int row_budget(int R) {
-  return R <= kLowRows ? kLowRows : R <= kDecodeRows ? kDecodeRows : R <= kStdWideRows ? kStdWideRows : kMaxRows;
+  return R <= kLowRows ? kLowRows : R <= kDecodeRows ? kDecodeRows : R <= kStdWideRows ? kStdWideRows : R <= kMidWideRows ? kMidWideRows : kMaxRows;
 }
 // Copy drafting (copy.h) appends rows to the chain's drafts: a session's drafts in a step, at most (copy::kMaxDrafts)
 constexpr int kCopyDrafts = 7;
@@ -98,6 +99,9 @@ struct StepIn {
   // copy drafting (copy.h): copy::mode()'s bits and the shortest match a proposal needs; 0: the step is as without it
   int32_t copy;
   int32_t copy_min;
+  // the measured prices of the bodies past 96 rows (DSGB10_WIDE_PRICE, spec_batch.h wide_step_price): the full step's ms in the 112- and
+  // the 128-row body over its ms in the 96-row body, at 24 sessions (wbig[0], [1]) and at 32 (wbig[2], [3]); zeros: the line of wcost
+  float wbig[4];
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
@@ -172,12 +176,20 @@ struct SpecState {
 // the non-speculative sampler's (noise from the seed and position), so the tokens are its tokens. The
 // step's final rows and the token after them go to ss and row[] (SampleOut::rows); the step is
 // published later, after its draft pass (spec.cu).
-// max_rows (kLowRows, kDecodeRows, kStdWideRows or, in a 96 build, kMaxRows: row_budget): the grid, a block per row, and the bytes each
+// max_rows (kLowRows, kDecodeRows, kStdWideRows or, in a 96 or 128 build, kMidWideRows and kMaxRows: row_budget): the grid, a block per row, and the bytes each
 // rank posts; the step's rows must not exceed it (a captured launch serves every step of its graph: the one-session spec graph's
 // kLowRows, a batch graph body's row_budget of its rows).
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
             int max_rows = kDecodeRows);
+// The sampler of a wide step (16 blocks of 1,024 threads up to 96 rows, 32 at 97 to 128) waits until every block has posted, so all its
+// blocks must be resident at once. sample_resident_room: for each of this build's wide instances, the blocks an IDLE GPU holds at once
+// (blocks an SM x SMs) less its grid (an idle-GPU bound: what may run beside the sampler is in docs/wide64.md, none of it waits on it); the least of them (>= 0: every grid fits), what names that instance. sample_check_resident ends
+// the start when it is negative (server/main.cpp, every rank). resident_room is the same arithmetic for any kernel (the tests' control:
+// an over-large grid must come out negative).
+int resident_room(const void* kernel, int threads, int grid);
+int sample_resident_room(char* what = nullptr, size_t len = 0);
+void sample_check_resident();
 
 // The embedding lookup, by vocabulary rows (common/embed_shard.h). embed_part: slot [R][5120] = this rank's part of each
 // row: the table's row `tokens[r]` where this rank's shard (rank * kVocabPart ..) holds it, bf16 -0.0 elsewhere; an id

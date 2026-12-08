@@ -29,7 +29,8 @@ namespace detail {
 
 // wide64 (docs/wide64.md): DSGB10_WIDE=W (kDecodeRows < W <= kMaxRows) lets batch spec steps reach W rows through the
 // wide bodies; unset or <= kDecodeRows: the steps stay within kDecodeRows (the build of before wide64). kMaxRows is the build's
-// (64, or 96 with DSK_WIDE_ROWS=96: bodies of 80 and 96 rows join the list); a W above it is the build's limit, said at the start.
+// (64; 96 with DSK_WIDE_ROWS=96: bodies of 80 and 96 rows; 128 with DSK_WIDE_ROWS=128: and of 112 and 128 rows); a W above it is the
+// build's limit, said at the start.
 int spec_wide_rows() {
   static const int w = [] {
     bool clamped = false;
@@ -42,6 +43,50 @@ int spec_wide_rows() {
   return w;
 }
 int spec_row_cap() { return spec_wide_rows() ? spec_wide_rows() : kDecodeRows; }
+// DSGB10_WIDE_PRICE: the measured prices of the bodies past 96 rows (R112/R96 and R128/R96 at 24 sessions, then at 32; zeros: off, the
+// default: the step table then reads the 96-row figures for the limits of 112 and 128, as measured). Read once.
+struct BatchTrim {
+  int trim16;
+  float tc0, tc1;
+};
+// DSGB10_WIDE_COST (the wide gate's cost model; default 26,2.1,56,1.6) and DSGB10_WIDE_SMIN (drafts below it never take a row past 16;
+// default 0), read once: every rank fills its own batch StepIn from them, so the four must agree (wide_agree_settings).
+const std::array<float, 4>& wide_cost() {
+  static const std::array<float, 4> wc = [] {
+    std::array<float, 4> c{26.f, 2.1f, 56.f, 1.6f};
+    if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
+    return c;
+  }();
+  return wc;
+}
+float wide_smin() {
+  static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
+  return wsmin;
+}
+// DSGB10_BATCH_TRIM (trim16) and DSGB10_BATCH_TRIM_COST (tc0, tc1; default 24, 2.2): the batch gate's trim of steps within 16 rows,
+// captured into each rank's gate graph, read once.
+const BatchTrim& batch_trim() {
+  static const BatchTrim t = [] {
+    BatchTrim b{0, 24.f, 2.2f};
+    b.trim16 = getenv("DSGB10_BATCH_TRIM") ? atoi(getenv("DSGB10_BATCH_TRIM")) : 0;
+    if (const char* e = getenv("DSGB10_BATCH_TRIM_COST")) std::sscanf(e, "%f,%f", &b.tc0, &b.tc1);
+    return b;
+  }();
+  return t;
+}
+const std::array<float, 4>& wide_price() {
+  static const std::array<float, 4> wb = [] {
+    std::array<float, 4> c{0.f, 0.f, 0.f, 0.f};
+    if (const char* e = getenv("DSGB10_WIDE_PRICE"); e && *e) {
+      if (std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]) != 4 || !(c[0] >= 1.f && c[1] >= 1.f && c[2] >= 1.f && c[3] >= 1.f))
+        die("DSGB10_WIDE_PRICE=%s: four ratios of at least 1 (the 112- and 128-row bodies' ms over the 96-row body's, at 24 and 32 sessions)", e);
+      std::fprintf(stderr, "batch steps: the bodies of 112 and 128 rows priced by the measured table (DSGB10_WIDE_PRICE=%g,%g,%g,%g)\n", c[0], c[1],
+                   c[2], c[3]);
+    }
+    return c;
+  }();
+  return wb;
+}
 // wide64: DSGB10_DRAFT1=T (> dspark::kBatchEnts): batch steps of T or more entries draft them in one pass
 int draft1_min() {
   static const int t = [] {
@@ -499,10 +544,11 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     const bool narrow = opt.trim16 && in->rbudget <= kDecodeRows;
     const int floor_rows = narrow ? 0 : kDecodeRows;
     if ((in->rbudget > kDecodeRows && rows > kDecodeRows) || narrow) {
+      int nses = 0;  // the entries on: a body past 96 rows is priced by them (DSGB10_WIDE_PRICE)
+      for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q) nses += sn[q] >= 0;
       auto cost = [&](int R) {
         if (narrow) return opt.tc0 + opt.tc1 * R;
-        return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
-                                : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
+        return ops::wide_step_price(in->wcost, in->wbig, nses, R);
       };
       auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
         int bq = -1;
@@ -840,6 +886,33 @@ Spec::~Spec() {
 }
 
 }  // namespace detail
+
+exact::WideAgree wide_agree_settings() {
+  exact::WideAgree w;
+  w.build_rows = kMaxRows;
+  w.wide_rows = detail::spec_wide_rows();
+  const std::array<float, 4>& p = detail::wide_price();
+  const std::array<float, 4>& c = detail::wide_cost();
+  for (int i = 0; i < 4; ++i) w.price[i] = p[i], w.cost[i] = c[i];
+  w.smin = detail::wide_smin();
+  const detail::BatchTrim& t = detail::batch_trim();
+  w.trim16 = t.trim16, w.tc[0] = t.tc0, w.tc[1] = t.tc1;
+  for (int i = 0; i < exact::kAgreeEnvN; ++i) w.env[i] = exact::env_text_hash(getenv(exact::kAgreeEnv[i]));
+  if (const char* cf = getenv("DSGB10_CF_MLP"); cf && *cf) {  // the file as bind_spec reads it (a leading ~/ is $HOME)
+    std::string path = cf;
+    if (path.rfind("~/", 0) == 0 && getenv("HOME")) path = std::string(getenv("HOME")) + path.substr(1);
+    uint32_t h = 2166136261u;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+      unsigned char buf[65536];
+      for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) h = exact::fnv32(buf, n, h);
+      std::fclose(f);
+      w.cf_file = h | 1u;
+    } else {
+      w.cf_file = 2u;  // named but unreadable: it differs from a rank that reads the file (bind_spec says why)
+    }
+  }
+  return w;
+}
 
 // ---- setup ------------------------------------------------------------------------------------------
 
@@ -1364,7 +1437,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
     forward_rows(R, ctx, 0, nullptr, 0);
     // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64; 17 to 64: the 64-row
-    // instance, whatever the build; 80 and 96: the 96-row one)
+    // instance, whatever the build; 80 and 96: the 96-row one; 112 and 128: the 128-row one)
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::row_budget(R));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
@@ -1481,9 +1554,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   // DSGB10_BATCH_CF=1), the correction, the trim of steps within kDecodeRows rows
   static const GateOpt gopt = [&] {
     GateOpt o{};
-    o.tc0 = 24.f, o.tc1 = 2.2f;
-    o.trim16 = getenv("DSGB10_BATCH_TRIM") ? atoi(getenv("DSGB10_BATCH_TRIM")) : 0;
-    if (const char* e = getenv("DSGB10_BATCH_TRIM_COST")) std::sscanf(e, "%f,%f", &o.tc0, &o.tc1);
+    const BatchTrim& bt = batch_trim();
+    o.tc0 = bt.tc0, o.tc1 = bt.tc1;
+    o.trim16 = bt.trim16;
     if (const char* e = getenv("DSGB10_BATCH_CAL"); e && *e) {
       float* c = o.cal;
       if (std::sscanf(e, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f", c, c + 1, c + 2, c + 3, c + 4, c + 5, c + 6, c + 7, c + 8,
@@ -1688,14 +1761,12 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
     in.sthresh[k] = has ? b.thresh[k] : 0.f;
   }
   in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
-  static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
-  in.wsmin = wsmin;
-  static const std::array<float, 4> wc = [] {
-    std::array<float, 4> c{26.f, 2.1f, 56.f, 1.6f};
-    if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
-    return c;
-  }();
+  in.wsmin = wide_smin();
+  const std::array<float, 4>& wc = wide_cost();
   for (int i = 0; i < 4; ++i) in.wcost[i] = wc[i];
+  // the bodies past 96 rows priced by the measured table (ops::wide_step_price): R112/R96 and R128/R96 at 24 sessions, then at 32
+  const std::array<float, 4>& wb = wide_price();
+  for (int i = 0; i < 4; ++i) in.wbig[i] = wb[i];
 }
 
 // The checks a batch spec step needs (every rank passes the same): the entries on, each in a slot of its

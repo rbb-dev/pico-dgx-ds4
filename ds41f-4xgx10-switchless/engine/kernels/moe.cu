@@ -1404,6 +1404,9 @@ struct UnionScratch {
 #if DSK_WIDE_ROWS > 64
   uint32_t rx[kUnionMax];                   // rows 64..95
 #endif
+#if DSK_WIDE_ROWS > 96
+  uint32_t ry[kUnionMax];                   // rows 96..127
+#endif
   uint32_t mask[kMaskWords];
   int pre[kMaskWords];
   float w[kWPicks];                      // routing weights by pick index
@@ -1413,7 +1416,11 @@ struct UnionW : UnionKeep, UnionScratch {};
 // Row m's bit in the union's expert r word, the count of the expert's rows below row m, and whether row m picked the expert.
 __device__ __forceinline__ void union_mark_row(UnionScratch& S, int r, int m) {
   if (m < 32) atomicOr(&S.rlo[r], 1u << m);
-#if DSK_WIDE_ROWS > 64
+#if DSK_WIDE_ROWS > 96
+  else if (m < 64) atomicOr(&S.rhi[r], 1u << (m - 32));
+  else if (m < 96) atomicOr(&S.rx[r], 1u << (m - 64));
+  else atomicOr(&S.ry[r], 1u << (m - 96));
+#elif DSK_WIDE_ROWS > 64
   else if (m < 64) atomicOr(&S.rhi[r], 1u << (m - 32));
   else atomicOr(&S.rx[r], 1u << (m - 64));
 #else
@@ -1421,7 +1428,12 @@ __device__ __forceinline__ void union_mark_row(UnionScratch& S, int r, int m) {
 #endif
 }
 __device__ __forceinline__ int union_rows_below(const UnionScratch& S, int r, int m) {
-#if DSK_WIDE_ROWS > 64
+#if DSK_WIDE_ROWS > 96
+  return m < 32   ? __popc(S.rlo[r] & ((1u << m) - 1))
+         : m < 64 ? __popc(S.rlo[r]) + __popc(S.rhi[r] & ((1u << (m - 32)) - 1))
+         : m < 96 ? __popc(S.rlo[r]) + __popc(S.rhi[r]) + __popc(S.rx[r] & ((1u << (m - 64)) - 1))
+                  : __popc(S.rlo[r]) + __popc(S.rhi[r]) + __popc(S.rx[r]) + __popc(S.ry[r] & ((1u << (m - 96)) - 1));
+#elif DSK_WIDE_ROWS > 64
   return m < 32   ? __popc(S.rlo[r] & ((1u << m) - 1))
          : m < 64 ? __popc(S.rlo[r]) + __popc(S.rhi[r] & ((1u << (m - 32)) - 1))
                   : __popc(S.rlo[r]) + __popc(S.rhi[r]) + __popc(S.rx[r] & ((1u << (m - 64)) - 1));
@@ -1430,7 +1442,9 @@ __device__ __forceinline__ int union_rows_below(const UnionScratch& S, int r, in
 #endif
 }
 __device__ __forceinline__ bool union_row_picked(const UnionScratch& S, int r, int m) {
-#if DSK_WIDE_ROWS > 64
+#if DSK_WIDE_ROWS > 96
+  return m < 32 ? (S.rlo[r] >> m & 1u) : m < 64 ? (S.rhi[r] >> (m - 32) & 1u) : m < 96 ? (S.rx[r] >> (m - 64) & 1u) : (S.ry[r] >> (m - 96) & 1u);
+#elif DSK_WIDE_ROWS > 64
   return m < 32 ? (S.rlo[r] >> m & 1u) : m < 64 ? (S.rhi[r] >> (m - 32) & 1u) : (S.rx[r] >> (m - 64) & 1u);
 #else
   return m < 32 ? (S.rlo[r] >> m & 1u) : (S.rhi[r] >> (m - 32) & 1u);
@@ -1448,6 +1462,9 @@ __device__ __forceinline__ void build_union_w(UK& U, SC& S, const Params& a, int
     S.rlo[i] = 0, S.rhi[i] = 0, U.off[i + 1] = 0;
 #if DSK_WIDE_ROWS > 64
     S.rx[i] = 0;
+#endif
+#if DSK_WIDE_ROWS > 96
+    S.ry[i] = 0;
 #endif
   }
   if (tid == 0) U.off[0] = 0;
@@ -1510,6 +1527,9 @@ __device__ __forceinline__ void build_union_d1(UK& U, SC& S, const Params& a, in
     S.rlo[i] = 0, S.rhi[i] = 0, U.off[i + 1] = 0;
 #if DSK_WIDE_ROWS > 64
     S.rx[i] = 0;
+#endif
+#if DSK_WIDE_ROWS > 96
+    S.ry[i] = 0;
 #endif
   }
   if (tid == 0) U.off[0] = 0;
@@ -1848,8 +1868,8 @@ template <bool CS>
 __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   constexpr int W = 8, R = 4, RB = kMaxRows, kOut = (kWRows * 16 * R + 32 * W - 1) / (32 * W);  // outputs per thread
 #if DSK_WIDE_ROWS > 64
-  // a round's outputs: [its units][row][the unit's tile's columns]. At 96 rows they are 48 KiB, all that a block's static shared
-  // memory holds, so they are the launch's dynamic memory (kDownRgDyn bytes).
+  // a round's outputs: [its units][row][the unit's tile's columns]. At 96 rows they are 48 KiB (64 KiB at 128), all that a block's
+  // static shared memory holds or more, so they are the launch's dynamic memory (kDownRgDyn bytes).
   extern __shared__ __align__(16) uint8_t outs_dyn[];
   auto& outs = *reinterpret_cast<__nv_bfloat16 (*)[2][W][kWRows][16]>(outs_dyn);
 #else
@@ -2061,18 +2081,29 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
 // unit in place of its next one, 4 a copy 16 bytes short, 8 the activation scale selectors swapped. Every output bit is NCH 3's.
 // NCH 3 takes FX 1 as well (DSGB10_DOWN_NCH=4: today's three copies and ring, with the pass's operand forms; FX 9 is its control, the
 // selectors swapped): the unit's weights and code words arrive as in NCH 3, only the passes change.
-template <bool CS, int NCH, int CTL>
+// RW: the rows the sums hold (the build's widest call; a 128 build also keeps the 96-row form for the calls of up to 96 rows). A 128
+// build's WB: the warps of a block (4; 7 in the 128-row form 2), each with its ring, sums and barriers.
+#if DSK_WIDE_ROWS > 96
+template <bool CS, int NCH, int CTL, int RW = kWRows, int WB = 4>
+#else
+template <bool CS, int NCH, int CTL, int RW = kWRows>
+#endif
 struct DownRaSmem {
+#if DSK_WIDE_ROWS > 96
+  static constexpr int kW = WB;
+#else
+  static constexpr int kW = 4;
+#endif
   static constexpr int kChunk = NCH == 1 ? kP2 * 512 : 3 * 512, kEx = NCH == 1 ? 0 : CS ? kB2 * 4 : 3 * 32, kStage = kChunk + kEx;
   static_assert(NCH == 3 || (NCH == 1 && CS && CTL == 0), "k_moe_down_ra: NCH 3 (one unit: three chunks of three steps), or NCH 1 (one chunk, code scales, CTL 0)");
   static_assert(kStage % 16 == 0 && kChunk % 16 == 0 && kEx % 16 == 0, "bulk copies move multiples of 16 bytes to 16-byte aligned places");
-  alignas(16) uint8_t ring[4][NCH][kStage];
-  alignas(16) float ys[4][kWRows][16];
-  alignas(8) uint64_t bars[4][NCH];
+  alignas(16) uint8_t ring[kW][NCH][kStage];
+  alignas(16) float ys[kW][RW][16];
+  alignas(8) uint64_t bars[kW][NCH];
 #if DSK_WIDE_ROWS > 64
   // At 96 rows the sums are 24 KiB and the whole union (its scratch too) would not leave two blocks an SM: the block keeps what the
   // unit loop reads (the experts and their picks, 4,232 B) and the union's build works in the sums' place; the sums are cleared
-  // after it.
+  // after it. The 128-row form the same, with sums of 32 KiB: a block is then about 55 KiB, one block an SM (below).
   UnionKeep U;
   static_assert(sizeof(UnionScratch) <= sizeof(ys), "the union's scratch fits over the sums");
   __device__ UnionScratch& scratch() { return *reinterpret_cast<UnionScratch*>(&ys[0][0][0]); }
@@ -2081,27 +2112,75 @@ struct DownRaSmem {
   __device__ UnionW& scratch() { return U; }
 #endif
 };
+#if DSK_WIDE_ROWS > 96
+// A 128 build has two forms, chosen by the call's rows (launch_down_ra): up to 96 rows the 96-row form (sums of 96 rows, static memory, two
+// blocks an SM, as in the 96 build); 97 to 128 rows the 128-row form, whose block (about 55 KiB) is more than a block's static shared
+// memory may be and more than half an SM: the launch's dynamic memory, one block of 4 warps an SM. The warps' work, their adds and their
+// order are the same in both.
+static_assert(2 * (sizeof(DownRaSmem<true, 3, 0, kMidWideRows>) + 1024) <= 99 * 1024 &&
+                  2 * (sizeof(DownRaSmem<false, 3, 0, kMidWideRows>) + 1024) <= 99 * 1024 &&
+                  2 * (sizeof(DownRaSmem<true, 1, 0, kMidWideRows>) + 1024) <= 99 * 1024,
+              "two k_moe_down_ra blocks of the 96-row form must fit an SM's shared memory");
+static_assert(sizeof(DownRaSmem<true, 3, 0>) + 1024 <= 99 * 1024 && sizeof(DownRaSmem<false, 3, 0>) + 1024 <= 99 * 1024 &&
+                  sizeof(DownRaSmem<true, 1, 0>) + 1024 <= 99 * 1024,
+              "a k_moe_down_ra block of the 128-row form must fit an SM's shared memory");
+// The 128-row form 2 (DSK_DOWN128=7, NCH 3 only): 7 warps a block, one block an SM, so 7 warps an SM ask for the weights where form 1 has 4
+// (the 96-row form has 8: two blocks of 4). 320 tiles in 46 blocks: one wave on the 48 SMs (6 warps a block would be 54 blocks, two waves;
+// 8 do not fit: 103 KiB). Each warp is the same as in form 1: its tile's units, its own sums, the same adds in the same order; the
+// warps of the last block past the 320 tiles build the union with the others and then stop.
+constexpr int kDown2Warps = 7;
+static_assert(sizeof(DownRaSmem<true, 3, 0, kWRows, kDown2Warps>) + 1024 <= 99 * 1024 &&
+                  sizeof(DownRaSmem<false, 3, 0, kWRows, kDown2Warps>) + 1024 <= 99 * 1024,
+              "a block of the 128-row form 2 must fit an SM's shared memory");
+// The block's memory: static for the forms of up to 96 rows, the launch's dynamic memory for the 128-row form.
+template <class S, bool DYN>
+__device__ __forceinline__ S& down_ra_smem() {
+  if constexpr (DYN) {
+    extern __shared__ __align__(128) uint8_t ra_dyn[];  // sizeof(S) bytes (launch_down_ra)
+    return *reinterpret_cast<S*>(ra_dyn);
+  } else {
+    __shared__ S s;
+    return s;
+  }
+}
+#else
 // two blocks an SM: each block's static shared memory + 1 KiB the driver reserves must fit half of the SM's 99 KiB
 static_assert(2 * (sizeof(DownRaSmem<true, 3, 0>) + 1024) <= 99 * 1024 && 2 * (sizeof(DownRaSmem<false, 3, 0>) + 1024) <= 99 * 1024 &&
                   2 * (sizeof(DownRaSmem<true, 1, 0>) + 1024) <= 99 * 1024,
               "two k_moe_down_ra blocks must fit an SM's shared memory");
+#endif
 
+#if DSK_WIDE_ROWS > 96
+template <bool CS, int NCH, int CTL, int FX = 0, int RW = kMidWideRows, int WB = 4>
+__global__ void __launch_bounds__(32 * WB, RW > 96 ? 1 : 2) k_moe_down_ra(Params a) {
+  using S = DownRaSmem<CS, NCH, CTL, RW, WB>;
+  constexpr int kRWs = RW;  // the rows the sums hold
+  constexpr int kWB = WB;   // the warps of a block
+  static_assert(WB == 4 || (WB == kDown2Warps && NCH == 3 && RW > 96), "k_moe_down_ra: 4 warps a block, or form 2's 7 (NCH 3, 128 rows)");
+#else
 template <bool CS, int NCH, int CTL, int FX = 0>
 __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   using S = DownRaSmem<CS, NCH, CTL>;
+  constexpr int kRWs = kWRows;
+  constexpr int kWB = 4;
+#endif
   static_assert(NCH == 1 || FX == 0 || ((FX == 1 || FX == 9) && CS && CTL == 0),
                 "k_moe_down_ra: FX (the pass forms and test controls) with NCH 1, or FX 1 / 9 with NCH 3, code scales, CTL 0");
 #ifndef DSK_DOWNFIX_TEST
   static_assert(FX == 0 || FX == 1, "k_moe_down_ra: FX 0 or 1 (the controls 2, 4, 8 are for the DSK_DOWNFIX_TEST build)");
 #endif
   constexpr bool kD2 = (FX & 1) != 0;  // the pass's operand forms (NCH 1 step 2, NCH 3 with D2)
+#if DSK_WIDE_ROWS > 96
+  S& sm = down_ra_smem<S, (RW > 96)>();
+#else
   __shared__ S sm;
-  auto& U = sm.U;          // the kept part of the union (the whole union below 96 rows)
-  auto& UW = sm.scratch();  // its scratch: beside it, or (96 rows) over the sums
+#endif
+  auto& U = sm.U;          // the kept part of the union (the whole union up to 64 rows)
+  auto& UW = sm.scratch();  // its scratch: beside it, or (96 and 128 rows) over the sums
   const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
-  const int tile = blockIdx.x * 4 + w;
+  const int tile = blockIdx.x * kWB + w;
   const uint32_t bar0 = (uint32_t)__cvta_generic_to_shared(&sm.bars[w][0]);
   uint8_t* const stg = &sm.ring[w][0][0];
   const uint32_t stg0 = (uint32_t)__cvta_generic_to_shared(stg);
@@ -2109,9 +2188,9 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
   if (lane == 0)
     for (int c = 0; c < NCH; ++c) mbar_init(bar0 + 8 * c, 1);
   auto clear_sums = [&] {
-    for (int i = lane; i < kWRows * 16 / 4; i += 32) reinterpret_cast<float4*>(&ys[0][0])[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int i = lane; i < kRWs * 16 / 4; i += 32) reinterpret_cast<float4*>(&ys[0][0])[i] = make_float4(0.f, 0.f, 0.f, 0.f);
   };
-  if constexpr (kWRows <= 64) clear_sums();  // at 96 rows the sums are cleared once the union is built (below): it was built in their place
+  if constexpr (kWRows <= 64) clear_sums();  // at 96 and 128 rows the sums are cleared once the union is built (below): it was built in their place
   // NCH 1: the union's part 1 (the bitmap) first; the first unit is asked for before part 2
   [[maybe_unused]] uint32_t cw = 0;  // NCH 1: this lane's code word min(lane, 9) of the routed unit being computed (loaded a unit ahead)
   [[maybe_unused]] int ids[NCH == 1 ? kDownTurns : 1];
@@ -2169,6 +2248,13 @@ __global__ void __launch_bounds__(128, 2) k_moe_down_ra(Params a) {
       __syncwarp();
     }
   } else {
+#if DSK_WIDE_ROWS > 96
+    if (kWB != 4 && tile >= kDim / 16) {  // form 2's last block: a warp past the tiles helped build the union and stops here
+      pdl_wait();
+      pdl_launch_dependents();
+      return;
+    }
+#endif
     if (lane == 0) issue(0);
   }
   const int nu = U.n + 2;  // this tile's units: the routed experts, then the shared half-units 0 and 1
@@ -2617,6 +2703,47 @@ void moe_rows_shared(void* ws, const uint8_t** hq, const uint8_t** hs) {
   *hs = b + (size_t)(kWPicks + kWRows) * kInter + (size_t)kWPicks * kJB;
 }
 
+#if DSK_WIDE_ROWS > 96
+// A 128 build's k_moe_down_ra by the call's rows: up to 96 the 96-row form (static memory, two blocks an SM), 97 to 128 the 128-row form,
+// whose block is the launch's dynamic memory, which that kernel is allowed to take once per instantiation.
+int down128_warps();
+static size_t g_down2_launches = 0;  // form 2's launches (dsk::down128_form2_launches); the first one prints the start line
+static void down2_launched() {
+  if (!g_down2_launches++) fprintf(stderr, "moe: the down kernel of 97 to 128 rows in 7 warps a block (DSK_DOWN128=7), first launch\n");
+}
+template <bool CS, int NCH, int CTL, int FX = 0>
+static void launch_down_ra(dim3 grid, dim3 block, cudaStream_t st, bool pdl, const Params& p) {
+  if constexpr (NCH == 3)
+    if (p.M > kMidWideRows && down128_warps() == kDown2Warps) {  // form 2 (DSK_DOWN128=7): 7 warps a block
+      down2_launched();
+      constexpr size_t kDyn = sizeof(DownRaSmem<CS, NCH, CTL, kWRows, kDown2Warps>);
+      static const bool attr = [] {
+        CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_ra<CS, NCH, CTL, FX, kWRows, kDown2Warps>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        (int)kDyn));
+        return true;
+      }();
+      (void)attr;
+      launch_pdl(k_moe_down_ra<CS, NCH, CTL, FX, kWRows, kDown2Warps>, dim3((kDim / 16 + kDown2Warps - 1) / kDown2Warps),
+                 dim3(32 * kDown2Warps), kDyn, st, pdl, p);
+      return;
+    }
+  if (p.M > kMidWideRows) {
+    constexpr size_t kDyn = sizeof(DownRaSmem<CS, NCH, CTL, kWRows>);
+    static const bool attr = [] {
+      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_ra<CS, NCH, CTL, FX, kWRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kDyn));
+      return true;
+    }();
+    (void)attr;
+    launch_pdl(k_moe_down_ra<CS, NCH, CTL, FX, kWRows>, grid, block, kDyn, st, pdl, p);
+  } else {
+    launch_pdl(k_moe_down_ra<CS, NCH, CTL, FX>, grid, block, 0, st, pdl, p);
+  }
+}
+#define LAUNCH_DOWN_RA(...) launch_down_ra<__VA_ARGS__>(grid, block, st, pdl, p)
+#else
+#define LAUNCH_DOWN_RA(...) launch_pdl(k_moe_down_ra<__VA_ARGS__>, grid, block, 0, st, pdl, p)
+#endif
+
 static int g_down_async = -1;  // -1: not read yet
 int moe_down_async() {
   if (g_down_async < 0) {
@@ -2631,6 +2758,30 @@ int moe_down_async() {
 void set_moe_down_async(int v) {
   if (v < 0 || v > 3) die("set_moe_down_async(%d): 0..3", v);
   g_down_async = v;
+}
+// The 128-row form of k_moe_down_ra (calls of 97 to 128 rows, NCH 3): DSK_DOWN128=4 (form 1, the default: 4 warps a block) or 7 (form 2:
+// 7 warps a block); the same bits. Read once, at the first call; the setter is for tests. A build of 96 rows or fewer has only its forms.
+static int g_down128 = -1;
+int down128_warps() {
+  if (g_down128 < 0) {
+    const char* e = getenv("DSK_DOWN128");
+    if (!e || !e[0] || !strcmp(e, "4")) g_down128 = 4;
+    else if (!strcmp(e, "7")) g_down128 = 7;
+    else die("DSK_DOWN128=%s: 4 (form 1, 4 warps a block) or 7 (form 2, 7 warps a block)", e);
+    // no line here: form 2 says so at its first launch (launch_down_ra), which DSGB10_DOWN_NCH=1 or a 96-row build never makes
+  }
+  return g_down128;
+}
+size_t down128_form2_launches() {
+#if DSK_WIDE_ROWS > 96
+  return g_down2_launches;
+#else
+  return 0;
+#endif
+}
+void set_down128_warps(int v) {
+  if (v != 4 && v != 7) die("set_down128_warps(%d): 4 or 7", v);
+  g_down128 = v;
 }
 static int g_down_nch = -1;  // -1: not read yet
 int moe_down_nch() {
@@ -2715,8 +2866,8 @@ int moe_down_ra_blocks_per_sm(bool cs, int* regs, size_t* smem_bytes) {
   return occ;
 }
 
-// k_moe_down_rg's launch: at 96 rows its outputs (kDownRgDyn bytes) are dynamic shared memory, which the kernel is allowed to take
-// once per instantiation.
+// k_moe_down_rg's launch: at 96 and 128 rows its outputs (kDownRgDyn bytes) are dynamic shared memory, which the kernel is allowed to
+// take once per instantiation.
 template <bool CS>
 static void launch_down_rg(const Params& p, cudaStream_t st, bool pdl) {
 #if DSK_WIDE_ROWS > 64
@@ -2783,37 +2934,37 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
     } else {
       const dim3 grid(kDim / 16 / 4), block(128);
       switch (3 * csd + (ra - 1)) {
-        case 0: launch_pdl(k_moe_down_ra<false, 3, 0>, grid, block, 0, st, pdl, p); break;
-        case 1: launch_pdl(k_moe_down_ra<false, 3, 1>, grid, block, 0, st, pdl, p); break;
-        case 2: launch_pdl(k_moe_down_ra<false, 3, 2>, grid, block, 0, st, pdl, p); break;
+        case 0: LAUNCH_DOWN_RA(false, 3, 0); break;
+        case 1: LAUNCH_DOWN_RA(false, 3, 1); break;
+        case 2: LAUNCH_DOWN_RA(false, 3, 2); break;
         case 3:
           if (moe_down_nch() == 4) {  // three bulk copies and the pass's operand forms (DSGB10_DOWN_NCH=4)
 #ifdef DSK_DOWNFIX_TEST
-            if (g_downfix_fx == 9) launch_pdl(k_moe_down_ra<true, 3, 0, 9>, grid, block, 0, st, pdl, p);
-            else launch_pdl(k_moe_down_ra<true, 3, 0, 1>, grid, block, 0, st, pdl, p);
+            if (g_downfix_fx == 9) LAUNCH_DOWN_RA(true, 3, 0, 9);
+            else LAUNCH_DOWN_RA(true, 3, 0, 1);
 #else
-            launch_pdl(k_moe_down_ra<true, 3, 0, 1>, grid, block, 0, st, pdl, p);
+            LAUNCH_DOWN_RA(true, 3, 0, 1);
 #endif
           } else if (moe_down_nch() == 1) {  // one bulk copy a unit (DSGB10_DOWN_NCH=1)
 #ifdef DSK_DOWNFIX_TEST
             switch (g_downfix_fx) {
-              case 0: launch_pdl(k_moe_down_ra<true, 1, 0, 0>, grid, block, 0, st, pdl, p); break;
-              case 2: launch_pdl(k_moe_down_ra<true, 1, 0, 2>, grid, block, 0, st, pdl, p); break;
-              case 3: launch_pdl(k_moe_down_ra<true, 1, 0, 3>, grid, block, 0, st, pdl, p); break;
-              case 4: launch_pdl(k_moe_down_ra<true, 1, 0, 4>, grid, block, 0, st, pdl, p); break;
-              case 5: launch_pdl(k_moe_down_ra<true, 1, 0, 5>, grid, block, 0, st, pdl, p); break;
-              case 9: launch_pdl(k_moe_down_ra<true, 1, 0, 9>, grid, block, 0, st, pdl, p); break;
-              default: launch_pdl(k_moe_down_ra<true, 1, 0, 1>, grid, block, 0, st, pdl, p); break;
+              case 0: LAUNCH_DOWN_RA(true, 1, 0, 0); break;
+              case 2: LAUNCH_DOWN_RA(true, 1, 0, 2); break;
+              case 3: LAUNCH_DOWN_RA(true, 1, 0, 3); break;
+              case 4: LAUNCH_DOWN_RA(true, 1, 0, 4); break;
+              case 5: LAUNCH_DOWN_RA(true, 1, 0, 5); break;
+              case 9: LAUNCH_DOWN_RA(true, 1, 0, 9); break;
+              default: LAUNCH_DOWN_RA(true, 1, 0, 1); break;
             }
 #else
-            launch_pdl(k_moe_down_ra<true, 1, 0, 1>, grid, block, 0, st, pdl, p);
+            LAUNCH_DOWN_RA(true, 1, 0, 1);
 #endif
           } else {
-            launch_pdl(k_moe_down_ra<true, 3, 0>, grid, block, 0, st, pdl, p);
+            LAUNCH_DOWN_RA(true, 3, 0);
           }
           break;
-        case 4: launch_pdl(k_moe_down_ra<true, 3, 1>, grid, block, 0, st, pdl, p); break;
-        default: launch_pdl(k_moe_down_ra<true, 3, 2>, grid, block, 0, st, pdl, p); break;
+        case 4: LAUNCH_DOWN_RA(true, 3, 1); break;
+        default: LAUNCH_DOWN_RA(true, 3, 2); break;
       }
     }
   }

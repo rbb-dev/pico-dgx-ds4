@@ -9,6 +9,8 @@
 //      env_error names it with its text, and the five-setting overload still says 0 for a good set
 //  H7  DSGB10_WIDE (wide_rows): the row limit of a start for a 64 and a 96 build: 17..build taken, above it the build's, 16 and under 0
 //  H8  DSGB10_NARROW_MOE: off when unset, empty or 0; 2..16 and each plus 32 are values; 1, 17..33, 49 and up, signs and text are refused
+//  H9  wide_disagree: four ranks alike agree; one rank of another build limit, another DSGB10_WIDE in force, or another DSGB10_WIDE_PRICE
+//      ratio is named (rank and both values). Its RED: built with -DPICO_OLD_RULES (no comparison) H9 fails
 // Every row has its control: a parser that accepts everything, or one that refuses one value too many, compiled into this test must
 // FAIL the same check (reported as "control rejected").
 // Command: exact_rule_test (exit 0 = all pass)
@@ -153,6 +155,68 @@ int main() {
     check(wrong == 0, "H8 1..80: 2..16 and 34..48 are values, the rest is refused", wrong);
     check(wrong_all > 0, "H8 control: a parser with no range is caught");
     for (const char* t : {"-9", "9x", " 9", "9 ", "on"}) check(narrow_moe(t) == -1, "H8 text is refused");
+  }
+
+  // H9: the wide steps' settings across the four ranks
+  {
+    WideAgree a[4];
+    for (auto& x : a) x.build_rows = 128, x.wide_rows = 128;
+    char msg[256];
+    check(wide_disagree(a, 4, msg, sizeof msg) == 0, "H9 four ranks alike agree");
+    a[2].build_rows = 96, a[2].wide_rows = 96;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSK_WIDE_ROWS") && std::strstr(msg, "rank 2") && std::strstr(msg, "96"),
+          "H9 a rank built for 96 beside 128 is named");
+    a[2].build_rows = 128;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE") && std::strstr(msg, "rank 2"),
+          "H9 a rank whose DSGB10_WIDE is 96 is named");
+    a[2].wide_rows = 128, a[3].price[1] = 1.2f;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_PRICE") && std::strstr(msg, "rank 3"),
+          "H9 a rank with its own DSGB10_WIDE_PRICE is named");
+    for (auto& x : a) x.price[1] = 1.2f;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 0, "H9 the same prices on all four agree");
+    // the gate's other per-rank inputs (RED: built with -DPICO_AGREE_LIMITS_ONLY, which compares the limits only, these FAIL)
+    for (auto& x : a) x.cost[0] = 15.5f, x.cost[1] = 3.33f, x.cost[2] = 57.f, x.cost[3] = 1.1f, x.trim16 = 1, x.tc[0] = 19.f, x.tc[1] = 2.9f;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 0, "H9 the served cost and trim on all four agree");
+    a[1].cost[3] = 0.01f;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_COST") && std::strstr(msg, "rank 1"),
+          "H9 gate a rank with its own DSGB10_WIDE_COST is named");
+    a[1].cost[3] = 1.1f, a[3].smin = 0.5f;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_SMIN") && std::strstr(msg, "rank 3"),
+          "H9 gate a rank with its own DSGB10_WIDE_SMIN is named");
+    a[3].smin = 0.f, a[2].trim16 = 0;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_BATCH_TRIM") && std::strstr(msg, "rank 2"),
+          "H9 gate a rank with the trim off is named");
+    a[2].trim16 = 1, a[2].tc[1] = 3.f;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_BATCH_TRIM_COST") && std::strstr(msg, "rank 2"),
+          "H9 gate a rank with its own DSGB10_BATCH_TRIM_COST is named");
+    // every other per-rank input of the rows, gates and draft pass, and the confidence network's file
+    // (RED: built with -DPICO_AGREE_NO_ENV, which leaves them out, these FAIL)
+    a[2].tc[1] = a[0].tc[1];
+    for (int r = 0; r < 4; ++r) {
+      for (int i = 0; i < kAgreeEnvN; ++i) a[r].env[i] = env_text_hash(i % 3 ? "4" : nullptr);
+      a[r].cf_file = fnv32("weights", 7) | 1u;
+    }
+    check(wide_disagree(a, 4, msg, sizeof msg) == 0, "H9 env the same settings and file on all four agree");
+    a[3].env[1] = env_text_hash("6");  // DSGB10_WIDE_S=6 on rank 3 only
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_S") && std::strstr(msg, "rank 3"),
+          "H9 env red: a rank with its own DSGB10_WIDE_S is named");
+    a[3].env[1] = a[0].env[1], a[1].env[0] = env_text_hash("1");  // DSGB10_BUDGET set on rank 1 only
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_BUDGET") && std::strstr(msg, "rank 1"),
+          "H9 env red: a setting set on one rank and unset on rank 0 is named");
+    a[1].env[0] = a[0].env[0], a[2].cf_file = fnv32("weightz", 7) | 1u;
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_CF_MLP") && std::strstr(msg, "rank 2"),
+          "H9 env red: a rank whose confidence network file differs is named");
+    check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
+    for (int i = 14; i < kAgreeEnvN; ++i) {  // DSGB10_CF_TAIL, DSGB10_WIDE_AR, DSGB10_RING_RSBAL: each one is compared
+      const uint32_t keep = a[2].env[i];
+      a[2].env[i] = env_text_hash("7");
+      check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, kAgreeEnv[i]) && std::strstr(msg, "rank 2") &&
+                std::strstr(msg, a[0].env[i] ? "another value" : "unset on rank 0"), "H9 env red: a rank's own DSGB10_CF_TAIL / _WIDE_AR / _RING_RSBAL is named");
+      a[2].env[i] = keep;
+    }
+    a[1].env[2] = 0, a[0].env[2] = env_text_hash("1");  // set on rank 0, unset on rank 1
+    check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "unset on that rank") && std::strstr(msg, "rank 1"),
+          "H9 env red: a setting rank 0 has and another rank lacks says that rank lacks it");
   }
 
   // the controls: the wrong rules must fail the checks above

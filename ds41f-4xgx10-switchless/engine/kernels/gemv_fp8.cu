@@ -10,6 +10,8 @@
 #include "kernels/dsk.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace dsk {
 
@@ -376,10 +378,10 @@ void launch_fp8_rg(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs
 // bytes of blocks 2p and 2p + 1, four groups wide (a group at or past G, or a dead row: 127, the rg kernel's default), so a
 // lane reads its row's eight bytes in one load.
 constexpr int kTileMaxK = 8192;  // the scratch below holds a tile of K bytes up to this
-constexpr int kTileGroups = kWideRows / kMaxRows;  // groups the scratch holds: 4 (6 in the 96-row build)
+constexpr int kTileGroups = kWideRows / kMaxRows;  // groups the scratch holds: 4 (6 in the 96-row build, 8 in the 128-row build)
 
 __device__ __align__(16) uint8_t g_atile[(size_t)kTileMaxK * kTileGroups * 16];  // [K / 64][G][2][32] x 16 bytes = 64 K bytes at G = 4
-// [K / 64][16][4][2] = 2 K bytes for groups 0..3 and, in the 96-row build, 2 K bytes more for groups 4..7 behind them
+// [K / 64][16][4][2] = 2 K bytes for groups 0..3 and, in the 96- and 128-row builds, 2 K bytes more for groups 4..7 behind them
 __device__ __align__(16) uint8_t g_stile[(size_t)kTileMaxK * 2 * (kTileGroups > 4 ? 2 : 1)];
 
 __global__ void __launch_bounds__(256) k_atile_fp8(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, int M, int K,
@@ -406,7 +408,7 @@ __global__ void __launch_bounds__(256) k_atile_fp8(const uint8_t* __restrict__ x
 }
 
 #if DSK_WIDE_ROWS > 64
-// k_atile_fp8 for 5 and 6 groups (a call of 65 to 96 rows): the same activation entries, and the scales of groups 4..7 as a second
+// k_atile_fp8 for 5 to 8 groups (a call of 65 to 128 rows): the same activation entries, and the scales of groups 4..7 as a second
 // [p][16][4][2] block of 2 K bytes behind the first (a scale entry j of the second block is group 4 + (j & 3)'s). Its own kernel, so
 // that the 4-group tile kernel is the one it was.
 __global__ void __launch_bounds__(256) k_atile_fp8w(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, int M, int K,
@@ -440,11 +442,24 @@ __global__ void __launch_bounds__(256) k_atile_fp8w(const uint8_t* __restrict__ 
 // The weight and the tile loads are the same bytes, the MMAs the same operands in the same order: each output is
 // k_gemv_fp8_rg's bit for bit. W warps a block lie along the weight rows and read the same tile bytes at the same time.
 // CTL (tests only): 1 moves every interior slice end one step later, 2 sums the slices in reverse: both must change bits.
+// A 128 build adds G 7 and 8 (calls of 97 to 128 rows) in passes of PQ groups: 3 (three passes, the form of G 5 and 6) or 4 (two
+// passes, each the form of G 4); every pass reads the same weight bytes and runs the same MMAs for its rows, so a row's sums are
+// the same whatever the pass it falls in. A group past G (the last pass's, when G is not a multiple of PQ) loads nothing and runs no
+// MMA.
+#if DSK_WIDE_ROWS > 96
+template <bool TILED, int G, int CTL = 0, int PQ = 3>
+#else
 template <bool TILED, int G, int CTL = 0>
+#endif
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restrict__ at, const uint8_t* __restrict__ sc, int M,
                                                          Segs segs, int K, int wk) {
+#if DSK_WIDE_ROWS > 96
+  static_assert(PQ == 3 || PQ == 4, "k_gemv_fp8_rs: passes of 3 or 4 groups");
+  constexpr int GQ = G > 6 ? PQ : G > 4 ? 3 : G;  // groups a pass walks (G 5 and 6: 3; G 7 and 8: PQ)
+#else
   constexpr int GQ = G > 4 ? 3 : G;   // groups a pass walks: all (one pass over K), or 3 (G 5 and 6: two passes, the second on the weights
                                       // the first read, from L2; G 5's second pass has a dead group, whose rows are past M)
+#endif
   constexpr int GA = GQ == 4 ? 2 : GQ;  // groups whose operands for the next step are loaded a step ahead; the others (G 4: groups 2 and 3, whose
                                       // second buffer would not fit the 128 registers) are loaded as the step begins
   constexpr int U = GQ >= 4 ? 1 : GQ <= 2 ? 4 : 2;  // weight steps in flight per lane (a ring of U x 16 bytes); the tile and the scales are one step ahead
@@ -463,14 +478,14 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
   const uint8_t* srow = S + (size_t)(nl / 32) * KB;
   const uint8_t* atp = at + (size_t)lane * 16;
   const uint8_t* stp = sc + (size_t)((lane & 1) ? g + 8 : g) * 8;  // the scale row this lane gives the MMA
-  [[maybe_unused]] const uint8_t* stp2 = stp + (size_t)K * 2;       // G 5 and 6: the same row of the block for groups 4..7
+  [[maybe_unused]] const uint8_t* stp2 = stp + (size_t)K * 2;       // G 5 to 8: the same row of the block for groups 4..7
   const bool lo = t < 2;
   constexpr int kStepB = TILED ? 512 : 64;
 
   struct Act {
     uint4 a[GQ][2];
     uint2 s;
-    uint2 s2;  // G 5 and 6: the scale words of groups 4..7
+    uint2 s2;  // G 5 to 8: the scale words of groups 4..7
   };
 #pragma unroll
   for (int qb = 0; qb < G; qb += GQ) {
@@ -491,18 +506,26 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
     auto load_head = [&](Act& b, int step) {  // groups 0 .. GA - 1 and the activation scales of a step
       const uint8_t* ap = atp + (size_t)step * (G * 1024) + qb * 1024;
 #pragma unroll
-      for (int q = 0; q < GA; ++q)
+      for (int q = 0; q < GA; ++q) {
+#if DSK_WIDE_ROWS > 96
+        if (G > 6 && qb + q >= G) continue;  // a group past G (7 and 8 groups only): nothing to load
+#endif
 #pragma unroll
         for (int h = 0; h < 2; ++h) b.a[q][h] = __ldca(reinterpret_cast<const uint4*>(ap + q * 1024 + h * 512));
+      }
       b.s = __ldca(reinterpret_cast<const uint2*>(stp + (size_t)step * 128));
       if constexpr (G > 4) b.s2 = __ldca(reinterpret_cast<const uint2*>(stp2 + (size_t)step * 128));
     };
     auto load_tail = [&](Act& b, int step) {  // groups GA .. GQ - 1 (none when GA == GQ)
       const uint8_t* ap = atp + (size_t)step * (G * 1024) + qb * 1024;
 #pragma unroll
-      for (int q = GA; q < GQ; ++q)
+      for (int q = GA; q < GQ; ++q) {
+#if DSK_WIDE_ROWS > 96
+        if (G > 6 && qb + q >= G) continue;
+#endif
 #pragma unroll
         for (int h = 0; h < 2; ++h) b.a[q][h] = __ldca(reinterpret_cast<const uint4*>(ap + q * 1024 + h * 512));
+      }
     };
     if (0 < pend) load_head(ab[0], 0);
 
@@ -534,6 +557,9 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rs(const uint8_t* __restric
 #pragma unroll
         for (int q = 0; q < GQ; ++q) {
           const int qg = qb + q;  // the group
+#if DSK_WIDE_ROWS > 96
+          if (G > 6 && qg >= G) continue;  // a group past G: no MMA (its outputs are never stored)
+#endif
           const uint32_t word = G > 4 && qg >= 4 ? ((qg & 2) ? b.s2.y : b.s2.x) : ((qg & 2) ? b.s.y : b.s.x);
           const uint32_t f0 = __byte_perm(word, 0, 0x4440 | ((qg & 1) * 2)), f1 = __byte_perm(word, 0, 0x4440 | ((qg & 1) * 2 + 1));
           mma_e4m3_e4m3(c[q], b.a[q][0].x, b.a[q][0].y, b.a[q][0].z, b.a[q][0].w, b00, b01, f0, sfb0);
@@ -600,6 +626,37 @@ void launch_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs
   const int ntile = segs.row0[segs.n] / 8;
   launch_pdl(k_gemv_fp8_rs<TILED, G, CTL>, dim3((ntile + w - 1) / w), dim3(32 * w), 0, st, cfg.pdl, at, sc, M, segs, K, cfg.wk);
 }
+#if DSK_WIDE_ROWS > 96
+template <bool TILED, int G, int CTL, int PQ>
+void launch_fp8_rs8(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs, int K, GemvCfg cfg, int w, cudaStream_t st) {
+  const int ntile = segs.row0[segs.n] / 8;
+  launch_pdl(k_gemv_fp8_rs<TILED, G, CTL, PQ>, dim3((ntile + w - 1) / w), dim3(32 * w), 0, st, cfg.pdl, at, sc, M, segs, K, cfg.wk);
+}
+// 7 and 8 groups (a 128 build, calls of 97 to 128 rows): the passes of rs_pass() groups; the controls as for the other group counts.
+static void dispatch_rs8(const uint8_t* at, const uint8_t* sc, int M, const Segs& segs, int K, GemvCfg cfg, int w, cudaStream_t st,
+                         int ctl) {
+  const int G = (M + kMaxRows - 1) / kMaxRows, pq = rs_pass();
+  const int key = ((G == 8) * 2 + (pq == 4)) * 4 + (ctl == 0 ? (cfg.tiled ? 1 : 0) : ctl + 1);
+  switch (key) {
+    case 0: launch_fp8_rs8<false, 7, 0, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 1: launch_fp8_rs8<true, 7, 0, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 2: launch_fp8_rs8<true, 7, 1, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 3: launch_fp8_rs8<true, 7, 2, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 4: launch_fp8_rs8<false, 7, 0, 4>(at, sc, M, segs, K, cfg, w, st); break;
+    case 5: launch_fp8_rs8<true, 7, 0, 4>(at, sc, M, segs, K, cfg, w, st); break;
+    case 6: launch_fp8_rs8<true, 7, 1, 4>(at, sc, M, segs, K, cfg, w, st); break;
+    case 7: launch_fp8_rs8<true, 7, 2, 4>(at, sc, M, segs, K, cfg, w, st); break;
+    case 8: launch_fp8_rs8<false, 8, 0, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 9: launch_fp8_rs8<true, 8, 0, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 10: launch_fp8_rs8<true, 8, 1, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 11: launch_fp8_rs8<true, 8, 2, 3>(at, sc, M, segs, K, cfg, w, st); break;
+    case 12: launch_fp8_rs8<false, 8, 0, 4>(at, sc, M, segs, K, cfg, w, st); break;
+    case 13: launch_fp8_rs8<true, 8, 0, 4>(at, sc, M, segs, K, cfg, w, st); break;
+    case 14: launch_fp8_rs8<true, 8, 1, 4>(at, sc, M, segs, K, cfg, w, st); break;
+    default: launch_fp8_rs8<true, 8, 2, 4>(at, sc, M, segs, K, cfg, w, st); break;
+  }
+}
+#endif
 
 // Persistent version: k_gemv_fp8's arithmetic for mt = wn = 1 (tiles of 8 weight rows, wk warps along
 // K) with tiled weights, on a grid of about one CTA per SM, each taking a contiguous run of tiles.
@@ -944,6 +1001,21 @@ void gemv_fp8_multi(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* s
   dispatch_fp8<false>(xq, xs, M, seg, nseg, K, cfg, NormIn{}, st);
 }
 
+static int g_rs_pass = -1;  // -1: not read yet
+int rs_pass() {
+  if (g_rs_pass < 0) {
+    const char* e = getenv("DSK_RS_PASS");
+    if (!e || !e[0] || !strcmp(e, "3")) g_rs_pass = 3;
+    else if (!strcmp(e, "4")) g_rs_pass = 4;
+    else die("DSK_RS_PASS=%s: 3 or 4 (the groups a pass of k_gemv_fp8_rs walks at 7 and 8 groups)", e);
+  }
+  return g_rs_pass;
+}
+void set_rs_pass(int v) {
+  if (v != 3 && v != 4) die("set_rs_pass(%d): 3 or 4", v);
+  g_rs_pass = v;
+}
+
 void atile_fp8(const uint8_t* xq, const uint8_t* xs, int M, int K, uint8_t* at, uint8_t* sc, bool pdl, cudaStream_t st) {
   if (M < 1 || M > kWideRows || K % 64 || K > kTileMaxK) die("atile_fp8: M=%d K=%d", M, K);
   const int G = (M + kMaxRows - 1) / kMaxRows, P = K / 64;
@@ -975,6 +1047,12 @@ void gemv_fp8_rs(const uint8_t* at, const uint8_t* sc, int M, const Fp8Seg* seg,
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
   if (!rs_usable(segs, K, cfg)) die("gemv_fp8_rs: unsupported call K=%d wk=%d rs=%d", K, cfg.wk, cfg.rs);
   const int w = cfg.rs, G = (M + kMaxRows - 1) / kMaxRows;
+#if DSK_WIDE_ROWS > 96
+  if (G > 6) {
+    if (ctl != 0 && (!cfg.tiled || cfg.wk > 16 || (ctl != 1 && ctl != 2))) die("gemv_fp8_rs: control %d needs tiled weights, wk <= 16", ctl);
+    return dispatch_rs8(at, sc, M, segs, K, cfg, w, st, ctl);
+  }
+#endif
   if (ctl == 0) {
     switch (G * 2 + cfg.tiled) {
       case 4: launch_fp8_rs<false, 2, 0>(at, sc, M, segs, K, cfg, w, st); break;
@@ -1031,6 +1109,17 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
     atile_fp8(xq, xs, M, K, sr.at, sr.sc, cfg.pdl, st);
     return gemv_fp8_rs(sr.at, sr.sc, M, seg, nseg, K, cfg, st, 0);
   }
+#if DSK_WIDE_ROWS > 96
+  if (M > kMidWideRows) {  // 7 and 8 groups without the slice-serial kernel: rows 0..95, then the rest, each a call of the 96-row forms
+    Fp8Seg hi[kMaxSegs];
+    for (int i = 0; i < nseg; ++i) hi[i] = seg[i], hi[i].y = seg[i].y + (size_t)kMidWideRows * seg[i].N;
+    GemvCfg c = cfg;
+    c.rs = 0;
+    gemv_fp8_rows(xq, xs, kMidWideRows, seg, nseg, K, c, st);
+    gemv_fp8_rows(xq + (size_t)kMidWideRows * K, xs + (size_t)kMidWideRows * (K / 32), M - kMidWideRows, hi, nseg, K, c, st);
+    return;
+  }
+#endif
   if (cfg.mt != 1 && cfg.mt != 2) die("gemv_fp8_rows: mt=%d (1 or 2)", cfg.mt);
   switch (((M + kMaxRows - 1) / kMaxRows * 2 + cfg.tiled) * 2 + (cfg.mt == 2)) {
     case 8: launch_fp8_rg<false, 2, 1>(xq, xs, M, segs, K, cfg, st); break;

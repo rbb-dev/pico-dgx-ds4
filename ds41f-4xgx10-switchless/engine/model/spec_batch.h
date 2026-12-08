@@ -8,12 +8,13 @@ namespace model::ops {
 
 // wide64 (docs/wide64.md): a batch spec step of R > kDecodeRows rows runs the switch body of the smallest bucket
 // that holds it, its rows past R pad rows (copies of row R - 1, masked from every state write). Bodies 0 .. 15: R
-// rows exactly; 16 + i: kWideBuckets[i] rows. The last two buckets (80 and 96 rows) are the steps of 65 to 96 rows of a 96 build
-// (kMaxRows): a body is captured only when the start's row limit (DSGB10_WIDE) reaches it, so a 64-row start has the eight it had.
+// rows exactly; 16 + i: kWideBuckets[i] rows. Buckets 80 and 96 are the steps of 65 to 96 rows of a 96 or 128 build, 112 and 128 the
+// steps of 97 to 128 rows of a 128 build (kMaxRows): a body is captured only when the start's row limit (DSGB10_WIDE, at most the
+// build's) reaches it, so a 64-row start has the eight it had and a 96-row start the ten.
 // model/copy_run.h's bucket_rows is the same list (spec.cu stops the start when the two differ).
-constexpr int kNumWideBuckets = 10;
+constexpr int kNumWideBuckets = 12;
 __host__ __device__ inline int wide_bucket_rows(int i) {
-  const int b[kNumWideBuckets] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96};
+  const int b[kNumWideBuckets] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128};
   return b[i];
 }
 __host__ __device__ inline int spec_body(int R) {  // the switch body of a step of R rows
@@ -24,6 +25,24 @@ __host__ __device__ inline int spec_body(int R) {  // the switch body of a step 
 }
 __host__ __device__ inline int spec_body_rows(int R) {  // the rows that body runs
   return R <= kDecodeRows ? R : wide_bucket_rows(spec_body(R) - kDecodeRows);
+}
+
+// The price of a step of R rows in the gate's tokens-per-ms trim (ms, on the line's scale): R <= kDecodeRows: wcost[0] + wcost[1] R; a
+// wide body of Rb rows: wcost[2] + wcost[3] Rb (the line, DSGB10_WIDE_COST). A body past 96 rows with a measured table (wbig: the full
+// step's ms in the 112- and in the 128-row body over its ms in the 96-row body, at 24 and at 32 sessions; DSGB10_WIDE_PRICE) costs the
+// line's price of the 96-row body times that ratio at the step's sessions (linear from 24 to 32, the nearer point outside them). The trim
+// compares prices only by their ratios, so a measured ratio carries over to the line's scale, which reads the wide steps low by a
+// constant share. A table of zeros gives the line: the trims choose as without one. The same values on every rank.
+__host__ __device__ inline float wide_step_price(const float* wcost, const float* wbig, int sessions, int R) {
+  if (R <= kDecodeRows) return wcost[0] + wcost[1] * R;
+  const int rb = spec_body_rows(R);
+  const float line = wcost[2] + wcost[3] * rb;
+  if (rb <= 96) return line;
+  const int i = rb <= 112 ? 0 : 1;  // the 112- or the 128-row body
+  const float r24 = wbig[i], r32 = wbig[2 + i];
+  if (!(r24 > 0.f) || !(r32 > 0.f)) return line;
+  const float r = sessions <= 24 ? r24 : sessions >= 32 ? r32 : r24 + (r32 - r24) * ((float)(sessions - 24) / 8.f);
+  return (wcost[2] + wcost[3] * 96) * r;
 }
 
 // A batch verify step's rows from the entries' spec states: the entries on (sess_on), in entry order,

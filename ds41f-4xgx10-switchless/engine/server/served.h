@@ -47,7 +47,7 @@ inline constexpr Flag kFlags[] = {
 inline constexpr Env kEnv[] = {
     {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},       {"DSGB10_PF_TUNE", "hc,small,down"},
     {"DSGB10_BUDGET", "1"},        {"DSGB10_WIDE_S", "3"},           {"DSGB10_DOWN_NCH", "4"},
-    {"DSGB10_DRAFT_MAX", "7"},     {"DSGB10_DRAFT_DYN", "4"},        {"DSGB10_DRAFT1", "4"},           {"DSGB10_WIDE", "96"},
+    {"DSGB10_DRAFT_MAX", "7"},     {"DSGB10_DRAFT_DYN", "4"},        {"DSGB10_DRAFT1", "4"},           {"DSGB10_WIDE", "128"},
     {"DSGB10_WIDE_COST", "15.5,3.33,57,1.1"},                           {"DSGB10_HEAD4_C1", "1"},
     {"DSGB10_CF_ALPHA", "1.0"},    {"DSGB10_BATCH_CF", "1"},         {"DSGB10_BATCH_TRIM", "1"},
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                            {"DSGB10_CERT", "1"},
@@ -59,6 +59,8 @@ inline constexpr Env kEnv[] = {
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "1"},    {"DSK_MOE_DOWN", "1"},
     // the experts' down kernel of steps of 9..16 rows with one warp a tile (kernels/moe.cu k_moe_down_t16): the same bits, faster
     {"DSK_DOWN16", "1"},
+    // steps of 97..128 rows (a build of -DDSK_WIDE_ROWS=128, the default): the down kernel in 7 warps a block there (kernels/moe.cu)
+    {"DSK_DOWN128", "7"},
     // the store: every pair a move copies is summed on the device; a pair that differs stops the rank (model/state.cu)
     {"DSGB10_MOVE_CHECK", "1"},
 };

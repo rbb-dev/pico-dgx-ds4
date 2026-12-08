@@ -22,6 +22,8 @@
 #   line: every session's samples hash in the 80- and 96-row steps equals its hash in 64-row steps (the hash does not depend on the step's
 #   shape), each wide switch alone and all together. A 64 build stops the run at 80 rows (the tool's own check: at most 64 rows a step) and
 #   the script says "premise not reached" (exit 2): that is this test's RED.
+#   A 128 build (-DDSK_WIDE_ROWS=128) adds 112 and 128 rows as well (14 and 16 sessions of 8 rows) with WIDE128=1: every session's hash in
+#   the 112- and 128-row steps equals its hash in 64-row steps. A 96 build stops the run at 112 rows (at most 96 rows a step): its RED.
 #   CROSS=1 STEPS=16: the same 16 steps a session at every row count, and the first sessions' hashes compared across the row counts (the 64-row
 #   steps against the 80- and 96-row ones: the bodies differ, the bits must not).
 #   env: CONFIGS="base sh ar1 ar2 headg2 all"  OUT=<log directory>  MAXCTX=8192  RUN4=<run4.sh>
@@ -45,6 +47,7 @@ ROWS=("$@")
 [ ${#ROWS[@]} -gt 0 ] || {
   ROWS=(18 32 64)
   [ "${WIDE96:-0}" = 1 ] && ROWS+=(80 96)
+  [ "${WIDE128:-0}" = 1 ] && ROWS+=(80 96 112 128)
 }
 mkdir -p "$OUT"
 fail=0 premise=0
@@ -77,7 +80,7 @@ SWITCH_LINES=("(DSGB10_WIDE_SH)" "(DSGB10_WIDE_AR=" "(DSGB10_HEADG=2)")
 shape() {
   local r=$1 g
   for g in 8 7 6 5 4 3 2 1; do
-    if ((r % g == 0)) && ((r / g <= 16)); then  # at most ops::kMaxSess (16) sessions in a step
+    if ((r % g == 0)) && ((r / g <= 16)); then  # at most 16 sessions in a step (the tool's teacher-forced runs)
       echo "$((r / g)) $g"
       return
     fi

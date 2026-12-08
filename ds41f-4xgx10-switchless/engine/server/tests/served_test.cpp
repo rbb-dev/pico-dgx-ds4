@@ -30,7 +30,7 @@ static const std::vector<std::string> kSwitches = {"--draft-head4", "--draft-mar
 static const std::map<std::string, std::string> kEnvValues = {
     {"DSGB10_COPY", "1"},          {"DSGB10_RING_RSBAL", "1"},  {"DSGB10_PF_TUNE", "hc,small,down"},
     {"DSGB10_BUDGET", "1"},        {"DSGB10_WIDE_S", "3"},      {"DSGB10_DOWN_NCH", "4"},
-    {"DSGB10_DRAFT_MAX", "7"},     {"DSGB10_DRAFT_DYN", "4"},        {"DSGB10_DRAFT1", "4"},      {"DSGB10_WIDE", "96"},
+    {"DSGB10_DRAFT_MAX", "7"},     {"DSGB10_DRAFT_DYN", "4"},        {"DSGB10_DRAFT1", "4"},      {"DSGB10_WIDE", "128"},
     {"DSGB10_WIDE_COST", "15.5,3.33,57,1.1"},                      {"DSGB10_HEAD4_C1", "1"},
     {"DSGB10_CF_ALPHA", "1.0"},    {"DSGB10_BATCH_CF", "1"},    {"DSGB10_BATCH_TRIM", "1"},
     {"DSGB10_BATCH_TRIM_COST", "19,2.9"},                       {"DSGB10_CERT", "1"},
@@ -39,7 +39,7 @@ static const std::map<std::string, std::string> kEnvValues = {
     {"DSGB10_PF_DP", "1"},
     {"DSGB10_NORM_EXACT", "1"},    {"DSGB10_WIDE_EXACT", "95"},   {"DSGB10_WIDE_EXACT_MT", "2"},
     {"DSGB10_WIDE_EXACT_SH", "1"}, {"DSGB10_WIDE_EXACT_RS", "1"}, {"DSK_MOE_DOWN", "1"},
-    {"DSGB10_MOVE_CHECK", "1"},    {"DSK_DOWN16", "1"},
+    {"DSGB10_MOVE_CHECK", "1"},    {"DSK_DOWN16", "1"},          {"DSK_DOWN128", "7"},
 };
 // Exact shared steps: a request's bits are the same alone and beside others (docs/batching.md).
 static const std::map<std::string, std::string> kExactValues = {
@@ -79,9 +79,11 @@ int main() {
     served::env_for(true, [&](const char* n, const char* v) { env.insert({n, v}); });
     for (const auto& [k, v] : kEnvValues) check(env.count(k) && env.at(k) == v, "serve default " + k + "=" + v);
     check(env.size() == kEnvValues.size(), "no variable outside the list is defaulted");
-    check(kEnvValues.size() == 32 && env.size() == 32 && env.count("DSGB10_REUSE_EXACT") && env.at("DSGB10_REUSE_EXACT") == "1",
-          "32 served variables, exact re-sends among them");
+    check(kEnvValues.size() == 33 && env.size() == 33 && env.count("DSGB10_REUSE_EXACT") && env.at("DSGB10_REUSE_EXACT") == "1",
+          "33 served variables, exact re-sends among them");
     check(env.count("DSK_DOWN16") && env.at("DSK_DOWN16") == "1", "the 9..16-row down kernel with one warp a tile is served");
+    check(env.at("DSGB10_WIDE") == "128" && env.count("DSK_DOWN128") && env.at("DSK_DOWN128") == "7",
+          "steps of up to 128 rows are served, with the down kernel's 7-warp form past 96 rows");
     check(env.count("DSGB10_MOVE_CHECK") && env.at("DSGB10_MOVE_CHECK") == "1",
           "the store's move check is served: a moved pair that differs stops the rank");
     for (const auto& [k, v] : kExactValues) check(env.count(k) && env.at(k) == v, "exact shared steps served: " + k + "=" + v);
