@@ -535,6 +535,10 @@ struct Session {
   bool file_ok = false;
   uint64_t used = 0;           // LRU clock
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
+  // CED: the encoder's snapshot 128 positions before its last prompt's end, when that prompt's length is even (-1: none). A request
+  // that sends the prompt again restarts at most at its length - 1, an odd position, which no window snapshot gives (one keeps no
+  // carry); the decoder's rings hold only the replay's 128 positions, so this one is the latest it can restart from.
+  int pe_enc = -1;
   int fork_snap = winsnaps::kNone;  // its fork point (win_snaps.h), whether or not the store still holds the snapshot; not kept over a restart
   int lo = 0, clo = 0, w = 0;  // the live state's exact ranges (the comment at the top)
   int end_lo = 0, end_clo = 0, end_w = 0;  // the end snapshot's
@@ -1238,7 +1242,7 @@ class Server {
   void thin(Session& s) {
     if (!o_.snap_thin) return;
     const int E = (int)s.hist.size();
-    auto gone = [&](int sn) { return sn != s.pe_snap && !winsnaps::wanted(sn, E, o_.snap_every, s.fork_snap); };
+    auto gone = [&](int sn) { return sn != s.pe_snap && sn != s.pe_enc && !winsnaps::wanted(sn, E, o_.snap_every, s.fork_snap); };
     std::vector<StateOp> v;
     for (const int sn : m_.state_info(s.h).snaps)
       if (gone(sn)) v.push_back({kStDropSnap, s.h, sn, 0});
@@ -1711,6 +1715,7 @@ class Server {
         state({{kStDropSnap, own->h, pos, 0}});
         own->enc_snaps.erase(std::remove(own->enc_snaps.begin(), own->enc_snaps.end(), pos), own->enc_snaps.end());
         if (own->pe_snap == pos) own->pe_snap = -1;
+        if (own->pe_enc == pos) own->pe_enc = -1;
         ++dropped;
       }
       if (dropped)
@@ -2448,6 +2453,7 @@ class Server {
     S->hist.assign(prompt.begin(), prompt.begin() + q);
     S->img = f.rq.spans;  // the request's images: those below q are the base's too (lcp_img), the rest are written by this prefill
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
+    if (S->pe_enc > q) S->pe_enc = -1;
     S->fork_snap = src && src != S ? winsnaps::fork_point(parted, o_.snap_every) : winsnaps::fork_after(S->fork_snap, parted);
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
@@ -2711,6 +2717,41 @@ class Server {
     return true;
   }
 
+  // CED: the encoder's snapshot at e = n - 128 for a first run's prompt of even length n (Session::pe_enc). Sent again, the prompt
+  // has n - 1 positions in common with the history: an odd restart point needs the ratio-2 carry, which a window snapshot does not
+  // keep, and n - 2 needs the decoder's ring at n - 129, which the replay never wrote. From e the request runs a CED turn of 128
+  // positions (the encoder from e, the decoder replayed over [n - 128, n)), the same turn the cold prompt ends with. Taken from the
+  // working ring, which still holds [e - 128, e) of the encoder's layers when nothing below e - 128 is missing (lo) or overwritten
+  // (w); it holds no valid decoder rows, so it is an encoder snapshot (Session::enc_snaps). One at e that the session holds already
+  // (a multiple of snap_every the prefill took) is only kept. The previous prompt's one goes in the same command, as pe_snap's does,
+  // unless the session keeps it for another reason (its fork point, a multiple of snap_every).
+  void pe_enc_snap(const Flight& f, Session* S, int s, int n) {
+    constexpr int kRows = 128;  // positions a window snapshot holds; the working ring holds twice as many
+    const int e = n - kReplay;
+    const bool want = o_.ced && n % 2 == 0 && e >= kRows && e - kRows >= std::max(S->lo, S->w - 2 * kRows);
+    const int old = S->pe_enc;
+    S->pe_enc = -1;
+    if (old < 0 && !want) return;
+    const std::vector<int> held = m_.state_info(S->h).snaps;
+    auto has = [&](int x) { return std::find(held.begin(), held.end(), x) != held.end(); };
+    Cmd c{};
+    c.op = kCmdState;
+    c.slot = s;
+    if (old >= 0 && !(want && old == e) && old != S->pe_snap && old != S->fork_snap && old % o_.snap_every != 0 && has(old)) {
+      c.ops[c.n_ops++] = {kStDropSnap, S->h, old, 0};
+      S->enc_snaps.erase(std::remove(S->enc_snaps.begin(), S->enc_snaps.end(), old), S->enc_snaps.end());
+    }
+    if (want) {
+      if (!has(e)) {
+        c.ops[c.n_ops++] = {kStSnap, S->h, e, 0};
+        room_for_bookmarks(1, {}, f.rq.h.session_id, bk(f.rq.h, f.fac));
+        if (std::find(S->enc_snaps.begin(), S->enc_snaps.end(), e) == S->enc_snaps.end()) S->enc_snaps.push_back(e);
+      }
+      S->pe_enc = e;
+    }
+    if (c.n_ops) issue(c);
+  }
+
   // The prompt's end: images cleared, the first token sent, the prompt-end snapshot. True when the request goes on
   // decoding; false when the token (or a cancel) ended it.
   bool pf_end(Reader& r) {
@@ -2765,6 +2806,7 @@ class Server {
       room_for_bookmarks(1, {}, h.session_id, bk(h, f.fac));
       issue(c);
     }
+    if (!resume) pe_enc_snap(f, S, s, n);
     if (stop_id(f, tok0)) return ended(f, fe::kStop);
     if ((int)f.out.size() >= (int)h.max_new_tokens) return ended(f, fe::kLength);
     return true;

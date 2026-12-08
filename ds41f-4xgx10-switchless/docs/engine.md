@@ -507,7 +507,9 @@ lives in the store
 ([state.cu](../engine/model/state.cu)): its compressed caches in pages of 4096 positions (3.6 MB),
 window snapshots (each layer's ring slots of positions [s − 128, s), with the drafter's windows:
 2.9 MB) at the end of its last prompt and every `--snap-every` = 1024 positions, thinned further back
-(below), and an end snapshot (every layer's whole ring and the carries, with the drafter's windows:
+(below); with CED, a prompt of even length n also leaves the encoder's snapshot at n − 128, so the same
+prompt sent again restarts there (a window snapshot keeps no carry, so its restart point is even, and the
+n − 1 positions such a request shares are odd: from the one at n it could not restart at all); and an end snapshot (every layer's whole ring and the carries, with the drafter's windows:
 6.1 MB). A 57k-token session holds ~110 MiB (~210 MiB with every snapshot).
 
 **The store's memory** is one pool reserved at startup (step 6 of [Process model](#process-model):
