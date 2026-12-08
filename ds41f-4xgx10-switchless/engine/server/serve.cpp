@@ -800,7 +800,7 @@ class Server {
       else end_queued(L, fe::kCancelled);
       pfq_.pop_front();
     }
-    push_ = nullptr;
+    push_ = nullptr, brief_ = nullptr;
     for (std::deque<Request>* d : {&ready_, &held_, &wait_}) {
       for (const Request& rq : *d) done(rq, fe::kCancelled, 0, 0, now_s(), 0), Io::forget(rq);
       d->clear();
@@ -1823,15 +1823,20 @@ class Server {
     flying_.insert(h.session_id);
     JoinAsk ja;
     const int rows = il_.on ? rows_to_compute(f, false, &ja) : 0;
-    if (il_.on && (ja.deferred || !il::read_whole(il_, rows, img_ms(f, rows), run_edge_ms(f)))) {
+    if (il_.on && (ja.deferred || !whole_now(f, rows))) {
       auto L = std::make_unique<Long>();  // a long prompt: read in pieces, between the decoders' windows
+      L->brief = il::brief_reader(il_, rows, f.img.rows > 0);
       L->f = std::move(f);
       L->rows = rows;
       L->ja = ja;
       L->joining = ja.deferred;
-      pfq_.push_back(std::move(L));
+      enqueue_long(std::move(L));
       return;
     }
+    begin_whole(std::move(f));
+  }
+  // A request read whole now (go()), then decoding; one that waits for the pool goes back to the front of wait_
+  void begin_whole(Flight&& f) {
     const Begin b = go(f, false);
     if (b == Begin::Began) {  // it decodes in the next run, first; with the turn rule behind the requests that have gone longer without a token
       f.t_paused = now_s();
@@ -1884,9 +1889,8 @@ class Server {
     return turns::decoders_step_ms(std::min<size_t>(rot_.size(), model::ops::kMaxSess), last_step_ms_, last_step_n_);
   }
 
-  // The device time of an image request's read while sessions decode (0: not an image request, or nobody decodes)
   // What read_whole adds to an image request's read: for a request with pixels the run's edge (measured: il::Edge), else one step
-  double run_edge_ms(const Flight& f) const { return f.rq.pix.empty() ? step_ms() : edge_.value(step_ms()); }
+  double run_edge_ms(const Flight& f) const { return il::read_edge_ms(!f.rq.pix.empty(), step_ms(), edge_.value(step_ms())); }
   // The decoders' silence across the units of requests read in pieces beside them (il::Edge): the last TOKENS before a unit and the first
   // after it. `tok_at_` is the time of the last token sent; `pend_` the unit whose silence is open.
   il::Edge edge_;
@@ -1924,30 +1928,108 @@ class Server {
   }
   // one line a request that was read in pieces beside decoders (at its end)
   void unit_line(uint64_t req) {
+    const bool brief = brief_reqs_.erase(req) > 0;
     const auto it = unit_stats_.find(req);
     if (it == unit_stats_.end()) return;
     const UnitStat& u = it->second;
     if (g_log_detail && u.n[0] + u.n[1] > 0)
-      std::printf("serve: req %llu read in pieces beside decoders: %d encode units (longest %.1f ms, longest silence across one %.1f ms), %d row pieces "
-                  "(longest %.1f ms, longest silence across one %.1f ms), the run edge %.1f ms mean (now %.1f ms)\n", (unsigned long long)req, u.n[0],
+      std::printf("serve: req %llu read in pieces beside decoders%s: %d encode units (longest %.1f ms, longest silence across one %.1f ms), %d row pieces "
+                  "(longest %.1f ms, longest silence across one %.1f ms), the run edge %.1f ms mean (now %.1f ms)\n", (unsigned long long)req,
+                  brief ? ", a brief reader (the run's edge between its pieces)" : "", u.n[0],
                   u.longest_ms[0], u.silence_ms[0], u.n[1], u.longest_ms[1], u.silence_ms[1], u.edge_n ? u.edge_sum / u.edge_n : 0.0,
                   edge_.value(step_ms()));
     unit_stats_.erase(it);
   }
-  // plus the encode of the images its rows need (a pixel request: the unwritten ones whose spans end after the restart position)
-  double img_ms(const Flight& f, int rows, bool resume = false) const {
-    if (f.img.rows <= 0 || rot_.empty()) return 0.0;
+  // The device time of a request's whole read while sessions decode (0: nobody decodes), text or image (il::whole_read_ms, the gap rule):
+  // its rows, plus the encode of the images its rows need (a pixel request: the unwritten ones whose spans end after the restart position)
+  double whole_ms(const Flight& f, int rows, bool resume = false) const {
+    if (rot_.empty()) return 0.0;
     double enc = 0;
-    if (!f.rq.pix.empty()) {
+    if (f.img.rows > 0 && !f.rq.pix.empty()) {
       const int q = (int)(f.rq.prompt.size() + (resume ? f.out.size() : 0)) - rows;
       enc = vitsched::encode_ms(vit_imgs(f), q, enc_cost_);
     }
-    return il::img_read_ms(il_cost_, rows, enc);
+    return il::whole_read_ms(il_cost_, rows, true, f.img.rows > 0, enc);
+  }
+
+  // Whether a request is read whole now (il::read_whole_now): the gap rule, a burst (prompts arriving together are read
+  // whole as before), or a text prompt beside decoders whose rows fit one brief piece
+  bool whole_now(const Flight& f, int rows, bool resume = false) {
+    const bool b = il::burst_for(resume, (int)ready_.size() + (io_.submit_waiting() ? 1 : 0), briefs_unbegun(), false);
+    return il::read_whole_now(il_, il_cost_, rows, f.img.rows > 0, whole_ms(f, rows, resume), run_edge_ms(f), step_ms(), b);
+  }
+  int briefs_unbegun() const {
+    int n = 0;
+    for (const auto& x : pfq_) n += il::counts_in_burst(x->brief, x->begun, x->joining, x->resume, x->start_waited);
+    return n;
+  }
+  // A burst (il::burst): a brief reader that waits unbegun is read whole now, as an arrival read whole is (a resume's, a joining one or
+  // one stuck waiting for the pool stays queued). At most one a pass, not during a join, not while the decoders are owed time
+  // (il::brief_whole_pass); its rows are counted again first (its conversation may have let go of what it gave back when it was
+  // queued) and it is read whole only if those rows still allow it; the read is owed to the decoders as an admission's is.
+  void briefs_whole() {
+    if (!il::burst((int)ready_.size() + (io_.submit_waiting() ? 1 : 0), briefs_unbegun(), true)) return;
+    int read = 0;
+    for (size_t i = 0; i < pfq_.size();) {
+      Long& q = *pfq_[i];
+      if (!il::counts_in_burst(q.brief, q.begun, q.joining, q.resume, q.start_waited) || &q == push_ || &q == brief_) {
+        ++i;
+        continue;
+      }
+      if (!il::brief_whole_pass(join_active(), !rot_.empty(), owed_ms_, read)) return;
+      const bool decoders = !rot_.empty();
+      const double t0 = now_s();  // from the re-count on: it can read a conversation back (unspill), time the decoders wait
+#ifndef PICO_BURST_UNGUARDED
+      JoinAsk ja;
+      const int rows = rows_to_compute(q.f, false, &ja);
+      q.rows = rows;
+      if (ja.deferred || !whole_now(q.f, rows)) {  // no longer one a burst may read whole: it stays a reader in pieces, as start() queues one
+        const bool was_brief = q.brief;
+        if (!q.join_settled) q.ja = ja, q.joining = ja.deferred;
+        q.brief = il::brief_reader(il_, rows, q.f.img.rows > 0);
+        if (decoders) owed_ms_ += il::window_ms(il_, 1e3 * (now_s() - t0)), owed_upto_ = now_s();  // what the re-count took
+        if (was_brief && !q.brief) {  // no longer brief: back to its place as a long prompt (queue_at), never ahead of older ones
+          std::unique_ptr<Long> L = std::move(pfq_[i]);
+          pfq_.erase(pfq_.begin() + (std::ptrdiff_t)i);
+          enqueue_long(std::move(L));
+          continue;  // pfq_[i] is the next one now (a long prompt is placed after every brief reader: never at or before i)
+        }
+        ++i;
+        continue;
+      }
+#endif
+      Flight f = std::move(q.f);
+      pfq_.erase(pfq_.begin() + (std::ptrdiff_t)i);
+      f.t_start = now_s();  // its prefill starts here: its wait in the queue is queue time, as a reader's begin counts it
+      {
+        FacBusy busy_fac(fac_busy_);  // its window stays open while it is set up (it is in no queue now), as start() keeps it
+        busy_fac.add(f.fac);
+        begin_whole(std::move(f));
+      }
+      if (decoders) owed_ms_ += il::window_ms(il_, 1e3 * (now_s() - t0)), owed_upto_ = now_s();  // the decoders' window for this whole read
+      ++read;
+    }
   }
 
   // One pass of the scheduler while long prompts exist (il::next): admit one request, begin the front long prompt,
   // read a piece of it, or give the decoders their window
   void il_pass() {
+    briefs_whole();  // a burst: the brief readers waiting unbegun are read whole (the burst rule)
+    if (pfq_.empty()) return;
+    if (!pfq_.front()->begun && !pfq_.front()->joining) {  // nobody reads: the first queued prompt that can begin is the front (the gap rule, il::first_that_begins)
+      std::vector<bool> fits;
+      for (size_t i = 0; i < pfq_.size() && i < 8; ++i) {
+        const Long& q = *pfq_[i];
+        fits.push_back(!q.begun && !q.joining &&
+                       il::begin_fits(pick_slot({}, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()));
+      }
+      const int k = il::first_that_begins(fits);
+      if (k > 0) {
+        std::unique_ptr<Long> x = std::move(pfq_[k]);
+        pfq_.erase(pfq_.begin() + k);
+        pfq_.push_front(std::move(x));
+      }
+    }
     Long& L = *pfq_.front();
     const il::Settings& st = il_;
     il::State s;
@@ -1958,12 +2040,17 @@ class Server {
     const bool picked = !L.begun && pick_slot({}, need_long(L), L.f.rq.h.session_id, bkf(L.f), ask_of(L.f.rq)) >= 0;
     s.reader_fits = !L.begun && il::begin_fits(picked, L.jw, now_s());
     pf_waits_ = splitpace::pf_start_waits(!L.begun && !L.joining, picked, L.start_waited);  // the front waits for the pool (read by the idle imager, the age and the rides)
-    Long* cand = nullptr;  // the second reader's candidate: the first queued one of at most push_rows rows that fits
-    if (L.begun && !push_ && st.push_rows > 0)
+    Long* cand = nullptr;  // the second reader's candidate: the first queued one of at most push_rows rows that fits; with a second reader
+                           // that is not brief reading, a brief one as the third (the gap rule, il::third_reader)
+    const bool third = push_ && il::third_reader(push_->brief, brief_ != nullptr);
+    std::set<uint64_t> beside{L.f.rq.h.session_id};
+    if (third) beside.insert(push_->f.rq.h.session_id);
+    if (L.begun && (!push_ || third) && st.push_rows > 0)
       for (size_t i = 1; i < pfq_.size() && !cand; ++i) {
         Long& q = *pfq_[i];
-        if (!q.begun && q.rows <= st.push_rows && il::may_begin_beside(L.f.img.rows > 0, q.f.img.rows > 0, q.joining) &&
-            il::begin_fits(pick_slot({L.f.rq.h.session_id}, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()))
+        if (!q.begun && q.rows <= st.push_rows && (!third || q.brief) && il::may_begin_beside(L.f.img.rows > 0, q.f.img.rows > 0, q.joining) &&
+            (!third || il::may_begin_beside(push_->f.img.rows > 0, q.f.img.rows > 0, q.joining)) &&
+            il::begin_fits(pick_slot(beside, need_long(q), q.f.rq.h.session_id, bkf(q.f), ask_of(q.f.rq)) >= 0, q.jw, now_s()))
           cand = &q;
       }
     s.push_fits = cand != nullptr;
@@ -2000,9 +2087,9 @@ class Server {
         Long& X = L.begun ? *cand : L;  // the second reader or the front one
         if (!X.resume) X.f.t_start = t0;  // a first run's prefill starts here: its wait in the queue is queue time (DONE queue_us)
         // a prompt that waits stays queued, never dropped: it has no DONE yet, and it is asked again after its retry time
-        if (L.begun) {  // the second reader, beside the front one (whose slot it may not take)
-          const Begin b = pf_begin(cand->f, cand->resume, {L.f.rq.h.session_id}, cand->r);
-          if (b == Begin::Began) cand->begun = true, cand->start_waited = false, push_ = cand;
+        if (L.begun) {  // the second reader, beside the front one (whose slot it may not take); or a brief third beside both
+          const Begin b = pf_begin(cand->f, cand->resume, beside, cand->r);
+          if (b == Begin::Began) cand->begun = true, cand->start_waited = false, (third ? brief_ : push_) = cand;
           else if (b == Begin::Ended) drop_long(cand);
           else cand->jw.stuck(t0), cand->start_waited = true;
         } else {
@@ -2012,7 +2099,7 @@ class Server {
           else L.jw.stuck(t0), L.start_waited = true, pf_waits_ = true;
         }
         // the decoders have waited since their last run (the arrival, its admission, this setup): owed before a piece
-        if (s.decoders) owed_ms_ += il::window_ms(st, 1e3 * (now_s() - std::max(dec_end_, t0 - 1.0)));
+        if (s.decoders) owed_ms_ += il::window_ms(st, 1e3 * (now_s() - std::max({dec_end_, t0 - 1.0, owed_upto_})));
         break;
       }
       case il::Next::Piece: {
@@ -2024,7 +2111,7 @@ class Server {
           const int r = join_unit(L.ja, L.f.rq.h.req_id, L.f.rq.h.session_id, bkf(L.f));
           if (r == 0) L.joining = false, L.jw.live = false;  // every list below `upto` is whole: it begins as any queued prompt does, next pass
           else if (r == 3) {  // not units: the prompt begins as any queued one; its begin joins what is still slots and reads the rest in commands of at most J
-            L.joining = false, L.jw.live = false, L.ja.deferred = false;
+            L.joining = false, L.jw.live = false, L.ja.deferred = false, L.join_settled = true;
             std::printf("serve: req %llu: the return of session %016llx is read at its begin: %d lists on the SSD, the pool gives %lld without a running request's line\n",
                         (unsigned long long)L.f.rq.h.req_id, (unsigned long long)L.f.rq.h.session_id, lists_disk(L.ja.h, L.ja.upto),
                         (long long)return_room(L.f.rq.h.session_id, bkf(L.f)));
@@ -2035,19 +2122,21 @@ class Server {
           if (s.decoders && r != 2) owed_ms_ += il::window_ms(st, 1e3 * (now_s() - t0));
           break;
         }
-        Long& P = push_ ? *push_ : L;  // the second reader reads first
+        Long& P = brief_ ? *brief_ : push_ ? *push_ : L;  // a brief third reader first, then the second reader
         Reader& r = P.r;
         const bool dec = !rot_.empty();
         il::Settings sr = st;  // the pieces are bounded by this request's capacity, not the standing one
         sr.prefill_rows = r.cap;
-        const int R = il::adjust_piece(il::piece_rows(sr, il_cost_, step_ms(), dec), r.pos, r.n, r.ced, r.cap);
-        const int next = il::piece_rows(sr, il_cost_, step_ms(), dec);
+        const double sz = il::sizing_step_ms(P.brief, step_ms(), edge_.value(step_ms()));  // a brief reader: sized with the run's edge (the gap rule)
+        const int R = il::adjust_piece(il::piece_rows(sr, il_cost_, sz, dec), r.pos, r.n, r.ced, r.cap);
+        const int next = il::piece_rows(sr, il_cost_, sz, dec);
         const int before = r.pos;
         const bool ok = pf_piece(r, R, next);
         const double ms = 1e3 * (now_s() - t0);
         if (ok && r.pos > before) il_cost_.k = 0.8 * il_cost_.k + 0.2 * ms / (il_cost_.fixed_ms + il_cost_.per_row_ms * R);  // an encode unit moves no rows
         if (ok && r.pos > before) note_unit(P.f.rq.h.req_id, 1, ms);  // every request read in pieces: the line's second half (a text prompt is the control)
-        if (dec) owed_ms_ += il::window_ms(st, ms);
+        if (ok && P.brief) brief_reqs_.insert(P.f.rq.h.req_id);  // its line says so
+        if (dec) owed_ms_ += il::reader_window_ms(st, ms, P.brief, edge_.value(step_ms()), step_ms());  // a brief reader's decoders: the run's edge, or the share when shorter (the gap rule)
         if (!ok || r.pos >= r.n) {
           if (pf_end(r)) {  // it decodes from here, first in the next run
             P.f.t_paused = now_s();
@@ -3396,15 +3485,16 @@ class Server {
       // a resume with more rows to read than a prompt read whole: read in pieces like a long prompt, between windows
       JoinAsk ja;
       const int rows = !live && il_.on ? rows_to_compute(f, true, &ja) : 0;
-      if (!live && il_.on && (ja.deferred || !il::read_whole(il_, rows, img_ms(f, rows, true), run_edge_ms(f)))) {
+      if (!live && il_.on && (ja.deferred || !whole_now(f, rows, true))) {
         std::printf("serve: req %llu resumes in pieces: %d rows to read again\n", (unsigned long long)f.rq.h.req_id, rows);
         auto L = std::make_unique<Long>();
+        L->brief = il::brief_reader(il_, rows, f.img.rows > 0);
         L->f = std::move(f);
         L->resume = true;
         L->rows = rows;
         L->ja = ja;
         L->joining = ja.deferred;
-        pfq_.push_back(std::move(L));
+        enqueue_long(std::move(L));
         continue;
       }
       if (!live) {
@@ -5193,9 +5283,11 @@ class Server {
     bool begun = false;
     bool resume = false;  // a flight that lost its slot, re-reading its prompt and the tokens it sent
     int rows = 0;         // rows to compute when it was queued (the second reader: at most push_rows)
+    bool brief = false;   // the gap rule: a text prompt of at most whole_rows rows, read in pieces only because sessions decode (il::brief_reader)
     JoinAsk ja;           // the return of its conversation (or base) that its first units are
     bool joining = false; // the join commands are not all done: the prompt is not begun until they are
     il::JoinWait jw;      // a unit that found no number waits (the request holds nothing up meanwhile)
+    bool join_settled = false;  // join_unit said its return is read at its begin (3): a burst's re-count never makes it joining again
     bool start_waited = false;  // its begin answered Waits (a prompt waiting at its start waits for the pool as a request in wait_ does)
   };
   // The positions a queued long prompt needs a slot for: a first run's prompt and horizon, a resume's from where it is
@@ -5204,6 +5296,13 @@ class Server {
   il::JoinWait start_wait_;   // a request that waited at its start is asked again after its retry time
   Long* push_ = nullptr;  // the second reader, a short long prompt read beside the front one, and first
 
+  // A new long prompt into the queue: a brief reader before the first long prompt that has not begun (il::queue_at, the gap rule), else last
+  void enqueue_long(std::unique_ptr<Long> L) {
+    std::vector<il::Queued> q;
+    for (const auto& x : pfq_) q.push_back({x->begun || x->joining, x->brief});
+    pfq_.insert(pfq_.begin() + (std::ptrdiff_t)il::queue_at(q, L->brief), std::move(L));
+  }
+  std::set<uint64_t> brief_reqs_;  // requests read as brief readers, for their "read in pieces" line (erased with it)
   // A long prompt out of the queue (ended, or read and decoding); the second reader that is now the front is the front
   void drop_long(Long* x) {
     for (auto it = pfq_.begin(); it != pfq_.end(); ++it)
@@ -5212,7 +5311,10 @@ class Server {
         break;
       }
     if (push_ == x || (push_ && !pfq_.empty() && pfq_.front().get() == push_)) push_ = nullptr;
+    if (brief_ == x || (brief_ && !pfq_.empty() && pfq_.front().get() == brief_)) brief_ = nullptr;
+    if (!push_ && brief_) push_ = brief_, brief_ = nullptr;  // the third reader is now the second
   }
+  Long* brief_ = nullptr;  // the gap rule: a brief reader begun beside the front and a second reader that is not brief; it reads first
   // A long prompt that ends in the queue, never read: a first run's time was all queue time (DONE queue_us)
   void end_queued(Long& L, uint32_t why) {
     if (!L.resume) L.f.t_start = now_s();
@@ -5226,6 +5328,7 @@ class Server {
   double burst_end_ = 0;       // its end, set at the run's first step
   bool il_admitted_ = false;   // the scheduler's last unit was an admission (il::State::admitted_last)
   double dec_end_ = 0;         // when the last decode run ended: decoders owed for the time since (a long prompt's arrival)
+  double owed_upto_ = 0;       // the decoders' wait is owed to them up to here (briefs_whole's own credits): never counted twice
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot
   std::set<uint64_t> run_ended_;  // sessions of flights that ended inside the run in progress (DONE sent): their slots are free for an arrival's question; cleared when the run's flights are finished

@@ -5,7 +5,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace il {
 
@@ -75,6 +77,173 @@ inline double window_ms(const Settings& st, double unit_ms) {
 // The device time of an image request's read while sessions decode: its rows as pieces cost (the fit's fixed part once)
 // plus encode_ms, the time of the image work ahead of the rows (0 while the rows arrive encoded)
 inline double img_read_ms(const Cost& c, int rows, double encode_ms = 0.0) { return c.piece_ms(rows) + encode_ms; }
+
+// The gap rule: the device time a request's whole read keeps the decoders waiting, the argument read_whole takes (0: nobody decodes, and the
+// rows rule alone decides). A text prompt counts as an image request always did: its rows as one piece cost, plus the time ahead of
+// them (an image's encode). So beside decoders every request is read whole only when that time plus one decode step fits the gap, and
+// --interleave-whole-rows is the rule for a prompt read with nobody decoding (and the bound above which any request is a long prompt).
+// PICO_OLD_RULES: image requests only: a text prompt of up to whole_rows rows was read in one run beside decoders (about 3.1 s at
+// 32,768 rows; MEASURED: a 26,688-row remainder beside four decoders, their longest wait 2.43 s).
+inline double whole_read_ms(const Cost& c, int rows, bool decoders, bool image, double ahead_ms = 0.0) {
+#ifdef PICO_OLD_RULES
+  if (!image) return 0.0;
+#else
+  (void)image;
+#endif
+  return decoders ? img_read_ms(c, rows, ahead_ms) : 0.0;
+}
+
+// The gap rule: what a read adds to the decoders' silence past its own time, for read_whole: the run's edge (Edge, measured: the unit plus
+// about 2.5 steps) for every request. PICO_OLD_RULES: the edge for a request with pixels, one step for any other, so a text prompt
+// at the line was read whole with a silence past the gap (5,010 rows beside four decoders: 537 ms + 2.5 steps, about 694 ms).
+inline double read_edge_ms(bool pixels, double step_ms, double edge_ms) {
+#ifdef PICO_OLD_RULES
+  return pixels ? edge_ms : step_ms;
+#else
+  (void)pixels, (void)step_ms;
+  return edge_ms;
+#endif
+}
+
+// The gap rule: a brief reader is a text prompt the rows rule alone would read whole (at most whole_rows rows to compute) that is read in pieces
+// because sessions decode beside it. Its pieces are sized as its whole read was judged, with the run's edge in place of one step
+// (sizing_step_ms), so whatever is not read whole is at least two pieces and each piece's silence fits the gap; a long prompt's pieces
+// keep one step (unchanged). After each piece its decoders get the run's edge, the least window that gives every one of them tokens
+// (a run of one step can give a session none: Edge), or the share's window when that is shorter (from about eight decoders up the
+// edge is the longer), never under one step: nobody waits longer than the gap, and the prompt's first token comes as soon as that
+// allows. A long prompt, and any image request, keeps the share. PICO_OLD_RULES: no brief readers (such a prompt was read whole).
+inline bool brief_reader(const Settings& st, int rows, bool image) {
+#ifdef PICO_OLD_RULES
+  (void)st, (void)rows, (void)image;
+  return false;
+#else
+  return !image && rows <= st.whole_rows;
+#endif
+}
+inline double sizing_step_ms(bool brief, double step_ms, double edge_ms) { return brief ? std::max(step_ms, edge_ms) : step_ms; }
+inline double reader_window_ms(const Settings& st, double unit_ms, bool brief, double edge_ms, double step_ms) {
+  if (!brief) return window_ms(st, unit_ms);
+  return std::max(step_ms, std::min(edge_ms, window_ms(st, unit_ms)));
+}
+
+// The gap rule: a text prompt beside decoders whose rows fit one brief piece is read whole. A piece is never under kAlign rows, so
+// cutting such a prompt could not shorten the decoders' wait, only add a queue place and a window; with a long edge (sixteen decoders,
+// or steps of 210 ms and more at long contexts) the gap rule alone would cut even a 50-row turn. PICO_OLD_RULES: no such rule (and no
+// brief readers).
+inline bool one_piece(const Settings& st, const Cost& c, int rows, bool image, double step_ms, double edge_ms) {
+#ifdef PICO_OLD_RULES
+  (void)st, (void)c, (void)rows, (void)image, (void)step_ms, (void)edge_ms;
+  return false;
+#else
+  return st.on && !image && rows <= std::min(st.whole_rows, piece_rows(st, c, sizing_step_ms(true, step_ms, edge_ms), true));
+#endif
+}
+
+// The burst rule: a burst is not cut. Prompts arriving together are read whole by the rows rule (each one's whole read is a silence
+// for the decoders, up to about 3 s at whole_rows), so they join the batch together and the wide steps form: cut into brief readers,
+// 32 texts arriving at once never passed 39 rows a step (128 read whole; measured). Only a lone prompt beside decoders that
+// stream is cut. `arrivals`: requests waiting to be admitted (besides the one being judged); `briefs`: brief readers queued, not
+// begun. For an arrival a burst is any other arrival or a brief reader already waiting; for the queued brief readers themselves (read
+// whole when a burst comes: `queued`), any arrival or two of them. PICO_NO_BURST (the RED of this rule: the gap rule alone): never.
+inline bool burst(int arrivals, int briefs, bool queued) {
+#if defined(PICO_NO_BURST) || defined(PICO_OLD_RULES)
+  (void)arrivals, (void)briefs, (void)queued;
+  return false;
+#else
+  return arrivals > 0 || briefs >= (queued ? 2 : 1);
+#endif
+}
+// The burst rule's guards on the queued side (briefs_whole). PICO_BURST_UNGUARDED (their RED): the rule without them.
+// burst_for: a resume is already in the batch, so a burst never makes it read whole (the rule is for arrivals joining together).
+inline bool burst_for(bool resume, int arrivals, int briefs, bool queued) {
+#ifdef PICO_BURST_UNGUARDED
+  (void)resume;
+  return burst(arrivals, briefs, queued);
+#else
+  return !resume && burst(arrivals, briefs, queued);
+#endif
+}
+// counts_in_burst: a queued brief reader that counts toward a burst and may be read whole by one: an arrival's, not begun, not
+// joining, not a resume, and not one stuck waiting for the pool (that one would keep every lone arrival whole for as long as the pool
+// stays short).
+inline bool counts_in_burst(bool brief, bool begun, bool joining, bool resume, bool start_waited) {
+#ifdef PICO_BURST_UNGUARDED
+  (void)resume, (void)start_waited;
+  return brief && !begun && !joining;
+#else
+  return brief && !begun && !joining && !resume && !start_waited;
+#endif
+}
+// brief_whole_pass: whether this pass may read a queued brief reader whole: never while a join changes the store (nothing is admitted
+// meanwhile), never while the decoders are owed time (an admission waits for it too: next()), and one a pass, so the decoders get
+// their window between two whole reads.
+inline bool brief_whole_pass(bool join_active, bool decoders, double owed_ms, int read_this_pass) {
+#ifdef PICO_BURST_UNGUARDED
+  (void)join_active, (void)decoders, (void)owed_ms, (void)read_this_pass;
+  return true;
+#else
+  return !join_active && !(decoders && owed_ms > 0) && read_this_pass == 0;
+#endif
+}
+// Defined below with the gap rule's own comment; declared here for read_whole_now.
+inline bool read_whole(const Settings& st, int rows_to_compute, double img_ms, double step_ms);
+
+// Whether a request is read whole now: the gap rule (read_whole), a burst (the rows rule, text only), or a text prompt that fits one
+// brief piece (one_piece). `read_ms` 0: nobody decodes.
+inline bool read_whole_now(const Settings& st, const Cost& c, int rows, bool image, double read_ms, double edge_ms, double step_ms,
+                           bool in_burst) {
+  if (read_whole(st, rows, read_ms, edge_ms)) return true;
+#if !defined(PICO_NO_BURST) && !defined(PICO_OLD_RULES)
+  if (in_burst && !image && st.on && rows <= st.whole_rows) return true;
+#else
+  (void)in_burst;
+#endif
+  return read_ms > 0.0 && one_piece(st, c, rows, image, step_ms, edge_ms);
+}
+
+// The gap rule: which queued long prompt begins when none is reading: the first that can (`fits[i]`: not begun, a line, memory
+// and its retry time now), so a brief reader at the front that finds no line does not hold back a long prompt behind it that can begin
+// (a fork that takes its base's line). -1: none. PICO_OLD_RULES: the front only.
+inline int first_that_begins(const std::vector<bool>& fits) {
+#ifdef PICO_OLD_RULES
+  return !fits.empty() && fits[0] ? 0 : -1;
+#else
+  for (size_t i = 0; i < fits.size(); ++i)
+    if (fits[i]) return (int)i;
+  return -1;
+#endif
+}
+
+// The gap rule: whether a brief reader may begin as a third reader, beside the front and a second reader that is reading: only when
+// that second reader is not brief itself (one brief reader at a time) and no third is reading. It reads first, so a 6K prompt never
+// waits for a second reader of up to push_rows (131,072 rows, about 20 s with the share's windows). PICO_OLD_RULES: never.
+inline bool third_reader(bool second_brief, bool third_reading) {
+#ifdef PICO_OLD_RULES
+  (void)second_brief, (void)third_reading;
+  return false;
+#else
+  return !second_brief && !third_reading;
+#endif
+}
+
+// The gap rule: where a new long prompt joins the queue of long prompts. A brief reader goes before the first one that has not begun (and is
+// not joining) and is not brief: it never waits behind a long prompt that waits for its slot or the pool (a 1M prompt held by the
+// decoders' memory for minutes, with every user's 6K prompt behind it), only behind readers already reading and earlier brief ones.
+// A long prompt goes to the end. PICO_OLD_RULES: the end for every one.
+struct Queued {
+  bool begun = false;  // begun or joining: reading
+  bool brief = false;
+};
+inline size_t queue_at(const std::vector<Queued>& q, bool brief) {
+#ifndef PICO_OLD_RULES
+  if (brief)
+    for (size_t i = 0; i < q.size(); ++i)
+      if (!q[i].begun && !q[i].brief) return i;
+#else
+  (void)brief;
+#endif
+  return q.size();
+}
 
 // A prompt is prefilled whole when interleave is off or its rows to compute (n - q, after the restart point)
 // are at most whole_rows; else it is a long prompt, read in pieces. An image request (img_ms > 0: the device time of its

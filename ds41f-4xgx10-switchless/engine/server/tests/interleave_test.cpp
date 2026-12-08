@@ -31,27 +31,35 @@ struct Timeline {
   double silence_ms = 0;
   int units = 0;  // runs of the request: 1 = read whole
   bool whole = false;
+  double end_ms = 0;  // the read's end (its first token), from its arrival
 };
-static Timeline timeline(const il::Settings& st, const il::Cost& c, double step_ms, int rows, bool image, bool decoders = true) {
+// share_windows: every piece followed by the share's window, as a long prompt's (the gap rule's comparison for a brief reader)
+static Timeline timeline(const il::Settings& st, const il::Cost& c, double step_ms, int rows, bool image, bool decoders = true,
+                         bool share_windows = false) {
   Timeline t;
   double now = 0, last_step = 0;
   auto steps_until = [&](double until) {  // decode steps that start before until: the first ends one step after the window opens
     for (double at = now + step_ms; at - step_ms < until - 1e-9; at += step_ms)
       t.silence_ms = std::max(t.silence_ms, at - last_step), last_step = at, now = at;
   };
-  t.whole = il::read_whole(st, rows, image && decoders ? il::img_read_ms(c, rows) : 0.0, decoders ? step_ms : 0.0);
+  const double edge = il::Edge{}.value(step_ms);  // the run's edge before any unit is measured (2.5 steps)
+  // an image's line here is one step, as the image cases below were written; a text prompt's the edge (the gap rule, il::read_edge_ms)
+  t.whole = il::read_whole(st, rows, il::whole_read_ms(c, rows, decoders, image),
+                           decoders ? (image ? step_ms : il::read_edge_ms(false, step_ms, edge)) : 0.0);
+  const bool brief = !share_windows && il::brief_reader(st, rows, image);
   if (t.whole) {
     now = c.piece_ms(rows), t.units = 1;
   } else {
     for (int pos = 0; pos < rows;) {
-      const int R = il::adjust_piece(il::piece_rows(st, c, step_ms, decoders), pos, rows, false, st.prefill_rows);
+      const int R = il::adjust_piece(il::piece_rows(st, c, il::sizing_step_ms(brief, step_ms, edge), decoders), pos, rows, false, st.prefill_rows);
       now += c.piece_ms(R), pos += R, ++t.units;
       if (decoders && pos < rows) {
-        const double w = std::max(step_ms, il::window_ms(st, c.piece_ms(R)));
+        const double w = std::max(step_ms, il::reader_window_ms(st, c.piece_ms(R), brief, edge, step_ms));
         steps_until(now + w);  // the window ends with the step that was running when it closed
       }
     }
   }
+  t.end_ms = now;
   if (decoders) steps_until(now + step_ms);  // the first step after the read
   return t;
 }
@@ -273,7 +281,7 @@ int main() {
     const Timeline alone = timeline(k, cost, step, clip_rows, true, false);
     check(alone.whole, "nobody decoding: the clip is one run (nothing to keep waiting)");
     const Timeline text = timeline(k, cost, step, 12288, false);
-    check(text.whole && text.silence_ms > k.gap_ms, "a text prompt of the same rows is still read whole (unchanged)");
+    check(!text.whole && text.units > 1 && text.silence_ms <= k.gap_ms, "red: the gap rule: a text prompt of the same rows is cut too, within the gap (it was one run)");
     k.gap_ms = 300;
     const Timeline tight = timeline(k, cost, step, clip_rows, true);
     check(tight.silence_ms <= 300 && tight.units > 3, "a gap of 300: smaller pieces, still within it");
@@ -422,6 +430,102 @@ int main() {
     near(turns::decoders_step_ms(8, 171.6, 16), 171.6 * 82.0 / 143.0, "a measured run of 16 carried to 8 decoders along the prior");
     near(turns::decoders_step_ms(0, 171.6, 16), 0.0, "nobody decodes: 0");
     eq(il::piece_rows(s0, c, turns::decoders_step_ms(16, 260.0, 16), true), 2048, "a run measured at 260 ms (a long context) keeps 2,048-row pieces");
+  }
+  {
+    // the gap rule: beside decoders a text prompt is read whole only when its read plus the run's edge fits the gap, as an image request is;
+    // with nobody decoding the rows rule (whole_rows) as before. The measured case: a 40,000-token prompt whose
+    // fork point leaves 26,688 rows to read, beside four decoders: read in one run, their longest wait was 2.43 s (MEASURED).
+    il::Settings st;
+    st.prefill_rows = 16384;
+    const il::Cost c0;
+    const double step4 = turns::decoders_step_ms(4, 0, 0);  // 63 ms: four decoders, the scheduler's median
+    const double edge4 = il::Edge{}.value(step4);           // 157.5 ms: 2.5 steps, before any unit is measured
+    const double e4 = il::read_edge_ms(false, step4, edge4);
+    near(e4, 2.5 * step4, "red: a text prompt's read is judged with the run's edge, as an image request's (the old rule: one step)");
+    check(il::whole_read_ms(c0, 26688, true, false) > 0.0, "red: a text prompt's read beside decoders has a time");
+    near(il::whole_read_ms(c0, 26688, false, false), 0.0, "nobody decodes: no time (the rows rule decides)");
+    near(il::whole_read_ms(c0, 382, true, true, 10.0), il::img_read_ms(c0, 382, 10.0), "an image request: its read and its encode, as before");
+    check(!il::read_whole(st, 26688, il::whole_read_ms(c0, 26688, true, false), e4), "red: 26,688 text rows beside four decoders are a long prompt");
+    check(il::read_whole(st, 26688, il::whole_read_ms(c0, 26688, false, false), 0.0), "the same rows with nobody decoding: whole, as before");
+    check(il::read_whole(st, 2000, il::whole_read_ms(c0, 2000, true, false), e4), "2,000 rows (260 ms) and the edge fit the gap: whole");
+    check(!il::read_whole(st, 5010, il::whole_read_ms(c0, 5010, true, false), e4),
+          "red: 5,010 rows (537 ms), whole by a one-step line, are a long prompt: with the edge their silence would pass the gap");
+    // the line between whole and pieces is the brief reader's piece rule: whatever is not read whole is at least two pieces
+    const int fit = (int)((st.gap_ms - e4 - c0.fixed_ms) / c0.per_row_ms);  // 3,983 rows at 157.5 ms
+    check(il::read_whole(st, fit, il::whole_read_ms(c0, fit, true, false), e4), "the largest read that fits the gap is whole");
+    check(!il::read_whole(st, fit + 1, il::whole_read_ms(c0, fit + 1, true, false), e4), "red: one row more is a long prompt");
+    eq(il::piece_rows(st, c0, il::sizing_step_ms(true, step4, edge4), true), 3072, "red: a brief reader's pieces are sized with the edge: 3,072 rows");
+    check(il::piece_rows(st, c0, il::sizing_step_ms(true, step4, edge4), true) < fit + 1, "and its first piece is smaller than the line: at least two pieces");
+    eq(il::piece_rows(st, c0, il::sizing_step_ms(false, step4, edge4), true), 4096, "a long prompt's pieces as before (one step): 4,096 rows");
+    // the brief reader: a text prompt of at most whole_rows rows read in pieces; after each piece the edge, or the share when shorter
+    check(il::brief_reader(st, 26688, false), "red: 26,688 text rows are a brief reader");
+    check(!il::brief_reader(st, 40000, false) && !il::brief_reader(st, 2000, true), "a prompt over whole_rows, and any image request, is not");
+    near(il::reader_window_ms(st, 452.8, true, 157.5, 63.0), 157.5, "a brief reader's window: the run's edge");
+    near(il::reader_window_ms(st, 452.8, false, 157.5, 63.0), il::window_ms(st, 452.8), "a long prompt's: the share, as before");
+    near(il::reader_window_ms(st, 452.8, true, 5000.0, 63.0), il::window_ms(st, 452.8), "never longer than the share's window");
+    // sixteen decoders (143 ms a step, the edge 357.5): the brief piece is 1,024 rows (170 ms), the share's window 113 ms, one step floors it
+    const double step16 = turns::decoders_step_ms(16, 0, 0), edge16 = il::Edge{}.value(step16);
+    const int p16 = il::piece_rows(st, c0, il::sizing_step_ms(true, step16, edge16), true);
+    eq(p16, 1024, "red: sixteen decoders: a brief reader's pieces are the smallest, 1,024 rows");
+    near(il::reader_window_ms(st, c0.piece_ms(p16), true, edge16, step16), step16, "sixteen decoders: its window is one step (the share's is shorter, the edge longer)");
+    check(il::reader_window_ms(st, c0.piece_ms(p16), true, edge16, step16) <= std::max(step16, il::window_ms(st, c0.piece_ms(p16))),
+          "never longer than what a long prompt's decoders get");
+    // where a brief reader joins the queue of long prompts: before the first long prompt that has not begun
+    std::vector<il::Queued> q{{true, false}, {false, false}};
+    eq((int)il::queue_at(q, true), 1, "red: behind the reader that reads, before the long prompt that waits for its slot or the pool");
+    eq((int)il::queue_at({{false, false}}, true), 0, "red: a long prompt that has not begun: the brief reader is the front");
+    eq((int)il::queue_at({{true, false}, {true, true}, {false, true}, {false, false}}, true), 3, "behind readers and earlier brief ones, in order");
+    eq((int)il::queue_at(q, false), 2, "a long prompt goes last, as before");
+    eq((int)il::queue_at({}, true), 0, "an empty queue: first");
+    // a text prompt that fits one brief piece is read whole, whatever the edge (cutting it could not shorten the wait)
+    check(il::one_piece(st, c0, 3072, false, step4, edge4), "red: 3,072 rows beside four decoders (one brief piece) are read whole");
+    check(!il::one_piece(st, c0, 3073, false, step4, edge4), "one row more is two pieces: a brief reader");
+    check(il::one_piece(st, c0, 50, false, 230.0, il::Edge{530.0}.value(230.0)), "red: a 50-row turn with a measured edge of 530 ms is read whole, not cut");
+    check(!il::read_whole(st, 50, il::whole_read_ms(c0, 50, true, false), 530.0), "red: (the gap rule alone would cut it: 76 + 5 + 530 ms > 600)");
+    check(!il::one_piece(st, c0, 1000, true, step4, edge4), "an image request: the gap rule only, as before");
+    // the burst rule: a burst is read whole by the rows rule; only a lone prompt beside streaming decoders is cut. The cases marked
+    // "red (burst)" fail when built with -DPICO_NO_BURST (the gap rule alone: 32 texts together never passed 39 rows a step)
+    check(il::burst(1, 0, false), "red (burst): another request waiting to be admitted: the arrival is part of a burst");
+    check(il::burst(0, 1, false), "red (burst): a brief reader already waiting unbegun: the arrival is part of a burst");
+    check(!il::burst(0, 0, false), "nothing else waiting: a lone arrival");
+    check(il::burst(0, 2, true) && il::burst(1, 0, true), "red (burst): queued brief readers are read whole when two wait or an arrival waits");
+    check(!il::burst(0, 1, true), "one brief reader waiting alone (behind a reader) stays a brief reader");
+    const double r8 = il::whole_read_ms(c0, 8000, true, false);
+    check(il::read_whole_now(st, c0, 8000, false, r8, e4, step4, true), "red (burst): 8,000 text rows in a burst are read whole (the rows rule)");
+    check(!il::read_whole_now(st, c0, 8000, false, r8, e4, step4, false), "red: the same prompt alone beside streaming decoders is cut (the gap rule)");
+    check(!il::read_whole_now(st, c0, 40000, false, il::whole_read_ms(c0, 40000, true, false), e4, step4, true), "a burst never reads a long prompt (over whole_rows) whole");
+    check(!il::read_whole_now(st, c0, 8000, true, il::img_read_ms(c0, 8000), edge4, step4, true), "an image request in a burst: the image rule, as before");
+    check(il::read_whole_now(st, c0, 8000, false, 0.0, 0.0, 0.0, false), "nobody decoding: whole, as before");
+    // the burst rule's guards: a queued reader's rows counted again, the owed time and a join respected, resumes never in a burst.
+    // The cases marked "red (guard)" fail when built with -DPICO_BURST_UNGUARDED (the burst rule without its guards)
+    check(!il::burst_for(true, 3, 2, false), "red (guard): a resume is never read whole by a burst (it is already in the batch)");
+    check(il::burst_for(false, 3, 0, false), "red (burst): an arrival with others waiting is still part of a burst");
+    check(!il::counts_in_burst(true, false, false, true, false), "red (guard): a resume reading again is not a burst's brief reader");
+    check(!il::counts_in_burst(true, false, false, false, true), "red (guard): a brief reader stuck waiting for the pool does not make every lone arrival a burst");
+    check(il::counts_in_burst(true, false, false, false, false), "a brief reader waiting unbegun counts");
+    check(!il::brief_whole_pass(true, true, 0.0, 0), "red (guard): no whole read of a queued brief reader during a join (nothing is admitted meanwhile)");
+    check(!il::brief_whole_pass(false, true, 120.0, 0), "red (guard): not while the decoders are owed time");
+    check(il::brief_whole_pass(false, false, 120.0, 0), "nobody decoding: nothing is owed to anyone");
+    check(!il::brief_whole_pass(false, true, 0.0, 1), "red (guard): one a pass, so the decoders get their window between two whole reads");
+    check(il::brief_whole_pass(false, true, 0.0, 0), "the first, with nothing owed and no join: read whole");
+    // when nobody reads, the first queued prompt that can begin begins
+    eq(il::first_that_begins({false, true, true}), 1, "red: a front that finds no line does not hold back the one behind it that can begin");
+    eq(il::first_that_begins({true, true}), 0, "the front first when it can");
+    eq(il::first_that_begins({false, false}), -1, "none can: none");
+    // a brief reader begins beside the front and a second reader that is not brief, and reads first
+    check(il::third_reader(false, false), "red: beside a second reader of up to 131,072 rows a brief one begins (a 6K prompt does not wait ~20 s)");
+    check(!il::third_reader(true, false), "not beside a brief second reader (one brief reader at a time)");
+    check(!il::third_reader(false, true), "not when a third reads already");
+    // the timeline of the measured case (the fit's cost, k 1): whole, 2,531 ms of silence; brief, 9 pieces of at most 3,072 rows within the
+    // gap and the first token at 4,651 ms; a long prompt's handling (4,096-row pieces, the share's windows) would take 4,877 ms
+    const Timeline whole = timeline(st, c0, step4, 26688, false, false);
+    const Timeline brief = timeline(st, c0, step4, 26688, false);
+    const Timeline share = timeline(st, c0, step4, 26688, false, true, true);
+    check(whole.whole && whole.units == 1, "nobody decoding: one run");
+    check(!brief.whole && brief.units == 9 && brief.silence_ms <= st.gap_ms, "red: beside four decoders, 9 pieces and nobody waits past the gap");
+    near(brief.end_ms, 8 * c0.piece_ms(3072) + c0.piece_ms(2112) + 8 * 3 * step4, "red: its first token after its pieces and eight windows of three steps (4,651 ms)");
+    check(brief.end_ms < share.end_ms, "sooner than a long prompt's handling (4,877 ms)");
+    check(brief.end_ms < 1.9 * c0.piece_ms(26688), "and under 1.9 times its read in one run (2,531 ms)");
   }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;

@@ -11,11 +11,28 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
 
 ## What is processed in pieces
 
-- **Rows to compute, not prompt length.** A prompt is long when its rows to compute (its length minus what its
-  session or base gives back, the SSD tier included) are above `--interleave-whole-rows` (32,768). A 650K-token turn
-  of a conversation whose first 640K are cached computes 10K rows and is processed whole.
-- **Shorter prompts are processed whole:** the decoders wait for them (a 32K prompt takes about 3 s, estimated from
-  the cold rate).
+- **Rows to compute, not prompt length.** What counts is a prompt's rows to compute (its length minus what its
+  session or base gives back, the SSD tier included). A 650K-token turn of a conversation whose first 640K are cached
+  computes 10K rows.
+- **Beside decoding sessions, the gap decides.** A prompt (text or images) is processed whole only when its processing
+  plus the run's edge (the decoders' measured silence beyond a unit, about 2.5 steps until measured) fits
+  `--interleave-gap-ms` (600): by the cost line below, about 3,900 rows beside four sessions, fewer beside more. Anything
+  larger is processed in pieces, so nobody decoding waits longer than the gap for any prompt.
+- **Brief readers.** A text prompt that would have been processed whole with nobody decoding (at most
+  `--interleave-whole-rows`) but is cut because sessions decode is a brief reader: its pieces are sized with the run's edge
+  like its whole read (so it is at least two pieces, each within the gap), after each piece the decoders get the run's edge
+  or the share's window, whichever is shorter, never under one step, and it joins the queue before any long prompt that
+  has not begun (a 1M prompt waiting for memory never holds it up). A 26,688-row remainder beside four sessions: 9 pieces,
+  first token at about 4.7 s instead of 2.5 s, the sessions' longest wait about 0.6 s instead of 2.4 s (ESTIMATED from the
+  cost line; measured 12-07 processed whole: 2.56 s and 2.43 s). Before this rule a text prompt of up to 32,768 rows was
+  processed whole beside decoders, about 3 s of silence for them.
+- **A burst is read whole.** Prompts arriving together (another request waiting to be admitted, or a brief reader already
+  waiting unbegun) are processed whole by the rows rule, and brief readers waiting unbegun are then
+  processed whole too: they join the batch together and the wide steps form. Only a lone prompt beside decoding sessions is
+  cut. The turn rule still bounds the decoders' wait. (12-08: 32 texts arriving together, cut into brief readers, never passed
+  39 rows a step; processed whole they reached 128.)
+- **Nobody decoding: `--interleave-whole-rows` (32,768).** A prompt with at most that many rows to compute is processed
+  whole; above it, it is a long prompt.
 - **Nobody decoding: the same speed.** A long prompt with no session decoding is processed in pieces of 16,384 rows
   while the prefill's lent set of buffers is held (8,192 rows otherwise; see [the README](../README.md#long-prompts-processed-16384-rows-at-a-time)), back to
   back, as fast as processed whole (measured below); a session decoding with no long prompt waiting is unaffected.
@@ -25,9 +42,10 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   the one being processed and processes its pieces first, so a 60K prompt does not wait behind a 1M one.
   So at most two long prompts are read at once. The GPU runs one pass at a time and a pass keeps it busy, so a third reader
   would not read faster, only delay every prompt in flight, and each reader holds a line while it is read.
-- **Resumes.** A paused request whose state left its slot, with more rows to process again than the whole limit, is processed
+- **Resumes.** A paused request whose state left its slot, with more rows to process again than the rules above allow whole, is processed
   again in pieces like a new long prompt; the shared session store keeps a paused session's state, so a resume
-  continues from it. `resume_test.py` checks that resumes in turns are exact; no test drives a resume that is processed in pieces.
+  continues from it. `resume_test.py` checks that resumes in turns are exact; with `--ctx 20000 --want-pieces 1` it drives resumes
+  processed in pieces as brief readers and judges that they happened.
 - **Images.** Each conversation's images (their spans and rows) are kept with its slot and switched in with it, so the
   pieces of two image prompts processed in turns each see their own images only.
 
@@ -55,7 +73,7 @@ The scheduler (`il::next`) chooses one thing a pass: admit an arrival, begin a r
 | Flag (engine) | Default | Live | |
 |---|---|---|---|
 | `--interleave` / `--no-interleave` | on | yes | off: every prompt processed whole; `--exact` turns it off |
-| `--interleave-whole-rows N` | 32,768 | yes | processed whole up to this many rows to compute (at least `--prefill-rows`) |
+| `--interleave-whole-rows N` | 32,768 | yes | with nobody decoding, processed whole up to this many rows to compute (at least `--prefill-rows`); beside decoding sessions the gap decides, and a prompt under it is a brief reader |
 | `--interleave-push-rows N` | 131,072 | yes | a second reader up to this many rows to compute; 0: none |
 | `--interleave-gap-ms N` | 600 | yes | the longest silence of a decoding session (at least 100) |
 | `--interleave-share N` | 40 | yes | % of the time decoders get while a prompt is processed (10 to 90) |

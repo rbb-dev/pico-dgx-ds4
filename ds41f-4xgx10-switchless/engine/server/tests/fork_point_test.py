@@ -16,7 +16,12 @@ keeps a restart point where it left its base, so the next one that begins the sa
      a batch's logprobs are not a single request's.)
   7. Measured, not judged: four conversations decode and a 40,000-position prompt arrives, as a fork of B and as one that names no
      base: its time to the first token and the decoders' longest wait for a token meanwhile. Each runs twice, the second is the
-     reading. With the rule the fork's rest is under --interleave-whole-rows and is read whole; the cold one is read in pieces.
+     reading. Both are read in pieces beside the decoders (the gap rule: beside decoding sessions the gap decides); the fork's rest (under
+     --interleave-whole-rows) as a brief reader, whose decoders get the run's edge between its pieces. Before the gap rule the fork's rest
+     was read whole (measured: first token 2.56 s, the decoders' longest wait 2.43 s; the cold one 9.31 s and 0.59 s).
+     --gap-rule on judges it: every reading's decoders' longest wait at most --wait-max (0.75 s), a cold prompt of --under (3,000) rows
+     too, and (with --logs and DSGB10_LOG_DETAIL=1) rank 0's line names the fork's read a brief reader; --gap-rule off (an engine
+     without the gap rule) wants the fork's wait over 1.5 s. --decoders 8 runs step 7 beside eight.
 
 --expect new: an engine with the rule; --expect old: one without it (the forks of B and D reuse less). An engine without it fails
 --expect new at what they reuse, and one with it fails --expect old there.
@@ -91,7 +96,8 @@ def turn_and_fork(e, B, prompt, max_new, begun, F, pf):
 
 
 def arrival(e, dec, name, sid, prompt, base):
-    """`prompt` arrives while `dec` decode: prints its time to the first token and the decoders' longest wait for a token."""
+    """`prompt` arrives while `dec` decode: prints its time to the first token and the decoders' longest wait for a token; returns
+    (its request id, the time to its first token, the decoders' longest wait)."""
     t0 = time.time()
     rid = e.start(name, sid, prompt, base=base, max_new=1)
     e.pump(lambda: e.finished(rid))
@@ -103,6 +109,7 @@ def arrival(e, dec, name, sid, prompt, base):
         name, d['cached'], d['prompt'] - d['cached'], t1 - t0, longest_wait(e, dec, t0, t1),
         sum(t0 < t < t1 for r in dec for t in e.recs[r]['t_tok']), ' ' + d['error'] if d['error'] else ''))
     sys.stdout.flush()
+    return rid, t1 - t0, longest_wait(e, dec, t0, t1)
 
 
 def longest_wait(e, rids, t0, t1):
@@ -129,6 +136,11 @@ def main():
     ap.add_argument('--turn', type=int, default=60000, help="what B's turn of step 6 adds")
     ap.add_argument('--long', type=int, default=40000, help="step 7's prompt")
     ap.add_argument('--logs', nargs=4, help="the four ranks' logs (DSGB10_STORE_CHECK=1)")
+    ap.add_argument('--decoders', type=int, default=4, help="step 7's decoding conversations (at most 16)")
+    ap.add_argument('--gap-rule', choices=('none', 'on', 'off'), default='none',
+                    help="step 7 judged: on = an engine with the gap rule (every reading's decoders' wait at most --wait-max), off = one without it")
+    ap.add_argument('--wait-max', type=float, default=0.75, help='the gap rule: the gap (0.6 s) and an allowance for the run edge and the client')
+    ap.add_argument('--under', type=int, default=3000, help="the gap rule: a cold prompt under the whole-read line (about 3,900 rows beside four)")
     a = ap.parse_args()
     t_start = time.time()
     T = [int(x) for x in load_npy_i32(a.tokens)]
@@ -212,19 +224,36 @@ def main():
         check(b2['cached'] >= len(hist) - 2, 'B went on from the end of its %d positions (reused %d)' % (len(hist) - 1, b2['cached']))
         hist += T[248000:248200] + list(b2['ids'])
 
-    print('7. a prompt of %d arrives while four conversations decode' % a.long)
+    print('7. a prompt of %d arrives while %d conversations decode' % (a.long, a.decoders))
     pl = T[:p] + cut_to(T, 150000, a.long - p, {T[p], pb[p]})
-    ds = [S0 + 16 + i for i in range(4)]
-    dec = [e.start('decoder %d' % i, ds[i], T[30000 + 3000 * i:31000 + 3000 * i], max_new=20000) for i in range(4)]
+    ds = [S0 + 16 + i for i in range(a.decoders)]
+    dec = [e.start('decoder %d' % i, ds[i], T[30000 + 3000 * i:31000 + 3000 * i], max_new=20000) for i in range(a.decoders)]
     e.pump(lambda: all(e.ntok(r) >= 50 for r in dec))
     t0 = time.time()
     e.pump(lambda: time.time() > t0 + 2)
     print("  MEASURED nothing arriving for 2 s: the decoders' longest wait %.3f s" % longest_wait(e, dec, t0, t0 + 2))
-    for name, base in (('a fork of B', B), ('no base', 0)):
+    got = {}
+    arrivals = [('a fork of B', B, pl, 32), ('no base', 0, pl, 32)]
+    if a.gap_rule != 'none':  # a prompt just under the whole-read line, read in one run, also within the gap
+        arrivals.append(('under the line', 0, cut_to(T, 200000, a.under, set()), 40))
+    for name, base, prompt7, off in arrivals:
         for k, run in enumerate(('to warm', 'the reading')):
-            arrival(e, dec, '%s, %s' % (name, run), S0 + 32 + k, pl, base)
+            got[name, run] = arrival(e, dec, '%s, %s' % (name, run), S0 + off + k, prompt7, base)
             t0 = time.time()
             e.pump(lambda: time.time() > t0 + 1)
+    if a.gap_rule == 'on':  # judged: beside decoding sessions no prompt keeps them waiting past the gap and an allowance
+        for name, _, _, _ in arrivals:
+            rid, ttft, wait = got[name, 'the reading']
+            check(wait <= a.wait_max, "red: %s: the decoders' longest wait %.2f s is at most %.2f s (before the gap rule a fork's remainder of up to "
+                  "32,768 rows was read in one run: 2.43 s measured)" % (name, wait, a.wait_max))
+        if a.logs:
+            rid = got['a fork of B', 'the reading'][0]
+            text = open(a.logs[0], errors='replace').read()
+            check(('req %d read in pieces beside decoders, a brief reader' % rid) in text,
+                  "rank 0's log says the fork's remainder was read as a brief reader (req %d; needs DSGB10_LOG_DETAIL=1)" % rid)
+    elif a.gap_rule == 'off':  # the engine before the gap rule: the fork's remainder is read whole and the decoders wait for it
+        check(got['a fork of B', 'the reading'][2] > 1.5, "the engine before the gap rule: the fork's remainder kept the decoders waiting %.2f s (over 1.5 s)"
+              % got['a fork of B', 'the reading'][2])
     print('  the decoders ran throughout' if not any(e.recs[r]['done'] for r in dec) else '  VOID: a decoder ended before the last reading')
     for r in dec:
         e.cancel(r)
