@@ -351,11 +351,20 @@ def wait_split_quiet(d, seconds=120, rise_from=None, kick=None):
     tries again 5 s later when no number could be opened) is waited for, not taken for quiet."""
     t_end = time.time() + seconds
     t_beg, kicked = time.time(), False
+    clean, clean_at = None, time.time()
     while rise_from is not None and time.time() < t_end:
         d.pump(time.time() + 1.0)
         s = d.poll_stats()
         if s is not None and s['split_pieces_total'] > rise_from:
             break
+        # imaged, never marked: a conversation on its line is not marked (store_core.cpp mark_conv), and on a pool with room the finished
+        # conversation keeps its line, so the count waited for cannot rise (B1 12-09: 346 imaged, 0 marked on 8512 numbers). Imaging is
+        # over when the clean numbers stay put 5 s with no image job pending (rides add some every few hundred ms while it runs).
+        if s is not None and s['clean_numbers'] != clean:
+            clean, clean_at = s['clean_numbers'], time.time()
+        if s is not None and (kick is None or kicked) and clean > 0 and s['image_pending'] == 0 and time.time() - clean_at >= 5:
+            raise NotReached('the conversation is imaged (%d clean numbers, still 5 s, no image job pending) and not marked: it holds its '
+                             'line (%d numbers free); this row needs a pool that takes the line, e.g. --pool-tokens 3200000' % (clean, s['pool_free']))
         if kick is not None and not kicked and time.time() - t_beg >= 2.0:  # no rise 2 s after the DONE
             kicked = True
             kick()
@@ -501,7 +510,8 @@ def cmd_gap(a):
             s2 = wait_split_quiet(d, rise_from=s1['split_pieces_total'], kick=(lambda: kick_split(d, T)) if a.sessions > 0 else None)
             print('pieces split and deferred since the event began: %d, %d' % (
                 s2['split_pieces_total'] - s1['split_pieces_total'], s2['split_deferred_total'] - s1['split_deferred_total']))
-            need(s2['quarter_slots'] > 0, 'the conversation is split: %d slots' % s2['quarter_slots'])
+            # kStSplit fills quarter slots (no disk tier); with a disk tier the imager marks pieces as ghosts and makes no slot (serve.cpp split_tick)
+            need(s2['quarter_slots'] > 0 or s2['ghost_numbers'] > 0, 'the conversation is split: %d slots, %d ghosts' % (s2['quarter_slots'], s2['ghost_numbers']))
             if a.event == 'ssd':
                 ok, what = bookmarks_premise(s2['quarter_slots'], len(p0), window_snapshots(log.text(0), sid, len(p0)))
                 if a.need_split_bookmarks:
@@ -538,7 +548,8 @@ def cmd_gap(a):
             d.pump(time.time() + 5)
             s4 = d.poll_stats()
             ev0, ev1 = t0, time.time()
-            need(a.event == 'ssd' or s4['joins_total'] > s3['joins_total'], 'the return was a join: %d commands, %d pieces taken back, %d MiB from the other Sparks' % (
+            # the imager's return is a read-back (StoreCore::unspill: returns_read, join_bytes); joins_total counts slot pieces only (StoreCore::join)
+            need(a.event == 'ssd' or s4['joins_total'] > s3['joins_total'] or s4['returns_read_total'] > s3['returns_read_total'], 'the return was a join or a read-back: %d commands, %d pieces taken back, %d MiB from the other Sparks' % (
                 s4['joins_total'] - s3['joins_total'], s4['revives_total'] - s3['revives_total'], (s4['join_bytes_total'] - s3['join_bytes_total']) >> 20))
             if a.event == 'back':
                 need(s4['join_bytes_total'] == s3['join_bytes_total'], 'nothing crossed the ring: every ghost was taken back')
