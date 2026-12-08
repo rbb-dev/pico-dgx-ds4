@@ -404,6 +404,7 @@ struct Model::Impl {
   cudaEvent_t ev_fork, ev_join[2];
   // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
+  bool sc_live = false;  // this forward forked sc (an l2pf window ran): the forward's end joins it only then (DSGB10_L2PF_SKIP)
   dsk::L2pfState* l2s = nullptr;
 
   // Engram

@@ -1,6 +1,7 @@
 // The TP=4 forward (model.h). Layer structure follows ref/inference/model.py (Block.forward with the
 // single-pass mHC, Attention, Indexer, Compressor, MoE, Engram, ParallelHead); docs/engine.md has the
 // per-step sequence and where each collective sits.
+#include "model/l2pf_skip.h"
 #include "model/model.h"
 
 #include <algorithm>
@@ -38,6 +39,22 @@ bool g_xbody = false;
 // DSGB10_MIX_SPLIT (test control; unset or 1: on, 0: off, anything else ends the start): read once, every rank. Both forms run the same
 // collectives in the same order with the same bits; main.cpp still has the four agree on it, by a host call of its own, so the ranks
 // run one form and a rank whose binary lacks this setting makes another call there and the start stops naming both.
+// DSGB10_L2PF_SKIP=LO-HI[:WINDOWS] (a test control, measure-all item 6; unset: the prefetch runs in every step, as served): no L2
+// prefetch in steps of LO to HI rows, in the windows listed (digits 1-4: 1 the FFN's all-reduce, 2 the attention's all-gather, 3 the
+// attention, 4 its all-reduce; none listed: all four). E.g. 13-16 (the 13-16-row steps, where the prefetch measured a cost 12-07),
+// 17-96 (bonellisystems' rule, R > kDecodeRows), 9-16:3. A prefetch writes nothing the model reads, so no bit depends on it. Read once.
+using L2pfSkip = l2pf::Skip;
+const L2pfSkip& l2pf_skip() {
+  static const L2pfSkip v = [] {
+    L2pfSkip k;
+    const char* e = getenv("DSGB10_L2PF_SKIP");
+    if (!e || !e[0]) return k;
+    if (!l2pf::parse(e, kMaxRows, k)) die("DSGB10_L2PF_SKIP=%s: LO-HI[:WINDOWS], 1 <= LO <= HI <= %d, windows digits 1-4, nothing else", e, kMaxRows);
+    return k;
+  }();
+  return v;
+}
+
 int mix_split_setting() {
   static const int v = [] {
     const char* e = getenv("DSGB10_MIX_SPLIT");
@@ -287,6 +304,9 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   if (opt.l2pf) {
     CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, pri_hi));
     l2s = dalloc<dsk::L2pfState>(1);
+    if (const L2pfSkip& k = l2pf_skip(); k.hi >= k.lo && rank == 0)
+      std::printf("model: the L2 prefetch skipped in steps of %d to %d rows, windows%s%s%s%s (DSGB10_L2PF_SKIP, a test control)\n", k.lo, k.hi,
+                  k.wins & 2 ? " 1" : "", k.wins & 4 ? " 2" : "", k.wins & 8 ? " 3" : "", k.wins & 16 ? " 4" : "");
   }
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
   for (auto& e : ev_join) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -1224,6 +1244,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
 // paced prefetch into L2 of the weights layer L's step reads next, on sc. It writes nothing the model reads.
 void Model::Impl::l2pf(int win, int L, int R) {
   if (!sc || L >= opt.n_layers) return;
+  if (const L2pfSkip& k = l2pf_skip(); R >= k.lo && R <= k.hi && ((k.wins >> win) & 1)) return;  // DSGB10_L2PF_SKIP (no fork: see sc_live)
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
@@ -1235,6 +1256,7 @@ void Model::Impl::l2pf(int win, int L, int R) {
       {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},
       {{w.gate}, {(size_t)kExperts * kDim * 2}}};
   fork(sc);
+  sc_live = true;
   const bool coll = win != 3;  // the attention's window has no collective to stop it
   dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc);
 }
@@ -1895,7 +1917,10 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     attention(L, R, ctx, dumps, sub_in, sink, pos0);
     ffn(L, R, dumps, sink, pos0);
   }
-  if (sc) join(sc);
+  // sc is joined only when this forward forked it: a join of a stream with no captured work ends a graph capture (12-07, the build with
+  // DSGB10_L2PF_MAXR: "join(sc) on a stream with no captured work" at the start), and DSGB10_L2PF_SKIP can skip every window of a step
+  if (sc && sc_live) join(sc);
+  sc_live = false;
   // final norm (fused into the vocab-split head; yraw is the final collapse) and the sampling
   if (dumps) {
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);

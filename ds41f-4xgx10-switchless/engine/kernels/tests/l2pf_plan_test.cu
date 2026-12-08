@@ -49,11 +49,6 @@ int main() {
     check(ok, "a plan exists", window, R);
     return p;
   };
-  auto same = [&](const L2pfPlan& a, const L2pfPlan& b, const char* what, long w, long R) {
-    bool eq = a.count == b.count && a.first == b.first && a.budget == b.budget && a.ns_chunk == b.ns_chunk;
-    for (int i = 0; eq && i < a.count; ++i) eq = a.p[i] == b.p[i] && a.n[i] == b.n[i] && a.end[i] == b.end[i];
-    check(eq, what, w, R);
-  };
 
   // the window plans: 3 rows, wo_a, wo_b, the gate; window 4 starts at the gate with 400 of its 480 chunks
   {
