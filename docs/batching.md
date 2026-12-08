@@ -186,7 +186,7 @@ position for the mirror and 16 for a table at its full size (a unit of 1M positi
 
 ## Wide steps: three switches
 
-Three switches for steps of 17 to 96 rows (`R > kDecodeRows`), each off unless set (served: on), every one giving the same bits as the step
+Three switches for steps of 17 to 128 rows (`R > kDecodeRows`), each off unless set (served: on), every one giving the same bits as the step
 without it; they are read when the engine starts, so every Spark needs the same settings. Based on pico-dgx-ds4's a40eeb8 and
 f2bafa4 by Pico. Each prints one line at its first use (`wide steps: ...`) so a log shows it was in force.
 
@@ -212,6 +212,23 @@ normalises in every CTA and against calls of 16 rows, bit for bit, 17 to 64 rows
 three: the samples hashes against the run with none, and each run's median step time); all run on the four Sparks and pass. Speed,
 measured on the build with steps of 64 rows: 16 users 6.0 % faster, 32 users 4.9 %, 2 to 5 users unchanged.
 
+## Steps of up to 128 rows
+
+`DSK_WIDE_ROWS=128` (the build's default; `-DDSK_WIDE_ROWS=96` builds the 96-row limit described below) makes
+`model::kMaxRows` and the kernels' widest row-group call 128 rows: bodies of 112 and 128 rows join the list, the engine's row tiers are
+8, 16, 64, 96 and 128, and `DSGB10_WIDE` may be set up to 128 (served: 128). `DSK_DOWN128=7` (served) runs the exact down kernel past 96
+rows in 7 warps a block; it says so at its first launch. Two checks guard the wider build: every wide sampler instance must fit at once
+on an idle GPU (occupancy x SMs) or the start stops, and the four ranks compare the build's row limit and the wide settings in force
+(`DSGB10_WIDE`, `_PRICE`, `_COST`, `_SMIN`, the trim) and refuse to start if they differ. Details:
+[`ds41f-4xgx10-switchless/docs/wide64.md`](../ds41f-4xgx10-switchless/docs/wide64.md).
+
+Measured on four GB10: gate B bits at 97 to 128 rows (1,934 rows ok); the 7-warp down kernel equal to the 8-row calls in 144 of 144
+cases and 25 % faster at 112 / 128 rows; collectives at 17 to 128 rows, 1,332 checks; 32 texts alone and together equal in 3 repeats,
+with 133 steps of 97 to 128 rows; against steps of 96 rows code at 32 users +6.3 to +7.6 % (tokens a wall millisecond, three runs),
+24 users +0.6 to +1.5 %, chat at 16 to 32 users within 0.5 %. Prompts that arrive together must be read whole for the wide steps to
+form ([`docs/interleave.md`](interleave.md)): read in pieces, 32 texts sent at once never passed 39 rows a step. The 128-row limit
+takes 128 more chunks (0.35 GiB, 0.5M positions) of every Spark's store: 8,768 chunks as served.
+
 ## Steps of up to 96 rows
 
 `DSK_WIDE_ROWS=96` (the build's default; 64 builds the older limit) makes `model::kMaxRows` and the kernels' widest row-group call 96
@@ -231,7 +248,7 @@ Tests: `test_kernels` `rg` and `headrg`, `spec_batch_test`, `wide_test.sh`.
 
 A step takes up to 32 decoding sessions (`ops::kMaxSess`). The step's control word is 64 bits, the
 cancel bit of entry k at bit 32 + k; the draft pass has a body for every entry count from 1 to 32; the gather block is sized from
-the row limit. A step of 17 to 96 rows that is not a bucket's size runs the next bucket's body (20, 24, 28, 32, 40, 48, 56, 64, 80 or 96 rows), and
+the row limit. A step of 17 to 128 rows that is not a bucket's size runs the next bucket's body (20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112 or 128 rows), and
 each row's Engram lookup is laid out for the body that runs the step: `launch_spec_batch` passes `ops::spec_body_rows(R)` to
 `engram_rows`, its pad rows repeat the last row's token, a given step whose body holds fewer rows than the step stops the engine, and
 every caller of `engram_rows` and `engram_prepare` names the rows of the body it serves.
@@ -277,10 +294,12 @@ The served defaults of the settings above, each with its measurement (seeded, wa
 | `DSGB10_DRAFT1` | 4 | a step of 4 or more sessions drafts in one pass; 4 / 5 users +1.8 % |
 | `DSGB10_DRAFT_MAX`, `DSGB10_DRAFT_DYN` | 7, 4 | one user checks up to 7 drafts, the long block only after a step that accepted at least 4; code +3.7 % |
 | `DSGB10_DOWN_NCH` | 4 | the down kernel's form: -1.0 ms of a 64-row step |
-| `DSGB10_WIDE` | 96 | steps of up to 96 rows: 32 users +17.4 % |
+| `DSK_DOWN16` | 1 | the down kernel of 9-16-row steps with one warp a tile: -1.0 to -1.2 ms a step |
+| `DSGB10_WIDE` | 128 | steps of up to 128 rows: code at 32 users +6.3 to +7.6 % against 96 (96 against 64: +17.4 %) |
+| `DSK_DOWN128` | 7 | the down kernel past 96 rows in 7 warps a block: 25 % faster at 112 / 128 rows |
 | `--spec-cost` | 16.06,2.77,2.73 | the one-user gate's prices from the measured step: code -0.47 % decode time, chat equal |
 
-Together on the served build 16 / 24 / 32 users generate 418.7 / 484.6 / 480.7 t/s of code (TG: the tokens generated while every user generates, replies of 1-2K tokens). Tests: `served_test` (29 served variables).
+Together on the served build 16 / 24 / 32 users generate 418.7 / 494.7 / 528.3 t/s of code (TG: the tokens generated while every user generates, replies of 1-2K tokens). Tests: `served_test` (33 served variables).
 
 ## Long copy steps
 
@@ -426,8 +445,8 @@ while they differ.
 Measured on four GB10, the same binary as served, each from a clean boot, on the build with steps of 64 rows (16 users of
 different prompts and 32 users, the median of 3 runs; 16 users with copies of 3 prompts): 16 users 370.9 t/s exact, 420.0
 re-routed (+13.2 %); copies 420.2, 493.9 (+17.5 %); 32 users 347.0, 401.0 (+15.6 %). On the build documented here (TG: the tokens generated while every user
-generates, replies of 1-2K tokens, a different code prompt each): 16 users 418.7 exact, 494.2 re-routed; copies 457.9, 548.6;
-32 users 480.7, 563.7; chat at 16 / 32 users 276.4 / 363.3 exact, 319.4 / 417.4 re-routed. pico-dgx-ds4 measured its quality
+generates, replies of 1-2K tokens, a different code prompt each): 16 users 418.7 exact, 494.2 re-routed; copies 460.2, 552.9;
+32 users 528.3, 611.5; copies at 32 users 573.6, 668.0; chat at 16 / 32 users 276.4 / 365.9 exact, 319.4 / 419.3 re-routed. pico-dgx-ds4 measured its quality
 eval at 71/72 with it against 71/73 of 75.
 
 Tests: `test_kernels "" oea` (one captured graph of `router_topk_oea` at 17, 32 and 64 rows: off gives `router_topk`'s picks and

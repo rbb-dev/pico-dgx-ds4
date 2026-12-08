@@ -184,7 +184,7 @@ A dump of `DSGB10_ROUTE_DUMP` of a 128 build has records of 62,472 bytes (`tools
 Served: `DSGB10_WIDE=128` and `DSK_DOWN128=7` (form 2 of `k_moe_down_ra` past 96 rows: 7 warps a block; it says so at its
 first launch, which `DSGB10_DOWN_NCH=1` never makes). Not tuned past 96 rows: `DSGB10_WIDE_PRICE` (the measured prices of the 112- and
 128-row bodies) ships off, and no measurement has used it; the step-group table (`server/turns.h` `step_table`) reads the 96-row points at
-limits of 112 and 128. The arms of 12-08 (code-like 32 users +6.5 to +7.6 %) ran exactly so. At the start the four ranks compare the build's
+limits of 112 and 128. The measured runs (code at 32 users +6.5 to +7.6 %) used exactly these settings. At the start the four ranks compare the build's
 row limit, the limit in force, the price table, the gate's cost (`DSGB10_WIDE_COST`, `DSGB10_WIDE_SMIN`) and the batch trim
 (`DSGB10_BATCH_TRIM`, `DSGB10_BATCH_TRIM_COST`) (a difference ends the start: a rank that chooses other rows would wait at the first step
 where the choices part), and each rank checks that the widest sampler's 32 blocks of 1,024 threads fit at once **on an idle GPU**.

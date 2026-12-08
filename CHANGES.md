@@ -158,6 +158,12 @@ the four ranks compare a digest of the store after every command.
 bookkeeping for each request runs once a step, after the next step is queued.
 - Measured: the decoders' longest gap before a long prompt 0.30 s, where the reading's pause gave 0.41 s.
 
+**The cap on kept token ids held at every request's end.** The engine keeps each conversation's token ids under a cap; it was
+checked only when a conversation was stored, so ids kept growing between stores. Now every request's end enforces it, and the
+conversations past it move their ids to files.
+- Measured: 12 conversations, the cap moved 7 to files; peak 4.6 MiB of the 6.6 MiB cap; ids, restart and stats tests pass.
+- Test: `ids_file_test`, `ids_keeper_test`, `stats_test`.
+
 ## Context to 4M
 
 [`docs/engine.md`](docs/engine.md) and the README's [Context to 4M](README.md#context-to-4m).
@@ -301,6 +307,16 @@ line through two points that said 264 ms at 16 decoders where 143 is measured. [
 - Measured: a prompt of about 170K tokens beside 16 decoders (seeded, warmed once, three runs): first token 94.2 to 85.9 s (-8.8 %), the decoders meanwhile
   +4.9 %, their longest silence while answering 0.54 to 0.57 s; the long prompt's reply bit-identical.
 - Test: `interleave_test` (5 rows that fail on the older rule).
+
+**A lone prompt beside decoders is read within the gap; prompts arriving together are read whole.** A text prompt of up to
+`--interleave-whole-rows` (32,768) rows was read whole even beside decoding sessions: about 3 s of silence for them. Now, beside
+decoding sessions, a prompt whose whole read would not fit `--interleave-gap-ms` is a brief reader: at least two pieces, each within
+the gap, ahead of any long prompt not yet begun. Prompts arriving together (another request waiting to be admitted, or a brief reader
+not yet begun) are still read whole, so their users decode together in wide steps. [`docs/interleave.md`](docs/interleave.md)
+- Measured: a remainder of about 27K rows beside 4 sessions: the sessions' longest wait 0.66 s instead of 2.43 s (0.49 s beside 8),
+  the prompt's own first token 4.29 s instead of 2.56 s (5.38 s beside 8). Without the burst rule 32 texts sent at once never passed
+  39 rows a step; with it they reach 128. Replies equal to the build before (1,344 + 2,600 positions).
+- Test: `interleave_test` (its burst cases fail without the rule), `brief_queue_test`, `fork_point_test`, `prefix_test`.
 
 ## Weights and kernels
 
@@ -502,6 +518,27 @@ operand forms (`4`). The same units, rows, MMAs and sums: the same bits. [`docs/
 - Measured: the kernel test -13.8 % warm and -11.5 % cold; in serving the down kernel of a 64-row step takes 34.4 ms in place of 35.4
   (nsys captures of rank 0, 126 steps each), at the up kernel's byte rate; 246 of 246 replies identical.
 - Test: `test_moedown`, the `rg` bit rows of `test_kernels` with a control that must differ.
+
+**Steps of up to 128 rows.** Bodies of 112 and 128 rows, their prices, collectives and sampler; the engine's row tiers are 8, 16,
+64, 96 and 128. `DSK_WIDE_ROWS` is 128 by default (`96` builds the 96-row limit). Past 96 rows the exact down kernel runs in 7 warps a
+block (`DSK_DOWN128=7`), which says so at its first launch. Two checks: every wide sampler instance must fit at once on an idle GPU
+or the start stops; the four ranks compare the build's row limit and the wide settings in force and refuse to start if they differ.
+[`docs/batching.md`](docs/batching.md#steps-of-up-to-128-rows)
+- Setting: `DSK_WIDE_ROWS=128|96` (build), `DSGB10_WIDE=128` and `DSK_DOWN128=7` (served).
+- Measured: gate B bits at 97-128 rows, 1,934 rows ok; the 7-warp down kernel equal to the 8-row calls in 144 of 144 cases and 25 %
+  faster at 112 / 128 rows; collectives at 17-128 rows, 1,332 checks; 32 texts alone = together in 3 repeats with 133 steps of 97-128
+  rows. Against 96-row steps: code at 32 users +6.3 to +7.6 % (tokens a wall millisecond), 24 users +0.6 to +1.5 %, chat within
+  0.5 %. The limit costs 128 more chunks (0.35 GiB, 0.5M positions) of each Spark's store.
+- Test: `test_kernels` at 97-128 rows (including the residency fit), `coll_tests`, `exact_rule_test` (the ranks' agreement),
+  `wide_res_check.py`, `batch_matrix` at 17 / 24 / 32 texts.
+
+**The experts' down kernel of 9-16-row steps with one warp a tile.** `k_moe_down_t16` gives each tile to one warp, with no
+shared-memory fold and no block barrier. `DSGB10_NARROW_MOE=9` (not a default) instead sends a 9-16-row step through the router
+and the wide experts' kernels, the same bits; it bypasses this kernel and saves less, and the two do not stack.
+- Setting: `DSK_DOWN16=1` (served).
+- Measured: the same bits (48 of 48 kernel cases, replies equal); steps of 9-16 rows -1.16 and -1.01 ms in two runs against the
+  kernel before (`DSGB10_NARROW_MOE=9`: -0.58 and -0.60 ms).
+- Test: `test_kernels` nmoe (the served form must fit: 224 registers, 2 blocks an SM), `served_test`.
 
 **Steps of up to 96 rows.** The exact kernels have bodies of 80 and 96 rows beside those of 64 and fewer; the engine's row tiers are
 8, 16, 64 and 96 (the sampler and the mix all-reduce have a 96-row instance, the 64-row one is kept). `DSK_WIDE_ROWS` (96 by default;
@@ -813,6 +850,16 @@ is generating (from the last user's first token to the first user's last), over 
 1,500 words, so chat replies run 1-2K tokens as the code prompts' do as they are.
 - Setting: `BENCH_SEED=N`, `BENCH_DUMP=FILE`, `BENCH_LONG=1`, `BENCH_MAX_TOKENS=N` (the bench's environment).
 
+**Every reply's end in the log, with who ended it.** dsfront writes one line when a reply ends: "req N session S: stream ended
+by the client | the front | the loop guard | the engine (its reason)", so a cut reply shows at once where it was cut.
+- Test: `server_cancel_test` (a client that closes its stream), `server_repair_test`.
+
+**The front end waits for its addresses at boot.** At boot dsfront could start before its LAN or WireGuard address existed and
+fail with "Cannot assign requested address" until systemd gave up. `tools/wait-addr` waits, up to a limit, for every address
+dsfront listens on, and the unit runs it first (`ExecStartPre`).
+- Measured: after a reboot of all four Sparks the addresses came after 6 s and the front started once, with no failures.
+- Test: `tools/test-wait-addr.sh`.
+
 ## Fixes
 
 Fixes to code this repository builds on; each was shown failing before the fix.
@@ -828,3 +875,7 @@ Fixes to code this repository builds on; each was shown failing before the fix.
 | The sampler's noise stays inside (0, 1) | the largest of 16,777,216 noise values rounded to 1.0 in float32, where the Gumbel noise is infinite, and that token won whatever its logit: a request sampling with no top-k and no top-p got an arbitrary token in about 0.8 % of places (an English essay at temperature 1, 2,000 tokens: 26 fragments of other scripts) | that value takes the float just under 1 and every other noise value keeps its bits: greedy replies are unchanged, and a top-p request differs only where one of its kept tokens draws that value; the same essay: no fragments of other scripts. Found by ofan ([PR #3](https://github.com/Picom-code/pico-dgx-ds4/pull/3)) and ajclark ([PR #40](https://github.com/Picom-code/pico-dgx-ds4/pull/40)); the fix is #3's |
 | A link is found by its address, not only at `GID_INDEX` | a rank looked for its link's address only at the fleet file's `GID_INDEX`, and refused to start when the kernel numbered that RoCE v2 entry differently (reported after a neighbouring box lost power: the entry at 4 instead of 3) | the rank takes the RoCE v2 entry that holds the address, wherever it is, says so when it is not `GID_INDEX`, and still refuses when no RoCE v2 entry holds it (RoCE v1 entries are never taken); a host test of 11 tables, where the rule before gets 7 wrong. Found by SvangenStudios ([PR #10](https://github.com/Picom-code/pico-dgx-ds4/pull/10)) |
 | A conversation's base stays while a fork of it runs | with the front-end's session table full, the plan that forked a conversation, or another request's plan while the fork waited for a slot, could release that conversation on the engine before the fork read it: the fork then read its whole prompt cold | the base is not released while a fork's request reads it; once that request ends it is an idle session like any other; a host test of both ways, where the rule before loses the base in each. Found by sayyidfareed ([PR #29](https://github.com/Picom-code/pico-dgx-ds4/pull/29)) |
+| A prompt of even length sent again whole reuses its cache | it was read again from the start (624 of 624 ids) | it restarts 128 positions before its end |
+| A kept conversation keeps its images over a planned stop | a later turn reused only up to its first image (1,024 positions) | it reuses past them |
+| After a start that lost its conversations, the front end gives way to the next entry | a turn naming a conversation the engine no longer held was read whole, cold, though another entry held most of its prompt | the entry is forgotten and the turn continues the next one |
+| Two settings sent before the loop reads them are both applied | the first was lost (2 of 2 runs) | both are applied |

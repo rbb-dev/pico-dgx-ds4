@@ -1,0 +1,2 @@
+long 200K: first token 49.0 s; decoders [43.0, 19.2, 25.6, 11.5] chunks/s, longest silence 28.42 s, while answering 0.62 s, answers ended [None, 31.56, 42.67, 20.55] s; short prompts (25 of 25) first token median 0.63 s, slowest 1.11 s; long reply 23435ed6272cc826
+long 900K: first token 132.8 s; decoders [13.3, 8.2, 9.3, 4.2] chunks/s, longest silence 109.67 s, while answering 0.62 s, answers ended [46.23, 37.16, 42.62, 23.18] s; short prompts (67 of 67) first token median 0.84 s, slowest 1.74 s; long reply 3ffdaa74732512c7

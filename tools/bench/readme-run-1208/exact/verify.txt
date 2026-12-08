@@ -1,0 +1,34 @@
+node1 up 55s engine a8c5b5c7 front b7d2a619
+spark2 up 72s engine a8c5b5c7 clock 2177 MHz
+spark3 up 72s engine a8c5b5c7 clock 2184 MHz
+spark4 up 72s engine a8c5b5c7 clock 2184 MHz
+pico-ctl: ranks 1-3 started; rank 0 next: bin/dsgb10_rank --rank 0 --mode serve --socket ~/dsgb10/run/engine.sock --disk-tag service --keep-gib 64 --ablit ~/dsgb10/ablit.bin --vision-weights ~/dsgb10/vision/vision.rank{rank}.dsw --weights ~/dsgb10/weights/rank{rank}.dsw --setenv DSGB10_CF_MLP=~/dsgb10/bin/cfmlp_cml.bin --disk-tag exact --setenv DSGB10_LOG_DETAIL=1
+rank 0 (rank0): the fleet file ~/dsgb10/bin/fleet.conf; weights ~/dsgb10/weights/rank0.dsw; Engram reads in batches of 1
+model: the experts' up kernel in steps of 2..16 rows: the task queue, claimed as a task starts (DSGB10_MOE_QUEUE=1)
+model: in steps of 1..16 rows the FFN's mixes are posted by hc_project and finished beside it (mix_finish) (DSGB10_MIX_SPLIT=1)
+rank 0: engram row cache: 2032 MiB of its 2032 MiB slots in the display reservation (of 2032 MiB; the smallest size over the ranks), 0 MiB in ordinary memory
+session store's disk tier: 512.0 GiB in ~/dsgb10/spill/rank0.exact.spill (at most 512.0; free space less 32 GiB, ranks 0-3: 512 512 512 512 GiB)
+chunk pool: 8768 numbers of 2.78 MiB (23.81 GiB, 28.7M positions) on every rank (--pool-free-gib 6.3: 8768 on this rank; free device / available host memory before it, ranks 0-3: 31.40 / 30.90 31.64 / 31.08 31.62 / 31.06 31.59 / 31.02 GiB, the Engram cache's 0.0 to grow)
+    Engram cache still to grow     counted in the store's offer [0.00 - 0.00, enforced]
+store citizens: Engram cache 1 groups (64 numbers); windows 20 groups at most; KV and image rows the rest
+store: Engram cache 0 -> 2032 MiB: 1 groups (178 MiB) left the pool; this rank's block 134 MiB resident, 100 % in huge pages, made in 9 ms
+rank 0: engram row cache: 2032 MiB asked for, 2032 MiB made (1 groups of the pool, 134 MiB resident in the block, 100 % in huge pages)
+store tenant 1, Engram cache (host memory, cache): 1 groups of 178 MiB (2032 MiB held by its body), 0 in flight
+rank 0: ready after 20 s; free device memory 10.62 GiB, available host memory 10.13 GiB, resident 2.40 GiB
+serve: listening on ~/dsgb10/run/engine.sock (context 4194304, session store 20.33 GiB, kept between requests 18.09 GiB)
+LINK node1 mlx5_0 4 4 32.0 32.0
+LINK node1 mlx5_1 4 4 32.0 32.0
+LINK node1 mlx5_2 4 4 32.0 32.0
+LINK node1 mlx5_3 4 4 32.0 32.0
+LINK spark2 mlx5_0 4 4 32.0 32.0
+LINK spark2 mlx5_1 4 4 32.0 32.0
+LINK spark2 mlx5_2 4 4 32.0 32.0
+LINK spark2 mlx5_3 4 4 32.0 32.0
+LINK spark3 mlx5_0 4 4 32.0 32.0
+LINK spark3 mlx5_1 4 4 32.0 32.0
+LINK spark3 mlx5_2 4 4 32.0 32.0
+LINK spark3 mlx5_3 4 4 32.0 32.0
+LINK spark4 mlx5_0 4 4 32.0 32.0
+LINK spark4 mlx5_1 4 4 32.0 32.0
+LINK spark4 mlx5_2 4 4 32.0 32.0
+LINK spark4 mlx5_3 4 4 32.0 32.0

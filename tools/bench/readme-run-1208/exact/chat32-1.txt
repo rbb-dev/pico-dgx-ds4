@@ -1,0 +1,2 @@
+chat 32 users: 332.1 tok/s total  (54068 tokens in 162.8 s)
+chat 32 users: TG 365.9 tok/s while all 32 decode (87.6 s of the 162.8 s run)

@@ -30,7 +30,7 @@ in its first line; operations.md and vision.md are whole pages of their own. The
 - [interleave.md](interleave.md): long prompts processed in pieces between the decoding users' steps, its settings and
   measurements.
 - [batching.md](batching.md): a request that ends inside a batch, the draft count for several sessions, copy drafting, the
-  wide-step switches, steps of up to 96 rows, every session in the step, the turn rule, long copy steps, the exact shared steps
+  wide-step switches, steps of up to 128 rows (and of up to 96), every session in the step, the turn rule, long copy steps, the exact shared steps
   (a request's bits the same alone and beside others) and the measured settings.
 - [kernel-trims.md](kernel-trims.md): seven kernel changes, each bit for bit the reference kernel's, with their measurements
   and the commands to check them.

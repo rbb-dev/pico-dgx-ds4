@@ -23,13 +23,15 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   like its whole read (so it is at least two pieces, each within the gap), after each piece the decoders get the run's edge
   or the share's window, whichever is shorter, never under one step, and it joins the queue before any long prompt that
   has not begun (a 1M prompt waiting for memory never holds it up). A 26,688-row remainder beside four sessions: 9 pieces,
-  first token at about 4.7 s instead of 2.5 s, the sessions' longest wait about 0.6 s instead of 2.4 s (ESTIMATED from the
-  cost line; measured 12-07 processed whole: 2.56 s and 2.43 s). Before this rule a text prompt of up to 32,768 rows was
+  first token at about 4.7 s instead of 2.5 s, the sessions' longest wait about 0.6 s instead of 2.4 s (estimated from the
+  cost line; measured processed whole: 2.56 s and 2.43 s). Before this rule a text prompt of up to 32,768 rows was
   processed whole beside decoders, about 3 s of silence for them.
 - **A burst is read whole.** Prompts arriving together (another request waiting to be admitted, or a brief reader already
   waiting unbegun) are processed whole by the rows rule, and brief readers waiting unbegun are then
   processed whole too: they join the batch together and the wide steps form. Only a lone prompt beside decoding sessions is
-  cut. The turn rule still bounds the decoders' wait. (12-08: 32 texts arriving together, cut into brief readers, never passed
+  cut. In a burst the decoders wait for each whole read, up to about 3 s for a prompt of `--interleave-whole-rows` rows, as before
+  the gap rule; queued brief readers are read whole one a pass, never during a join or while the decoders are owed time, and only
+  if their rows, counted again, still allow it; a resume is never read whole by a burst. (Measured: 32 texts arriving together, cut into brief readers, never passed
   39 rows a step; processed whole they reached 128.)
 - **Nobody decoding: `--interleave-whole-rows` (32,768).** A prompt with at most that many rows to compute is processed
   whole; above it, it is a long prompt.
@@ -44,8 +46,12 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   would not read faster, only delay every prompt in flight, and each reader holds a line while it is read.
 - **Resumes.** A paused request whose state left its slot, with more rows to process again than the rules above allow whole, is processed
   again in pieces like a new long prompt; the shared session store keeps a paused session's state, so a resume
-  continues from it. `resume_test.py` checks that resumes in turns are exact; with `--ctx 20000 --want-pieces 1` it drives resumes
-  processed in pieces as brief readers and judges that they happened.
+  continues from it. `resume_test.py` checks that resumes in turns are exact; with `--ctx 20000 --want-pieces 1` it is meant to drive
+  resumes processed in pieces as brief readers and judge that they happened; no run has reached that path. A paused session keeps its
+  slot (a newcomer never takes it), and a session's first reservation covers its whole reply, so pauses beside other sessions never
+  make a session leave the store; the resumes that do read a context again (one parked on the SSD, a window crossing) are joins or
+  long prompts, which go in pieces by their own rules. Whether a short context can reach this branch at all is open, and it is
+  untested.
 - **Images.** Each conversation's images (their spans and rows) are kept with its slot and switched in with it, so the
   pieces of two image prompts processed in turns each see their own images only.
 
