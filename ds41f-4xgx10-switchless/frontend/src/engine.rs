@@ -127,14 +127,17 @@ impl EngineClient {
     pub fn submit(&self, mut s: Submit, meta: ReqMeta) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
         s.req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
+        let req_id = s.req_id;
+        let n_top = if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 };
+        // encoded from the request itself, which is dropped with it: a request with images carries their
+        // rows (10 KiB each), and a clone here was one more copy of them. Encoded before the connection's lock is taken: the
+        // reader takes that lock for every frame of every request, and an image request's copy is up to hundreds of MiB.
+        let frame = Frame::Submit(s).encode();
         let mut c = self.inner.conn.lock().unwrap();
         let wtx = c.tx.clone().ok_or("engine not connected")?;
-        let req_id = s.req_id;
         let live = self.inner.telemetry.register(req_id, meta);
-        c.pending.insert(req_id, Pending { tx, n_top: if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 }, live });
-        // encoded from the request itself, which is dropped with it: a request with images carries their
-        // rows (10 KiB each), and a clone here was one more copy of them
-        if wtx.send(Frame::Submit(s).encode()).is_err() {
+        c.pending.insert(req_id, Pending { tx, n_top, live });
+        if wtx.send(frame).is_err() {
             c.pending.remove(&req_id);
             self.inner.telemetry.finish(&Done {
                 req_id,
