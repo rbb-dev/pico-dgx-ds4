@@ -1211,7 +1211,9 @@ waiting for their turn too: "the server is stopping"), then:
   and writes its index, `rank<r>.<tag>.index`: each session's blocks and their checksums, the store's
   layout, the run id (below), the generation and the time;
 - writes the kept sessions' histories, `server.<tag>.index`: each session's id, the tokens its state
-  holds, its restart ranges and when it was last used. Same generation. Then the ranks stop together
+  holds, the images among them (where each starts, its rows, its hash: without them the next start
+  would reuse an image conversation only up to its first image), its restart ranges and when it was
+  last used. Same generation. Then the ranks stop together
   (`kCmdStop`).
 
 dsfront saves its session table at its own stop (`--table-file`; the service's is `run/front.table`):

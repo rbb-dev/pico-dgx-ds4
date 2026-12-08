@@ -522,7 +522,7 @@ struct Session {
   std::vector<int32_t> hist;   // the tokens whose state the session holds: positions [0, size); empty while ids_out
   // the images in hist (start, rows, hash), as the request that wrote them sent them. Every image position holds the same id
   // (kImageTokenId), so lcp() alone cannot tell two images of one size apart: lcp_img() stops at the first image not held here.
-  // Not kept across a restart: empty = no image known, and reuse then stops at the first image.
+  // Kept across a planned stop (the kept index); empty = no image known, and reuse then stops at the first image.
   std::vector<fe::ImageSpan> img;
   bool ids_out = false;        // the ids are in the ids file (<ids_dir>/<h>.ids), not in `hist`: Server::need_ids reads them back
   size_t ids_n = 0;            // their count while ids_out
@@ -554,7 +554,9 @@ struct Session {
 // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
 // whole or not at all): a header, then each session (prefix.h's KeptRec): id, handle, restart ranges, LRU clock and time,
 // factor and owner, epoch, the count and sum of its ids file (the ids are in that file, not here), encoder-only snapshots.
-constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '3'};  // format 3: each session holds the epoch and the ids file's name (the ids are in that file)
+// format 4: each session holds the epoch, the ids file's name (the ids are in that file), its images and its encoder snapshot at the
+// last prompt's end
+constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '4'};
 struct SrvHeader {
   char magic[8];
   uint64_t gen;  // the store's (state.cu): both indexes come from the same stop
@@ -848,7 +850,7 @@ class Server {
       const double wall = unix_now();
       for (int i = 0; i < hd.n_sess && r.ok; ++i) {
         prefix::KeptRec k;
-        if (!prefix::get_rec(r, &k, o_.max_ctx, 4096)) break;
+        if (!prefix::get_rec(r, &k, o_.max_ctx, 4096, (int32_t)fe::kMaxImages)) break;
         const uint64_t id = k.id;
         Session s;
         s.h = k.h, s.pe_snap = k.pe_snap;
@@ -856,6 +858,8 @@ class Server {
         s.used = k.used, s.t_used = k.t_used, s.factor = k.factor, s.owner = k.owner;
         s.ep.value = k.epoch ? k.epoch : new_epoch(), s.ep.reported = k.reported;
         s.enc_snaps.assign(k.enc_snaps.begin(), k.enc_snaps.end());
+        s.pe_enc = k.pe_enc >= 128 && k.pe_enc % 2 == 0 && k.pe_enc < k.ids_n ? k.pe_enc : -1;  // else nothing is protected
+        for (const prefix::KeptImg& m : k.img) s.img.push_back(fe::ImageSpan{m.start, m.rows, m.hash});
         const int nh = k.ids_n;
         bool ok = id && !kept.count(id) && s.h > 0 && wall - s.t_used <= keep_age_s_;
         // the factor is a window the engine can hold, the same one the ranks' store recorded, and an entry that answers
@@ -1071,6 +1075,9 @@ class Server {
       if (k.ids_n) named[s.h] = s.file.seq;
       k.epoch = s.ep.value, k.reported = std::min<uint64_t>(s.ep.reported, (uint64_t)k.ids_n);
       k.enc_snaps.assign(s.enc_snaps.begin(), s.enc_snaps.end());
+      k.pe_enc = s.pe_enc;
+      for (const fe::ImageSpan& m : s.img)
+        if ((int64_t)m.start + m.rows <= (int64_t)k.ids_n) k.img.push_back(prefix::KeptImg{m.start, m.rows, m.hash});
       prefix::put_rec(f, k);
     }
     SrvHeader hd{};

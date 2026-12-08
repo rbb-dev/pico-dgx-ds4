@@ -274,6 +274,8 @@ int main() {
       r.used = 1000 + (uint64_t)i, r.t_used = 1.7e9 + i, r.factor = i % 3 == 0 ? 16 : i % 3 == 1 ? 32 : 64, r.owner = i % 5 == 0 ? 0x77ull : 0;
       r.epoch = 0xe0000000ull + (uint64_t)i * 977, r.reported = (uint64_t)(n_ids - i), r.ids_n = n_ids, r.ids_sum = 0x1234567800000000ull + (uint64_t)i, r.ids_seq = 1700000000000ull + (uint64_t)i;
       for (int k = 0; k < i % 7; ++k) r.enc_snaps.push_back(2048 * (k + 1));
+      r.pe_enc = i % 2 ? 4000 + i * 2 : -1;
+      for (int k = 0; k < i % 4; ++k) r.img.push_back(prefix::KeptImg{(uint32_t)(1000 + 3000 * k), (uint32_t)(184 + k), 0xabcd000000000000ull + (uint64_t)(i * 8 + k)});
 #ifdef PICO_OLD_RULES
       r.ids = ids(n_ids, i);  // without the rule: the record carries the history
 #endif
@@ -291,19 +293,20 @@ int main() {
     bool same = true;
     for (const prefix::KeptRec& r : recs) {
       prefix::KeptRec g;
-      if (!prefix::get_rec(rd, &g, 1 << 22, 4096)) {
+      if (!prefix::get_rec(rd, &g, 1 << 22, 4096, 100)) {
         same = false;
         break;
       }
       same = same && g.id == r.id && g.h == r.h && g.pe_snap == r.pe_snap && g.end_lo == r.end_lo && g.end_clo == r.end_clo && g.end_w == r.end_w &&
              g.end_dec_lo == r.end_dec_lo && g.used == r.used && g.t_used == r.t_used && g.factor == r.factor && g.owner == r.owner &&
-             g.epoch == r.epoch && g.reported == r.reported && g.ids_n == r.ids_n && g.ids_sum == r.ids_sum && g.ids_seq == r.ids_seq && g.enc_snaps == r.enc_snaps;
+             g.epoch == r.epoch && g.reported == r.reported && g.ids_n == r.ids_n && g.ids_sum == r.ids_sum && g.ids_seq == r.ids_seq && g.enc_snaps == r.enc_snaps &&
+             g.pe_enc == r.pe_enc && g.img == r.img;
     }
-    check(same && rd.ok && rd.at == rd.n, "the round trip: every record back equal, with its epoch, its reported size and its ids file's count, sum and seq");
+    check(same && rd.ok && rd.at == rd.n, "the round trip: every record back equal, with its epoch, its reported size, its ids file's count, sum and seq, its images and its encoder snapshot at the prompt's end");
     // a record cut short, and counts out of range, are refused
     keepfile::Reader cut{f.data(), 40};
     prefix::KeptRec g;
-    check(!prefix::get_rec(cut, &g, 1 << 22, 4096), "a record cut short is refused");
+    check(!prefix::get_rec(cut, &g, 1 << 22, 4096, 100), "a record cut short is refused");
     std::vector<uint8_t> bad;
     prefix::KeptRec r = recs[0];
     r.reported = (uint64_t)r.ids_n + 1;
@@ -313,7 +316,25 @@ int main() {
 #endif
     prefix::put_rec(bad, r);
     keepfile::Reader br{bad.data(), bad.size()};
-    check(!prefix::get_rec(br, &g, 1 << 22, 4096), "a record that reports more than it holds is refused");
+    check(!prefix::get_rec(br, &g, 1 << 22, 4096, 100), "a record that reports more than it holds is refused");
+    auto refused = [&](const prefix::KeptRec& x, int32_t max_img) {
+      std::vector<uint8_t> b;
+      prefix::put_rec(b, x);
+      keepfile::Reader rr{b.data(), b.size()};
+      prefix::KeptRec y;
+      return !prefix::get_rec(rr, &y, 1 << 22, 4096, max_img);
+    };
+    prefix::KeptRec im = recs[3];  // three images
+#ifdef PICO_OLD_RULES
+    im.ids.resize((size_t)im.ids_n);
+#endif
+    check(!refused(im, 100) && refused(im, 2), "a record with more images than a request carries is refused");
+    prefix::KeptRec past = im;
+    past.img.back().start = (uint32_t)past.ids_n - past.img.back().rows + 1;
+    check(refused(past, 100), "an image that ends past the history is refused");
+    prefix::KeptRec order = im;
+    std::swap(order.img[0], order.img[1]);
+    check(refused(order, 100), "images out of order are refused");
   }
   {  // the ids files the index names: written with their sum, looked at without reading the ids, swept except the kept ones
     char tmpl[] = "/tmp/prefix_test.XXXXXX";

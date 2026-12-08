@@ -103,6 +103,13 @@ Gone build(const Ask& a, int fac, const std::vector<int32_t>& suffix, std::vecto
 }
 
 // ---- the kept index's record of one conversation ----
+// An image in the history as the request that wrote it sent it (fe::ImageSpan): where its rows start, how many, the hash of its bytes.
+struct KeptImg {
+  uint32_t start = 0, rows = 0;
+  uint64_t hash = 0;
+  bool operator==(const KeptImg& o) const { return start == o.start && rows == o.rows && hash == o.hash; }
+};
+
 // What write_index stores and load_kept reads for each kept conversation (serve.cpp's Session fields). The history is not in it:
 // ids_n and ids_sum say what the conversation's ids file must hold (ids_file.h's count and FNV), and the epoch and the size the
 // DONEs reported are, so that a restart costs no conversation its prefix.
@@ -118,6 +125,8 @@ struct KeptRec {
   uint64_t ids_sum = 0;   // the ids file's sum (its header's), 0 when ids_n is 0
   uint64_t ids_seq = 0;   // the ids file's seq (<handle>.<seq>.ids), 0 when ids_n is 0
   std::vector<int32_t> enc_snaps;
+  int32_t pe_enc = -1;       // the encoder's snapshot before its last prompt's end (Session::pe_enc)
+  std::vector<KeptImg> img;  // the images in its history (Session::img), in order: without them a restart reuses it only up to the first
 #ifdef PICO_OLD_RULES
   std::vector<int32_t> ids;  // without the rule: the record carries every history
 #endif
@@ -136,10 +145,13 @@ inline void put_rec(std::vector<uint8_t>& f, const KeptRec& r) {
   for (const int32_t t : r.ids) put<int32_t>(f, t);
 #endif
   for (const int32_t e : r.enc_snaps) put<int32_t>(f, e);
+  put<int32_t>(f, r.pe_enc), put<int32_t>(f, (int32_t)r.img.size());
+  for (const KeptImg& m : r.img) put<uint32_t>(f, m.start), put<uint32_t>(f, m.rows), put<uint64_t>(f, m.hash);
 }
 
-// One record back; r.ok is false when the bytes run out or a count is out of range (`max_ids`: the context; `max_enc`: snapshots).
-inline bool get_rec(keepfile::Reader& r, KeptRec* x, int32_t max_ids, int32_t max_enc) {
+// One record back; r.ok is false when the bytes run out or a count is out of range (`max_ids`: the context; `max_enc`: snapshots;
+// `max_img`: images), an image is not inside the history, or the images are not in order.
+inline bool get_rec(keepfile::Reader& r, KeptRec* x, int32_t max_ids, int32_t max_enc, int32_t max_img) {
   x->id = r.get<uint64_t>();
   x->h = r.get<int32_t>(), x->pe_snap = r.get<int32_t>();
   x->end_lo = r.get<int32_t>(), x->end_clo = r.get<int32_t>(), x->end_w = r.get<int32_t>(), x->end_dec_lo = r.get<int32_t>();
@@ -156,6 +168,16 @@ inline bool get_rec(keepfile::Reader& r, KeptRec* x, int32_t max_ids, int32_t ma
 #endif
   x->enc_snaps.resize((size_t)ne);
   for (int32_t& e : x->enc_snaps) e = r.get<int32_t>();
+  x->pe_enc = r.get<int32_t>();
+  const int32_t ni = r.get<int32_t>();
+  if (!r.ok || ni < 0 || ni > max_img) return r.ok = false;
+  x->img.resize((size_t)ni);
+  uint64_t end = 0;  // the previous image's end
+  for (KeptImg& m : x->img) {
+    m.start = r.get<uint32_t>(), m.rows = r.get<uint32_t>(), m.hash = r.get<uint64_t>();
+    if (!r.ok || m.start < end || (uint64_t)m.start + m.rows > (uint64_t)x->ids_n) return r.ok = false;
+    end = (uint64_t)m.start + m.rows;
+  }
   return r.ok;
 }
 
