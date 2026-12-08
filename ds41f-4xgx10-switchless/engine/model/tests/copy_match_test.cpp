@@ -102,6 +102,19 @@ std::vector<int32_t> stream(int n, int alpha, int phrase_p) {
   return s;
 }
 
+// Index::set_tokens (copy.cu) on a host unit: the copy, then its three kernels in order with set_plan's range (the length and
+// whether this is a rewrite; the table cleared on a rewrite; the grams of the range indexed, of the whole kept history on a rewrite).
+void apply_set(Store& S, int pos0, const std::vector<int32_t>& t, bool whole) {
+  const SetPlan p = set_plan(pos0, (int)t.size(), S.u.cap, whole);
+  if (p.count <= 0) return;
+  for (int i = 0; i < p.copy; ++i) S.tok[pos0 + i] = t[i];
+  const bool rewrite = p.from < S.u.len;
+  S.u.len = p.from + p.count;
+  if (rewrite) std::fill(S.tab.begin(), S.tab.end(), 0u);
+  index_range(S.u, rewrite ? 0 : p.from, p.from + p.count - 1);
+}
+bool same_unit(const Store& a, const Store& b) { return a.u.len == b.u.len && a.tok == b.tok && a.tab == b.tab; }
+
 int tab_slot_of(const Unit& u, const std::vector<int32_t>& H, int P, const std::vector<int32_t>& d, int k) {
   int32_t t[kOrder];
   for (int i = 0; i < kOrder; ++i) {
@@ -382,6 +395,62 @@ int main() {
     check(!load_table(path, &M), "a survival above 1 is refused");
     check(!load_table("/nonexistent/table", &M), "a missing file is refused");
     std::remove(path);
+  }
+
+  // 7. set_plan (a prompt's tail on a mirror that holds the rest, server/pmirror.h): what is copied and the kernels' range; a tail
+  // set with `whole` leaves the unit as the set of the whole history from 0 leaves it
+  {
+    auto is = [](SetPlan p, int copy, int from, int count) { return p.copy == copy && p.from == from && p.count == count; };
+    check(is(set_plan(0, 1000, 4096, false), 1000, 0, 1000) && is(set_plan(0, 1000, 4096, true), 1000, 0, 1000), "plan: a set from 0, either way");
+    check(is(set_plan(700, 300, 4096, false), 300, 700, 300), "plan: a plain set from 700: its own range");
+    check(is(set_plan(700, 300, 4096, true), 300, 0, 1000), "plan: a tail from 700: 300 copied, the kernels over [0, 1000)");
+    check(is(set_plan(0, 5000, 4096, false), 4096, 0, 4096) && is(set_plan(4000, 1000, 4096, false), 96, 4000, 96), "plan: cut at the mirror's end");
+    check(is(set_plan(4000, 1000, 4096, true), 96, 0, 4096), "plan: a tail across the mirror's end: 96 copied, the kernels over the mirror");
+    check(is(set_plan(5000, 100, 4096, true), 0, 0, 4096), "plan: a tail past the mirror's end: nothing copied, the kernels over the mirror (as the whole prompt's set)");
+    check(set_plan(5000, 100, 4096, false).count == 0, "plan: a plain set past the mirror's end does nothing");
+    check(set_plan(0, 100, 0, true).count == 0 && set_plan(0, 0, 4096, true).count == 0 && set_plan(-1, 5, 4096, true).count == 0 &&
+              set_plan(10, -5, 4096, true).count == 0, "plan: no mirror, no tokens, a negative position or count: nothing");
+    check(is(set_plan(2000000000, 2000000000, 4096, true), 0, 0, 4096), "plan: no overflow");
+    int plain_differs = 0, cases = 0;
+    for (int it = 0; it < 300; ++it) {
+      const int cap = 600 + rnd() % 3000, lg = 8 + rnd() % 5, alpha = it % 3 ? 5000 : 12;
+      Store X(cap, lg), Y(cap, lg), Z(cap, lg);  // the whole prompt every time; its tail with `whole`; its tail as a plain set
+      const auto H1 = stream(200 + rnd() % (cap + 400), alpha, 40);
+      for (Store* S : {&X, &Y, &Z}) apply_set(*S, 0, H1, false);
+      check(same_unit(X, Y), "set 1: equal units", it);
+      // a reply: decode steps from the prompt's end (each: its rows, and the bonus after them)
+      int pos = std::min((int)H1.size(), cap);
+      std::vector<int32_t> hist(H1.begin(), H1.begin() + pos);
+      for (int st = rnd() % 12; st > 0 && pos + 9 < cap; --st) {
+        int32_t rows[8];
+        const int count = 1 + rnd() % 7;
+        for (int r = 0; r < count; ++r) rows[r] = r == 0 && pos > 0 && pos < (int)hist.size() ? hist[pos] : (int32_t)(rnd() % alpha);
+        const int32_t bonus = rnd() % alpha;
+        for (Store* S : {&X, &Y, &Z}) append_step(S->u, pos, count, rows, bonus);
+        hist.resize(pos);
+        hist.insert(hist.end(), rows, rows + count);
+        hist.push_back(bonus);
+        pos += count;
+      }
+      // the next prompt: the first c ids of the prompt before (c anywhere up to its end), or all of it, or everything the unit holds
+      // (the prompt and the reply), then new ones
+      const int kind = rnd() % 3, held = (int)std::min<size_t>(H1.size(), cap);
+      std::vector<int32_t> H2 = kind == 2 ? hist : std::vector<int32_t>(H1.begin(), H1.begin() + (kind == 1 ? held : (int)(rnd() % (held + 1))));
+      const int c = (int)H2.size();
+      const auto T = stream(1 + rnd() % 500, alpha, 40);
+      H2.insert(H2.end(), T.begin(), T.end());
+      const int from = rnd() % (c + 1);  // the tail sent: from any position the mirror holds the prompt below
+      apply_set(X, 0, H2, false);
+      apply_set(Y, from, std::vector<int32_t>(H2.begin() + from, H2.end()), true);
+      check(same_unit(X, Y), "a tail with `whole` leaves the unit of the whole prompt's set: length, mirror, table", it);
+      // the control: a tail that starts at the unit's length, as a plain set, is no rewrite: the table keeps what the unit held and
+      // the gram that ends at the reply's last token is never indexed, so the unit is not the whole prompt's
+      if (kind == 2 && c == Z.u.len && c > held && c < cap) {
+        apply_set(Z, c, std::vector<int32_t>(H2.begin() + c, H2.end()), false);
+        ++cases, plain_differs += !same_unit(X, Z);
+      }
+    }
+    check(cases > 20 && plain_differs > cases / 2, "the control: a plain tail at the unit's end leaves another unit (else the comparison proves nothing)");
   }
 
   std::printf("%d checks, %d failed\n", checks, fails);

@@ -851,12 +851,21 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
 
 // ---- Model -----------------------------------------------------------------------------------------
 
-void Model::set_tokens(int pos0, int n, const int32_t* tokens) {
+void Model::set_tokens(int pos0, int n, const int32_t* tokens, bool mirror_whole) {
   auto& h = d_->hist;
   if (pos0 < 0 || n < 0) die("model: set_tokens(%d, %d)", pos0, n);
   d_->hist_ep[d_->cur_unit] = ++d_->tok_epoch;  // lookups hashed from the unit's earlier tokens are stale
   h.assign(pos0, n, tokens);
-  if (d_->spec && d_->spec->copy) d_->spec->copy->set_tokens(d_->cur_unit, pos0, n, tokens, d_->st);  // copy drafting's mirror
+  // copy drafting's mirror (mirror_whole: the tail of a history the mirror holds below pos0; the table as the whole history's)
+  if (d_->spec && d_->spec->copy) d_->spec->copy->set_tokens(d_->cur_unit, pos0, n, tokens, d_->st, mirror_whole);
+}
+
+std::vector<int32_t> Model::mirror_tokens(int n) {
+  if (!d_->spec || !d_->spec->copy || n <= 0) return {};
+  const copy::Index& ix = *d_->spec->copy;
+  if (d_->cur_unit < 0 || d_->cur_unit >= (int)ix.plan().size() || ix.plan()[d_->cur_unit].cap <= 0) return {};
+  CUDA_CHECK(cudaStreamSynchronize(d_->st));  // the sets and steps queued before it have written the mirror
+  return ix.tokens_copy(d_->cur_unit, n);
 }
 
 size_t Model::prefill_init(comm::Ring& ring) {

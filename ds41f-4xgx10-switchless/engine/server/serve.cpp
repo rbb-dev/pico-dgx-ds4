@@ -61,6 +61,7 @@
 #include "server/wait_note.h"
 #include "server/win_snaps.h"
 #include "server/resend.h"
+#include "server/pmirror.h"
 #include "server/vit_sched.h"
 
 #include <poll.h>
@@ -559,6 +560,9 @@ struct Session {
   double t_used = 0;  // unix time of its last request (kept sessions age out by it)
   double t_fin = 0;   // now_s() when its last request finished: a split's idle age counts from it (0: from the server's start)
   uint64_t flushed = 0;  // the LRU clock at its last flush to the disk tier (flush_idle)
+  // copy drafting with DSGB10_COPY_DELTA (pmirror.h): the number of the set (kCmdTokens) that last wrote this history into a slot's
+  // mirrors, 0 for none. Not kept over a restart (the mirrors are not either).
+  uint64_t tok_gen = 0;
 };
 
 // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
@@ -714,6 +718,22 @@ class Server {
                   o.kv_split_pass_ms, o.kv_split_budget);
     }
     engram_set_mib_ = engram_goal_mib_ = o.engram_mib;
+    {  // DSGB10_COPY_DELTA (pmirror.h): only rank 0 reads it; the other ranks follow the command
+      const char* e = std::getenv(pmirror::kEnv);
+      pm_mode_ = pmirror::mode_from(e);
+      if (pm_mode_ < 0) die("%s=%s: 0, 1 or 2", pmirror::kEnv, e);
+      pm_img_.resize(slot_.size());
+      if (pm_mode_ > 0 && !model::copy::mode())
+        std::printf("serve: %s=%d changes nothing: copy drafting is off, and a prompt's tokens go from 3 positions under its restart point as "
+                    "ever\n", pmirror::kEnv, pm_mode_);
+      else if (pm_mode_ == pmirror::kOn)
+        std::printf("serve: %s=1: a request's prompt goes to the ranks from the first position their copy mirrors of its slot do not hold "
+                    "(the whole prompt when the slot held another history, or a rank's record of it differs); each rank makes the mirror's "
+                    "table from its own mirror as the whole prompt makes it\n", pmirror::kEnv);
+      else if (pm_mode_ == pmirror::kAudit)
+        std::printf("serve: %s=2 (the audit, a test setting): the whole prompt goes as with 0, and every rank reads its copy mirror back and "
+                    "compares it with the prompt below the position 1 would send from: one pmirror-audit line a rank a request\n", pmirror::kEnv);
+    }
 #ifdef DSGB10_TEST_FAULTS
     if (const char* g = std::getenv("DSGB10_LOAN_GATE")) {  // the same values as CONFIG test_loan_gate: 0 the build's rule, 1 not asked for, 2 the old gate
       test_loan_gate_ = std::max(0, std::min(2, std::atoi(g)));
@@ -958,6 +978,7 @@ class Server {
         *e = x.h;
       }
     }
+    mirror_note(pm_, c);  // the copy mirrors' records: the slot, and the steps the command runs (pmirror.h)
     bcast(ring_, c);
     wd_.started = now_s();  // a state command is watched as a step is (a rank that waits in a state operation for a partner ends with the watchdog's line)
     apply_ops(m_, c);
@@ -2626,10 +2647,21 @@ class Server {
       Cmd c{};
       c.op = kCmdTokens;
       c.slot = s;
-      // copy drafting (model/copy.h) keeps the whole conversation's tokens, so a unit whose session came from the store or
-      // another slot has the right history before pos0: the whole prompt goes
-      c.pos0 = model::copy::mode() ? 0 : std::max(0, q - 3);
+      // copy drafting (model/copy.h) keeps the whole conversation's tokens in the slot's mirror on every rank, so a slot whose
+      // session came from the store or another slot needs the whole prompt. With DSGB10_COPY_DELTA a slot whose mirrors are known to
+      // hold the prompt's start gets the rest only (pmirror.h: the slot's record names the set that last wrote src's history)
+      std::vector<pmirror::Span> img;
+      for (const fe::ImageSpan& sp : f.rq.spans) img.push_back({(int32_t)sp.start, (int32_t)sp.rows});
+      pmirror::Ask ask;
+      ask.on = pm_mode_ > 0, ask.copy = model::copy::mode() != 0, ask.n = n, ask.q = q;
+      ask.common = src ? parted : 0, ask.src_gen = src ? src->tok_gen : 0;
+      ask.held = pm_.get(s), ask.held_img = &pm_img_[s], ask.img = &img;
+      c.pos0 = pmirror::send_from(ask);
       c.n = n - c.pos0;
+      if (ask.on && ask.copy) {
+        c.mir_gen = ++pm_gen_;  // this set's number: every rank records it with the slot, and S keeps it below
+        if (c.pos0 > 0) c.mir_base = ask.held.gen, c.mir_audit = pm_mode_ == pmirror::kAudit;
+      }
       if (v.size() > (size_t)kMaxOps) die("serve: %zu state operations for one command", v.size());
       c.n_ops = (int)v.size();
       std::copy(v.begin(), v.end(), c.ops);
@@ -2643,11 +2675,20 @@ class Server {
       issue(c);
       m_.mark(1);
       if (fork_base_ >= 0) split_note(fork_base_), fork_base_ = -1;  // the fork's setup is done: its base, left alone above the fork point, is split again
-      std::vector<int32_t> t(prompt.begin() + c.pos0, prompt.end());
+      const double t_tok = now_s();
+      // c.pos0; 0 when the command names a set (mir_base) and a rank's record of the slot differs, or for the audit: the whole prompt
+      const TokensFirst tf = tokens_first(ring_, c, pm_, 0);
+      std::vector<int32_t> t(prompt.begin() + tf.from, prompt.end());
       for (const fe::ImageSpan& sp : f.rq.spans)  // vision: image positions are dead to Engram (-1)
-        for (int k = std::max<int>(sp.start, c.pos0); k < (int)(sp.start + sp.rows); ++k) t[k - c.pos0] = -1;
+        for (int k = std::max<int>(sp.start, tf.from); k < (int)(sp.start + sp.rows); ++k) t[k - tf.from] = -1;
       bcast_payload(ring_, t.data(), t.size() * 4, 0);
-      m_.set_tokens(c.pos0, c.n, t.data());
+      tokens_set(m_, c, tf, t.data(), pm_, 0);
+      pm_img_[s] = std::move(img);
+      S->tok_gen = c.mir_gen;  // 0 without DSGB10_COPY_DELTA: no later request finds this history in a mirror
+      if (g_log_detail && ask.copy)  // one line a set with any setting, so two settings' times are read from the same line
+        std::printf("serve: req %llu pmirror: slot %d, prompt %d, restart %d: tokens sent from %d (%d ids) in %.3f ms%s\n",
+                    (unsigned long long)h.req_id, s, n, q, tf.from, n - tf.from, 1e3 * (now_s() - t_tok),
+                    c.mir_base && !tf.agreed ? "; a rank's record of the slot differed" : c.mir_audit ? "; the audit" : "");
       if (!f.rq.spans.empty()) images(f, s, sid, base);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
@@ -3811,6 +3852,7 @@ class Server {
     const double t_dec = now_s();
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
+    mirror_note(pm_, e);  // each entry's steps write its slot's copy mirror from its position on (pmirror.h)
     uint64_t ctl = 0;  // rank 0's control word (ctl_word.h): the entries' cancel bits are 32 + k, the pause and the rides are in the low half
     RideWatch rw;
     RideSplit rs;
@@ -4493,6 +4535,12 @@ class Server {
   uint32_t copy_chance_[4] = {};
   bool join_incomplete_ = false;  // unspill's join left a list entry below `upto` a slot: the request waits as the units of its read
   int fork_base_ = -1;  // a fork's base, put back on the pending list when the fork's setup is done
+  // copy drafting with DSGB10_COPY_DELTA (pmirror.h): rank 0's records of the slots' mirrors (every rank keeps the same from the
+  // commands), the images of the prompt each slot's mirror was last set with, the sets' counter, the variable's mode
+  pmirror::Book pm_;
+  std::vector<std::vector<pmirror::Span>> pm_img_;
+  uint64_t pm_gen_ = 0;
+  int pm_mode_ = 0;
   il::JoinCost jc_;                // the per-piece times of a return: taken back, exchanged, read from the SSD (interleave.h)
   JoinAsk join_ask(uint64_t sid, int fac, uint64_t base, int need, const PromptRef& pr) {
     JoinAsk a;

@@ -15,6 +15,7 @@
 #include "model/copy.h"
 #include "model/model.h"
 #include "server/mem_watch.h"
+#include "server/pmirror.h"
 
 namespace srv {
 
@@ -188,6 +189,13 @@ struct Cmd {
   // when the run is formed, from the entries and the row limit, and the command carries it, so every rank takes the same entries in the same
   // step. Entry k is in group k % groups. The run's first step (a given step, one row each) takes every entry.
   int32_t groups = 1;
+  // kCmdTokens under copy drafting with DSGB10_COPY_DELTA (pmirror.h; all 0: the tokens as ever). mir_gen: the number of this set
+  // of the slot's tokens, which every rank records with the slot. mir_base != 0: the payload is the prompt's tail from pos0,
+  // meant for mirrors that hold set mir_base's tokens below pos0: every rank first says whether its record of the slot agrees
+  // (tokens_first), and when one does not the payload is the whole prompt [0, pos0 + n) instead. mir_audit: the whole prompt
+  // goes in any case, and every rank compares its mirror below pos0 with it (a test instrument).
+  uint64_t mir_gen = 0, mir_base = 0;
+  int32_t mir_audit = 0;
 };
 
 Cmd bcast(comm::Ring& ring, const Cmd& mine);
@@ -196,6 +204,22 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine);
 void apply_ops(model::Model& m, const Cmd& c);
 // rank 0's payload of nbytes, to every rank (in pieces of 64 KiB, the bootstrap sockets' limit)
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
+// The copy mirrors' records (pmirror.h), kept by every rank from the commands it runs: c's slot, and the steps c runs from
+// c.pos0 (the mirror is theirs from there on); a batch's entries, each in its slot from its pos0.
+struct BatchEntry;
+void mirror_note(pmirror::Book& b, const Cmd& c);
+void mirror_note(pmirror::Book& b, const std::vector<BatchEntry>& e);
+// kCmdTokens, every rank, after c's state operations and before the payload: the first position of the payload. c.pos0, unless
+// c names a set the mirrors must hold (mir_base) and a rank's record of the slot does not agree (one host all-gather of every
+// rank's answer; rank 0 says which rank's), or c is the audit's: then 0, the whole prompt.
+struct TokensFirst {
+  int from = 0;
+  bool agreed = false;  // c.mir_base, and every rank's record agrees
+};
+TokensFirst tokens_first(comm::Ring& ring, const Cmd& c, const pmirror::Book& b, int rank);
+// kCmdTokens, every rank, with the payload t (positions [f.from, c.pos0 + c.n)): the audit's comparison, the tokens set
+// (Model::set_tokens; a tail makes the mirror's table as the whole prompt's), the slot's record.
+void tokens_set(model::Model& m, const Cmd& c, const TokensFirst& f, const int32_t* t, pmirror::Book& b, int rank);
 model::Ctl to_ctl(const Cmd& c);
 
 // kCmdWindow on this rank: Model::window_open / window_close's status (the same on every rank), once the command's state

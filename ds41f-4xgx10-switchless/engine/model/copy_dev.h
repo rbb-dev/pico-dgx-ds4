@@ -49,7 +49,10 @@ class Index {
   // The unit's history from pos0 on is these n tokens (host memory): written to the mirror and indexed. A rewrite below
   // the history's length (a new request on the unit) makes the table again from the kept tokens; positions past the
   // mirror's cap are ignored. Ordered on s, so after the steps already queued.
-  void set_tokens(int unit, int pos0, int n, const int32_t* tokens, cudaStream_t s);
+  // whole: the mirror holds the history's first pos0 tokens already and only its tail came (server/pmirror.h): the tail is
+  // written and the kernels run with the arguments of a set of the whole history from 0 (copy.h set_plan), so the unit's
+  // length and table are that set's.
+  void set_tokens(int unit, int pos0, int n, const int32_t* tokens, cudaStream_t s, bool whole = false);
   // Test hooks: the unit's view and table copied to the host, and the matcher run on the device.
   Unit view(int unit) const;
   std::vector<uint32_t> table_copy(int unit) const;

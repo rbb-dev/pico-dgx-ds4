@@ -95,15 +95,15 @@ Index::~Index() {
   cudaFree(stage_);
 }
 
-void Index::set_tokens(int unit, int pos0, int n, const int32_t* tokens, cudaStream_t s) {
-  if (unit < 0 || unit >= (int)plan_.size() || plan_[unit].cap <= 0 || pos0 < 0 || n <= 0) return;
-  n = std::min(n, plan_[unit].cap - pos0);
-  if (n <= 0) return;
-  CUDA_CHECK(cudaMemcpyAsync(host_[unit].tok + pos0, tokens, (size_t)n * 4, cudaMemcpyHostToDevice, s));
-  k_set_prep<<<1, 1, 0, s>>>(dev_, unit, pos0, n, flag_);
+void Index::set_tokens(int unit, int pos0, int n, const int32_t* tokens, cudaStream_t s, bool whole) {
+  if (unit < 0 || unit >= (int)plan_.size()) return;
+  const SetPlan p = set_plan(pos0, n, plan_[unit].cap, whole);  // whole: the kernels of a set of [0, pos0 + n), the tail alone copied
+  if (p.count <= 0) return;
+  if (p.copy > 0) CUDA_CHECK(cudaMemcpyAsync(host_[unit].tok + pos0, tokens, (size_t)p.copy * 4, cudaMemcpyHostToDevice, s));
+  k_set_prep<<<1, 1, 0, s>>>(dev_, unit, p.from, p.count, flag_);
   const int blocks = std::min(1024, (int)((((size_t)host_[unit].mask + 1) + kThreads - 1) / kThreads));
   k_set_clear<<<blocks, kThreads, 0, s>>>(dev_, unit, flag_);
-  k_set_index<<<std::min(1024, (n + kThreads - 1) / kThreads + 1), kThreads, 0, s>>>(dev_, unit, pos0, n, flag_);
+  k_set_index<<<std::min(1024, (p.count + kThreads - 1) / kThreads + 1), kThreads, 0, s>>>(dev_, unit, p.from, p.count, flag_);
   CUDA_CHECK(cudaGetLastError());
 }
 

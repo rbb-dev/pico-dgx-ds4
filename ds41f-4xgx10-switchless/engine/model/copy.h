@@ -3,6 +3,7 @@
 // step; the target verifies them as it verifies the chain's, so only which drafts are verified changes, never a token.
 // Host and device share these functions (CPY_HD); a hit is compared with the tail, so a collision is a miss, never a wrong copy.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -519,6 +520,23 @@ CPY_HD inline void append_step(Unit& u, int pos0, int count, const int32_t* rows
   u.tok[pos0 + count] = bonus;
   u.len = pos0 + count + 1;
   index_range(u, pos0, pos0 + count - 1);
+}
+
+// What a set of the unit's tokens [pos0, pos0 + n) does on a mirror of cap positions (Index::set_tokens): `copy` tokens go to the
+// mirror at pos0, and the kernels run over [from, from + count) (count 0: nothing is done). whole: the caller sent only the tail
+// of a history whose first pos0 tokens the mirror holds already, and the kernels run as a set of the whole history [0, pos0 + n)
+// runs them, so the length and the table come out as that set's (server/pmirror.h).
+struct SetPlan {
+  int copy = 0, from = 0, count = 0;
+};
+inline SetPlan set_plan(int pos0, int n, int cap, bool whole) {
+  SetPlan p;
+  if (cap <= 0 || pos0 < 0 || n <= 0) return p;
+  const long long end = std::min<long long>((long long)pos0 + n, cap);
+  p.copy = end > pos0 ? (int)(end - pos0) : 0;
+  if (whole) p.from = 0, p.count = (int)end;
+  else p.from = pos0, p.count = p.copy;
+  return p;
 }
 
 // ---- memory ------------------------------------------------------------------------------------------------

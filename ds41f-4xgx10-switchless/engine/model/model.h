@@ -427,7 +427,13 @@ class Model {
   // fresh decoder rings, and samples that replay's last row. Those 128 positions must have run through
   // CED chunks of one run (each chunk starting where the one before ended), P >= 128. Of the snapshots
   // only one at P covers the decoder layers; the others hold the encoder layers' rings only.
-  void set_tokens(int pos0, int n, const int32_t* tokens);
+  // The current slot's tokens at positions [pos0, pos0 + n): the Engram's history, and copy drafting's mirror.
+  // mirror_whole (server/pmirror.h): the caller sends only the tail of a history whose first pos0 tokens the slot's mirror holds
+  // already; the mirror takes the tail and its length and table are made as a set of the whole history from 0 makes them.
+  void set_tokens(int pos0, int n, const int32_t* tokens, bool mirror_whole = false);
+  // The first n tokens of the current slot's copy mirror (fewer when it holds fewer positions; none without copy drafting), read
+  // back from the device after the stream's queued work. A test instrument (DSGB10_COPY_DELTA=2): it waits for the device.
+  std::vector<int32_t> mirror_tokens(int n);
   // Vision (docs/vision.md): image spans [lo[i], hi[i]) of the current slot's sequence, whose rows are flight `key`'s in the
   // store (image_take, image_fill): used by its prefill chunks until set_images(0, ...) (which leaves the rows where they
   // are): the rows replace the embeddings there, the span routes with ffn.gate.bias_vl and Engram leaves it alone. The

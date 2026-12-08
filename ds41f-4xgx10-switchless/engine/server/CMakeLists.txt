@@ -109,6 +109,9 @@ add_executable(win_snaps_test tests/win_snaps_test.cpp)
 # resend.h: the restart a window snapshot gives, and the snapshot a prompt of even length leaves for itself sent again (host only)
 add_executable(resend_point_test tests/resend_point_test.cpp)
 
+# pmirror.h: the prompt's tokens under copy drafting with DSGB10_PMIRROR: what rank 0 sends, the ranks' records, a record out of step (host only)
+add_executable(pmirror_test tests/pmirror_test.cpp)
+
 # wait_note.h: what a request that waits for memory says and when; frames.h's kWait frame and the versions that get it (host only)
 add_executable(wait_note_test tests/wait_note_test.cpp)
 

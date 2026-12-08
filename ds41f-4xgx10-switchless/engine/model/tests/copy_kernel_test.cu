@@ -1,7 +1,8 @@
 // Copy drafting on a GB10 (the CMake target copy_kernel_test; one rank, no ring, no weights; allocations of a few MiB):
 // the device's mirror, table and lookups against the host reference of model/copy.h, bit for bit. The device builds the
 // table with parallel writers (atomicMax) where the host indexes in order: the tables must come out equal. Random
-// streams, repetitive streams, a rewrite at a lower position, decode appends, and lookups with chain drafts.
+// streams, repetitive streams, a rewrite at a lower position, decode appends, lookups with chain drafts, and a prompt's
+// tail set on a mirror that holds the rest (set_tokens' whole).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -172,6 +173,20 @@ int main() {
     CUDA_CHECK(cudaStreamSynchronize(s));
     h.set(p, T);
     same_state(ix, unit, h, "rewrite: the length", it);
+
+    // a prompt's tail on a mirror that holds the rest (set_tokens' whole, server/pmirror.h): the next prompt keeps the first c
+    // tokens the unit holds and goes on otherwise; only its tokens from `from` on are given, and the unit must come out as the
+    // host's set of the whole prompt from 0: the length, the table, the mirror
+    {
+      const int c = rnd() % (h.u.len + 1), from = rnd() % (c + 1);
+      std::vector<int32_t> H2(h.tok.begin(), h.tok.begin() + c);
+      const auto T2 = stream(1 + rnd() % 900, alpha, 30);
+      H2.insert(H2.end(), T2.begin(), T2.end());
+      ix.set_tokens(unit, from, (int)H2.size() - from, H2.data() + from, s, true);
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      h.set(0, H2);
+      same_state(ix, unit, h, "a tail with whole: the length of the whole prompt's set", it);
+    }
   }
   std::printf("%ld lookups compared, %ld with a proposal\n", total_q, hits);
   check(hits > 300, "the streams have copies to find (a test that finds none tests nothing)");

@@ -297,6 +297,48 @@ void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
   }
 }
 
+void mirror_note(pmirror::Book& b, const Cmd& c) {
+  b.use(c.slot);
+  if (c.op == kCmdStep || c.op == kCmdRows || c.op == kCmdDecode) b.stepped(b.cur, c.pos0);
+}
+void mirror_note(pmirror::Book& b, const std::vector<BatchEntry>& e) {
+  for (const BatchEntry& x : e) b.stepped(x.slot, x.pos0);
+}
+
+TokensFirst tokens_first(comm::Ring& ring, const Cmd& c, const pmirror::Book& b, int rank) {
+  TokensFirst f;
+  f.from = c.pos0;
+  if (!c.mir_base) return f;
+  pmirror::Vote all[4];
+  const pmirror::Vote mine = pmirror::vote(b.get(b.cur), c.mir_base, c.pos0);
+  ring.allgather_host(&mine, all, sizeof mine, comm::kCallMirror);
+  f.agreed = pmirror::agreed(all, 4);
+  if (!f.agreed && rank == 0)
+    for (int r = 0; r < 4; ++r)
+      if (!all[r].ok)
+        std::printf("pmirror: slot %d: the prompt's tail from %d is for mirrors that hold set %llu; rank %d's record is set %llu, %d "
+                    "positions: the whole prompt goes\n",
+                    b.cur, c.pos0, (unsigned long long)c.mir_base, r, (unsigned long long)all[r].gen, all[r].len);
+  if (!f.agreed || c.mir_audit) f.from = 0;
+  return f;
+}
+
+void tokens_set(model::Model& m, const Cmd& c, const TokensFirst& f, const int32_t* t, pmirror::Book& b, int rank) {
+  const int n = c.pos0 + c.n - f.from;
+  if (c.mir_audit && f.agreed) {  // t is the whole prompt: this rank's mirror below c.pos0 must be its first c.pos0 tokens already
+    const std::vector<int32_t> have = m.mirror_tokens(c.pos0);
+    const int k = (int)have.size(), d = pmirror::first_diff(have.data(), t, k);
+    if (d == k)
+      std::printf("pmirror-audit: rank %d slot %d: a tail from %d: the mirror's first %d positions equal the prompt's\n", rank, b.cur,
+                  c.pos0, k);
+    else
+      std::printf("pmirror-audit: rank %d slot %d: a tail from %d: the mirror DIFFERS at position %d (it holds %d, the prompt %d)\n",
+                  rank, b.cur, c.pos0, d, have[d], t[d]);
+  }
+  m.set_tokens(f.from, n, t, c.mir_base != 0 && f.from > 0);
+  b.set(b.cur, c.mir_gen, f.from + n);
+}
+
 model::Ctl to_ctl(const Cmd& c) {
   model::Ctl t{};
   t.op = model::kOpStep;
@@ -1156,9 +1198,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
   bool prof = false;
   int32_t sampled[model::kMaxRows];
+  pmirror::Book mirrors;  // this rank's records of the slots' copy mirrors, from the commands (pmirror.h)
   for (;;) {
     const Cmd c = bcast(ring, Cmd{});
     if (c.op == kCmdStop) break;
+    mirror_note(mirrors, c);
     NVTX_RANGE("cmd %d pos0 %d rows %d n %d", c.op, c.pos0, c.rows, c.n);
     if ((c.flags & model::kFlagProfile) && !prof) {
       CUDA_CHECK(cudaProfilerStart());
@@ -1177,17 +1221,20 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdBatch || c.op == kCmdSpecBatch) {
       std::vector<BatchEntry> e(c.n);
       bcast_payload(ring, e.data(), e.size() * sizeof(BatchEntry), rank);
+      mirror_note(mirrors, e);
       if (c.op == kCmdSpecBatch) spec_batch_loop(m, c, e, wd, nullptr);
       else batch_loop(m, c, e, wd, nullptr);
     } else if (c.op == kCmdBatchTf) {
       std::vector<BatchEntry> e;
       std::vector<std::vector<int32_t>> t;
       bcast_tf(ring, c, e, t, rank);
+      mirror_note(mirrors, e);
       batch_tf_loop(m, c, e, t, wd, nullptr);
     } else if (c.op == kCmdTokens) {
-      std::vector<int32_t> t(c.n);
+      const TokensFirst f = tokens_first(ring, c, mirrors, rank);  // c.pos0; 0 when the whole prompt goes (pmirror.h)
+      std::vector<int32_t> t(c.pos0 + c.n - f.from);
       bcast_payload(ring, t.data(), t.size() * 4, rank);
-      m.set_tokens(c.pos0, c.n, t.data());
+      tokens_set(m, c, f, t.data(), mirrors, rank);
     } else if (c.op == kCmdImages) {
       if (c.n <= 0) {
         m.set_images(0, nullptr, nullptr, 0);
