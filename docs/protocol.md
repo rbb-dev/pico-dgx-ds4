@@ -187,9 +187,9 @@ it, and its `DONE` has no `DoneTail`. On a connection of version 4, 5 or 6 each 
 
 | Reason | When (rank 0) | Front-end's answer |
 |---|---|---|
-| 7 `REFUSED` | a value no request may have (sampling out of range, `max_new_tokens` 0, more stop ids than it takes, an id past the vocabulary, an image span not on its placeholders); a pixel request it cannot encode (a grid past the encoder's limits, no encoder, no work area) | 400 `invalid_request_error` |
+| 7 `REFUSED` | a value no request may have (sampling out of range, `max_new_tokens` 0, more stop ids than it takes, an id past the vocabulary, an image span not on its placeholders); a pixel request it cannot encode (a grid past the encoder's limits, no encoder) | 400 `invalid_request_error` |
 | 8 `TOO_LONG` | the prompt does not fit the context the engine allows now (`a prompt of N tokens does not fit the context of M`: with `extend` 0 below `HELLO`'s `max_context`); the pool cannot hold the request in an idle engine; the pool cannot hold one conversation of the longer window it needs | 400 `invalid_request_error`, the text after `prompt is too long: `, code `context_length_exceeded` on the OpenAI routes |
-| 9 `UNAVAILABLE` | the engine is stopping; the ranks failed three times in a row to make a longer window for want of device memory | 503 with `Retry-After` (Anthropic's `overloaded_error`) |
+| 9 `UNAVAILABLE` | the engine is stopping; the ranks failed three times in a row to make a longer window for want of device memory; a pixel request while the image encoder has no work area (it could not be taken at the start) | 503 with `Retry-After` (Anthropic's `overloaded_error`) |
 | 4 `ERROR` | a failure (the image encoder's ranks disagree, a window that is not open) | 500 |
 | 5 `TOO_LARGE` | a frame over `--frame-stage-mib` | 413 (Anthropic's `request_too_large`) |
 

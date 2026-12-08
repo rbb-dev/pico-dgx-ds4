@@ -94,7 +94,7 @@ struct DoneHeader {              // 56 bytes
 - The server's stop ends every request: one that has sent no token ends `UNAVAILABLE`, "the server
   is stopping" (its client may send it again after the next start); one that has sent tokens ends
   `CANCELLED` with its `DoneTail`, as a cancel does.
-- Sampling: `temperature` scales logits; then `top_k`, then `top_p` filter; the seed makes a request
+- Sampling: `temperature` scales logits (as max(temperature, 1e-5), DeepSeek's reference sampler's floor); then `top_k`, then `top_p` filter; the seed makes a request
   reproducible on its own (one RNG stream per request). Greedy (`temperature == 0`) ignores the rest.
 - With `LOGPROBS`, `TOKENS` carries the log-probability of each sampled id under the distribution it
   was sampled from (after temperature, before top-k/top-p), and, if `n_top_logprobs > 0`, the top

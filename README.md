@@ -57,7 +57,8 @@ contexts to 4M tokens, images and video, and one page to watch and tune it. Each
 - **A conversation cache on the SSDs.** Idle conversations are written to the SSDs in the background, each Spark keeping one
   quarter of each on its own drive, so their memory can be reused without losing them. A conversation that returns comes back
   from memory if nothing used its space, otherwise from the four SSDs at once. Idle conversations are also checkpointed, so after a
-  crash they come back (and, with pico-dgx-ds4's kept sessions, after a planned restart of the same build)
+  crash they come back where they stood, the last reply included (and, with pico-dgx-ds4's kept sessions, after a planned restart of
+  the same build)
   ([The SSD tier](#the-ssd-tier-the-split-cache-and-crash-checkpoints)).
 - **Long prompts that do not stall other users.** A long prompt is processed in pieces between the decoding users' steps, so
   they keep generating while it runs; the piece size follows the decoders' measured step time
@@ -298,7 +299,7 @@ nothing to read.
 | `DSGB10_WIDE_EXACT=95` | steps of 17 to 128 rows compute each row with the arithmetic of a step of at most 16 rows (bits: 1 wq_a, wkv and wq_b, 2 wo_a and wo_b, 4 the gate, 8 the MoE, 16 the Engram's GEMV, 64 the row-group kernels that read each weight once; 95 all of them). `0` turns it off; every Spark must have the same setting |
 | `DSGB10_WIDE_EXACT_MT=2` | with `DSGB10_WIDE_EXACT` bit 64: wo_b's row-group kernel takes 2 tiles of 8 weight rows a warp (`1`: one tile); the same bits |
 | `DSGB10_WIDE_EXACT_SH=1` | with `DSGB10_WIDE_EXACT` bits 8 and 64: the shared expert's tasks of the row-group MoE run on the side stream beside the gate and the router, as `DSGB10_WIDE_SH` does for the plain body. Unset it follows `DSGB10_WIDE_SH`; `0` keeps them inside the routed up kernel. The same bits; a value other than 0 or 1 stops the start ([`docs/batching.md`](docs/batching.md#exact-shared-steps)) |
-| `DSGB10_WIDE_EXACT_RS=1` | with `DSGB10_WIDE_EXACT` bit 64: the four exact wide FP8 GEMVs write the step's activations once as a tile in the tensor cores' operand order and run the slice-serial kernel (no split-K reduction); the same bits; `0` turns it off |
+| `DSGB10_WIDE_EXACT_RS=1` | with `DSGB10_WIDE_EXACT` bit 64: the four exact wide FP8 GEMVs write the step's activations once as a tile in the tensor cores' operand order and run the slice-serial kernel (no split-K reduction); the same bits; `0` turns it off. `2` (not a default) chooses per site and step size whichever of the two kernels the kernel test timed faster (past 96 rows every site takes the slice-serial one, as `1` does); the same bits, and each Spark's own choice |
 | `DSK_MOE_DOWN=1` | with `DSGB10_WIDE_EXACT` bits 8 and 64: the exact MoE's down projection with a tile's work in one warp and its weights brought into shared memory by bulk asynchronous copies, two blocks an SM; the same bits; `0` turns it off |
 | `DSGB10_MOVE_CHECK=1` | the store's move check: when the store moves a conversation's chunks, every moved pair is summed on the device and the rank stops if a pair differs, instead of going on with wrong data; it costs time only inside a move, never in a step. `0` turns it off |
 | `DSK_DOWN16=1` | the experts' down kernel of steps of 9 to 16 rows with one warp a tile, no shared-memory fold and no block barrier (`k_moe_down_t16`); the same bits (48 of 48 kernel cases). Steps of 9 to 16 rows -1.0 to -1.2 ms (two runs against the kernel before) |
@@ -337,7 +338,7 @@ The served settings are the front end's defaults, so the line above names only w
 DeepSeek-V4.1-Flash-1017's, rendered and read by DeepSeek's deepseek-recipe on every route; `--model-name deepseek-v4.1-flash-1017` (the name
 `/v1/models` lists; the same name with `-ablit` is served beside it), thinking on when a request does not say (`--no-thinking`
 turns it off; a request that names no effort gets deepseek-recipe's default, `high`), `--temperature 1.0`, `--top-p 1.0` (DeepSeek's
-documented default for this model), `--max-tokens 1048576` and `--front-mib 840` are each the default, and the measurements of this
+documented default for this model in thinking mode, [API reference](https://api-docs.deepseek.com/api/create-chat-completion)), `--max-tokens 1048576` and `--front-mib 840` are each the default, and the measurements of this
 README are of them, except that they were taken while the top_p default was 0.95. `--tokenizer` is the checkpoint's
 `tokenizer.json` (its default path exists only on the machine the front-end was written on, so a start without it fails).
 `--api-key-file` makes `/v1` and the dashboard require the key (without it requests are not authenticated), `--listen` is the
@@ -368,9 +369,20 @@ equal. What a request does not name follows the served settings, as on the chat 
 thinking on the temperature is 1.0 whatever the request names and top_p is at least 0.95 (a lower value is taken as 0.95); with
 thinking off top_p is 1.0 and the temperature is the request's (0 is greedy). A value the mode ignores is accepted, not refused, as
 DeepSeek's API accepts it; a temperature outside 0 to 2 or a top_p outside (0, 1] is refused with a 400, so top_p 0 is an error, not
-greedy sampling. The Responses object echoes the temperature and top_p the request named. Any `model` value runs the served model, and `NAME-ablit`
+greedy sampling. The Responses object echoes the temperature and top_p the request named. In the engine a temperature above 0
+samples at max(T, 1e-5), as DeepSeek's reference sampler does ([`inference/model.py`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/inference/model.py),
+`sample()`), so a very small temperature no longer overflows the sampler. A row whose logits are none of them finite (a numerical
+fault) sends no token: the request ends with an error at that row and its conversation is not kept. Any `model` value runs the served model, and `NAME-ablit`
 the abliterated one. A web-search server tool in a request is dropped, not run. `count_tokens` counts the prompt the request would
 render (system, tools, messages); an image counts as one token there, though once the media worker has read it it takes many rows.
+
+A request the engine will not run is answered as the client's error or as a wait, not as a server fault (500), so clients do not
+send it again unchanged: a prompt past the context the engine allows, or one the store cannot hold, is a 400 that says "prompt is
+too long: N tokens > M maximum" (`context_length_exceeded` on the OpenAI routes); a value out of range or an image the encoder cannot
+take is a 400 `invalid_request_error`; an engine that is stopping, has no room for a larger window or has no image work area answers
+503 with `Retry-After`. A stream's headers wait up to a second for the engine's first answer, so a refusal that comes at once gets
+its own status; a later one ends the open stream with the route's error event
+([`docs/protocol.md`](docs/protocol.md#a-request-the-engine-will-not-run)).
 
 Log-probabilities: on `/v1/chat/completions` `logprobs: true`, with `top_logprobs` 0 to 20, gives each answer token's in
 `choices[].logprobs.content` and each reasoning token's in `logprobs.reasoning_content` (DeepSeek's name), whole or streamed; on
@@ -427,7 +439,7 @@ repository changed in the engine is [`docs/engine.md`](docs/engine.md).
 | `--wait-bound-ms N` (2,000; 0: no turns) | the longest a request goes without a token while others decode. When more requests decode than a step holds, the request longest without a token goes first and a turn ends on the clock so that this bound holds: at 32 users the longest gap is 1.996 s, at 24 users 1.936 s |
 | `--slice N` (unset) | a test control: the older turn rule, turns of N tokens (0: no turns). Without it the turn rule of `--wait-bound-ms` runs |
 | `--spec-cost C1,dC,Cdraft` (16.06,2.77,2.73) | the one-user gate's prices in ms: a step of one row, each further row, the draft pass; measured on the served step (18.79 ms with the draft pass): code at one user -0.47 % decode time |
-| `--kv-split off\|tiered\|max` (tiered), `--kv-split-high N`, `--kv-split-low N`, `--kv-split-after-s S` (0), `--kv-split-budget N` (16), `--kv-split-ride-ms N` (250), `--kv-split-ride-pieces N` (4) | the split cache ([The SSD tier, the split cache](#the-ssd-tier-the-split-cache-and-crash-checkpoints)) |
+| `--kv-split off\|tiered\|max` (tiered), `--kv-split-high N`, `--kv-split-low N`, `--kv-split-after-s S` (0), `--kv-split-budget N` (16; at least 2, one end bookmark), `--kv-split-ride-ms N` (250), `--kv-split-ride-pieces N` (4) | the split cache ([The SSD tier, the split cache](#the-ssd-tier-the-split-cache-and-crash-checkpoints)) |
 | `--disk-gib G` (512; 32 in the other modes; 0: no tier), `--ssd-flush-s S` (30), `--keep-days D` (30), `--keep-gib G` (0; the units pass `KEEP_GIB`, 64 here) | the SSD tier: its size at most (each rank offers its free space less 32 GiB), the spacing of crash checkpoints, how long an unused conversation is kept, how much a planned stop keeps; size and expiry live on the dashboard |
 | `--table-file PATH`, `--table-save-s S` (30), `--table-days N` (7) (front-end) | the session table's file, kept across a restart so the front-end finds its conversations; how often a changed table is saved, and how long an unused session is kept. The last two do nothing without `--table-file` |
 | `--max-ctx N` (4,194,304; 65,536 in the other modes), `--extend on\|off` (on), `--window-idle-s S` (0) | the window: to 4M, whether a conversation may go past 1M (live on the dashboard), after how many seconds with no request of its factor a larger window's memory goes back to the store (0: only when the store needs it) |
@@ -448,7 +460,7 @@ repository changed in the engine is [`docs/engine.md`](docs/engine.md).
 | `DSGB10_BATCH_CF=1`, `DSGB10_BATCH_TRIM=1`, `DSGB10_BATCH_TRIM_COST=a,b` | the draft count for several sessions: the MLP's survival in batch steps, the trim within 16 rows and its step cost, a + b x rows ms (19, 2.9 measured for batch steps) |
 | `--node-stats-port N` (engine, 9760), `--node-stats ADDR:PORT,...` (front-end) | each rank's node sampler and where the dashboard reads them; without the second the node-health panel is empty |
 | `DSGB10_COPY=1`, `DSGB10_COPY_TABLE=FILE`, `DSGB10_COPY_ADAPT=0` | copy drafting: rows on, the survival table (the same file on every Spark; the learner's starting values), the learner off (it is on with copy drafting) |
-| `DSGB10_COPY_DELTA=1` (not a default; rank 0's environment is enough) | with copy drafting on, a request's prompt goes to the Sparks from the first position their copy of its conversation's tokens does not hold, where every request sent the whole prompt (measured for the whole prompt on an earlier build: 12.6 ms a request at 1M tokens, 51.3 ms at 4M). Each Spark makes the copy's lookup table from its own copy as the whole prompt makes it, so the drafts and the reply do not change; a conversation on another line than its last, a fork on a line of its own and the first request after a restart send the whole prompt. `2` is a test setting: the whole prompt goes and every Spark compares its copy with it, one `pmirror-audit` line each ([`server/pmirror.h`](ds41f-4xgx10-switchless/engine/server/pmirror.h)) |
+| `DSGB10_COPY_DELTA=1` (off by default; rank 0's environment is enough) | with copy drafting on, a request's prompt goes to the Sparks from the first position their copy of its conversation's tokens may not hold, where every request sent the whole prompt (measured for the whole prompt on an earlier build: 12.6 ms a request at 1M tokens, 51.3 ms at 4M). Each Spark rebuilds the copy's lookup table from its own copy with the kernels the whole prompt runs, so the drafts and the reply do not change. Every rank checks its record of the line before the tokens go, and if one does not agree the whole prompt goes on every rank; a conversation on another line than its last, a fork on a line of its own and the first request after a restart send the whole prompt. `2` audits it: `1`'s path runs, then every Spark compares what it left (the length, the tokens, the table) with the whole prompt sent beside it, one `pmirror-audit` line a rank, and the request goes on with the whole prompt's state. The rule, the check on every rank and the setting's name are from pico-dgx-ds4's `0580fe6` by Pico ([`server/pmirror.h`](ds41f-4xgx10-switchless/engine/server/pmirror.h)) |
 | `--fan-tool PATH` (front-end) | the dashboard's COOLING AND CLOCK box runs this tool, which is `dgx-fan-fleet` (`status --json`, `set --json PROFILE`, `clock set --json LIMIT`); without it the box is absent |
 | `--dashboard-host NAME` (front-end) | a host name the dashboard answers to, besides its own addresses and localhost |
 | `--interleave-share P` (40), `--interleave-gap-ms N` (600), `--interleave-whole-rows N` (32,768), `--interleave-push-rows N` (131,072), `--interleave-burst-max-ms N` (1,000), `--no-interleave` | interleaved prefill; all live on the dashboard ([`docs/interleave.md`](docs/interleave.md#settings)) |
@@ -464,7 +476,10 @@ repository changed in the engine is [`docs/engine.md`](docs/engine.md).
 | `DSK_AMOE=0` | at one row, the MoE down kernel and the FFN's closing all-reduce keep their 8-row launches (by default they ask for the large-shared carveout and the all-reduce runs 64 threads, so the next weight ring fills during it) |
 | `DSK_HIDE2=<mask>` | the weight loads behind the collectives: 2 wq_b on two MMA tiles a warp at 2 to 8 rows, 8 an L2 prefetch behind the draft pass's collectives; 10 (default) both, 0 neither; any other value stops the start |
 | `DSGB10_CERT_SAMPLED=0` | with `DSGB10_CERT=1` (pico-dgx-ds4's): sampled rows keep the full head (by default they take the certified one) |
-
+| `DSK_SEL16=1`, `DSK_DOWN_F2=1`, `DSK_DOWN_F3=1` (off by default) | other forms of the expert kernels, each with the served form's bits: the 16-row up kernel with selector MMAs and 16-bit scale loads; the down kernel (`DSGB10_DOWN_NCH=4`) with the shared half-units first, or with a unit's scale groups loaded in one batch. Any value other than 0 or 1 stops the start |
+| `DSGB10_L2PF_SKIP=LO-HI[:WINDOWS]` (unset) | a measuring control: the L2 weight prefetch off in steps of LO to HI rows, in the windows listed (1 the FFN's all-reduce, 2 the attention's all-gather, 3 the attention, 4 its all-reduce; none: all four). Unset, the prefetch runs in every step, as served; a prefetch writes nothing the model reads, so the bits do not change; a value that does not parse stops the start. The idea is bonellisystems' (no prefetch in steps of more than 16 rows); here it is a control, not a served rule |
+| `DSGB10_RING_ACK_TIMEOUT=N` (14) | the ring's queue pairs' acknowledgement timeout exponent, 1 to 31: a try waits 4.096 µs x 2^N (14: 67 ms, about 0.47 s for all seven tries; 20: about 30 s). A link down longer than that with traffic in flight stops the engine; a larger value rides out a longer outage |
+| `DSGB10_RING_REPAIR=1` (off by default), `DSGB10_RING_REPAIR_S=S` (90), `DSGB10_RING_REPAIR_QUIET_MS=N` (1,000) | when a queue pair fails, the four ranks rebuild every queue pair in place and resend what may not have landed, instead of stopping; rank 0 leads the repair over a second, TCP ring. The ports must have been up for the quiet period before traffic resumes, and a rank out of service longer than S seconds stops. It needs the direct ring (`DSGB10_RING_DIRECT=1` or `2`) and the ring statistics off (`DSGB10_COMM_STATS` unset or 0); every rank must have the same setting, checked at the start |
 | `--front-now-mib N`, `--encoder-now-mib N` (0) | what the front-end and the image process hold when the engine reads memory at start; 0 takes their whole caps off the store |
 | `DSGB10_CKPT_STOP=1` | test only: the engine stops between the ranks' indexes and the server's at a crash checkpoint, to test the recovery |
 
@@ -521,6 +536,9 @@ start is refused, with the reason, when the store could not hold one conversatio
 Engram cache, the largest image request and the largest window, or when one of the engine's own lines already holds more
 than its cap; it warns when a Spark would be left under 2 GiB. While serving, each Spark reads its available memory every 10
 seconds and rank 0 logs `memory: rank R has X GiB available, under the G GiB left to the host; ...` at each new low under G.
+Every 10 minutes rank 0 also prints each rank's heap in use, its own token ids in memory and the available memory, so two lines
+an hour apart show where a rank's memory went; under steady traffic rank 0's host memory no longer grows with the number of
+conversations served ([`docs/operations.md`](docs/operations.md)).
 
 Without `--pool-free-gib`, `--pool-tokens N` sizes the store by a number of positions instead, and leaves nothing aside by
 this rule (no `--front-mib` needed).
@@ -685,7 +703,9 @@ the conversation below it.
 - **A return.** A ghost nobody took comes back with no read and no exchange: the conversation names the same chunk again.
   A ghost something took is read back: the four Sparks each read their quarter from their own SSD and exchange them (on a test
   build of the split cache, 64 pieces in 28.7 to 29.4 ms, about 0.46 ms a piece). RAM holds a conversation whole or not at all; the
-  four-fold saving is on the SSDs, where each Spark keeps a quarter.
+  four-fold saving is on the SSDs, where each Spark keeps a quarter. A return that finds no room while others decode waits for
+  the pool as a queued prompt does: the decoders run meanwhile, arrivals are held back so they do not take the room, and past a
+  bounded wait it is read at once; with nobody decoding it is read back to back ([`docs/split.md`](docs/split.md)).
 - **Eviction never writes.** Under pressure the allocator takes clean pieces only, last piece first (the end bookmark, then
   window bookmarks from the latest, then cache entries from the latest position down), and admission counts only chunks
   whose images exist. A take that still finds only plain pieces writes the piece's image first and waits for it
@@ -724,8 +744,10 @@ binary, other weights or other options, paths included, reads none of them and s
 
 While nothing runs and the tier has changed (at most every `--ssd-flush-s`, 30 seconds), the engine saves the idle lines'
 conversations as a planned stop does: every rank writes its index and the server its histories, under one generation, and
-the images an index names are held until the next. A damaged piece cuts its conversation at the same position on every
-rank (an allgather of the first bad position). The front-end saves its conversation table when it changes
+the images an index names are held until the next. A checkpoint also images the end bookmark it makes, so from the first
+checkpoint after a turn a crash restarts the conversation where it stood, its last reply kept; a crash within one `--ssd-flush-s`
+of the turn restarts it at its prompt's end, and the reply's positions are computed again. A damaged piece cuts its conversation at
+the same position on every rank (an allgather of the first bad position). The front-end saves its conversation table when it changes
 (`--table-save-s`, 30; atomic, off the request path; a busy conversation is saved as its last finished turn).
 
 Measured on four GB10 by killing rank 0 (SIGKILL) and letting the service manager restart it: every conversation idle at the last checkpoint answers bit-equal to the reference, and
@@ -752,13 +774,15 @@ engine: the tower on four ranks (bf16 tensor-core GEMM, dense attention) --> row
 - **Pixels in the request.** `dsfront serve --media-addr HOST:PORT` (with `--vision engine`, the default) fetches and decodes
   the images through the media worker and sends their pixels in the request. The engine checks the frame before it keeps
   anything (at most 1,024 rows an image and 9,216 patches); an image over the worker's pixel limit is answered 413 and
-  never reaches the engine. An engine started without `--vision-weights` answers "this engine has no image encoder".
+  never reaches the engine. An engine started without `--vision-weights` answers "this engine has no image encoder". Image rows
+  a request sends already encoded (bf16) are refused with a 400 when any value is not finite, before anything runs: one inf or NaN
+  would turn every later position into NaN through attention.
 - **The encoder's weights.** `--vision-weights FILE` (each rank's own quarter of the tower, made by
   `dsw_convert --vision` from the checkpoint; the four files are checked to be one set). They are loaded before the store is
   sized, so the memory left to the host accounts for them.
 - **The work area.** The encoder's buffers are a tenant of the store: device memory, two groups (356 MiB), taken once at
-  start and held while the engine runs. If any Spark cannot give it, all four serve text and answer a pixel request with an
-  error until the next start.
+  start and held while the engine runs. If any Spark cannot give it, all four serve text and answer a pixel request with a
+  503 until the next start.
 - **Paced beside the decoders.** An image is encoded in units sized from the measured step, so a decode step is never held
   longer than the interleave gap (`--interleave-gap-ms`, 600). One image's blocks never interleave with another's; a text
   request is never held. With nobody decoding, images are encoded back to back. Four ranks compare a sum of each image's
@@ -938,7 +962,7 @@ copy steps of a request alone (`DSGB10_EXACT_SOLO`). This repository leaves the 
 
 | | How | Measured, test |
 |---|---|---|
-| A request beside others | Six settings served (`DSGB10_NORM_EXACT`, `DSGB10_WIDE_EXACT=95`, `_MT=2`, `_SH`, `_RS=2`, `DSK_MOE_DOWN`, with the down kernel's form `DSGB10_DOWN_NCH=4`): every row of a shared step of up to 96 rows is computed with the arithmetic of the 1 to 8-row kernels. Three new pieces (the shared expert on the side stream, the FP8 GEMVs on an activation tile in the MMA's operand order, the MoE's down projection with bulk copies) and the up kernel's whole-word unpack made the exact body as fast as the plain one | 17, 24 and 32 sessions each alone, then all together, with the served defaults alone: every text equal, 0 differing positions, every log-probability's bits compared (16 sessions, three repeats: 48 of 48); on the build with steps of 64 rows, a 64-row step 144.84 / 145.46 ms against the plain body's 148.50 / 148.86 ([`docs/batching.md`](docs/batching.md#exact-shared-steps)) |
+| A request beside others | Six settings served (`DSGB10_NORM_EXACT`, `DSGB10_WIDE_EXACT=95`, `_MT=2`, `_SH`, `_RS=1`, `DSK_MOE_DOWN`, with the down kernel's form `DSGB10_DOWN_NCH=4`): every row of a shared step of up to 96 rows is computed with the arithmetic of the 1 to 8-row kernels. Three new pieces (the shared expert on the side stream, the FP8 GEMVs on an activation tile in the MMA's operand order, the MoE's down projection with bulk copies) and the up kernel's whole-word unpack made the exact body as fast as the plain one | 17, 24 and 32 sessions each alone, then all together, with the served defaults alone: every text equal, 0 differing positions, every log-probability's bits compared (16 sessions, three repeats: 48 of 48); on the build with steps of 64 rows, a 64-row step 144.84 / 145.46 ms against the plain body's 148.50 / 148.86 ([`docs/batching.md`](docs/batching.md#exact-shared-steps)) |
 | A wrong read found on the way | A GEMV launched by programmatic dependent launch read its first scales with `ld.global.nc`, which ptxas placed above the dependency wait: now and then it read the previous call's scales, so a request beside 15 others got other bits. It reads with `ld.global.ca`, and a checker fails any kernel of a build that reads its predecessor's output before the wait | the 16-session check; `engine/tools/sass_pdl_check.py` on every build (target `sass_pdl_check`), its host test `sass_pdl_check_test` |
 | 9 to 16 rows | The separate RMSNorm launches add a row's squares in the fused kernels' order (`DSGB10_NORM_EXACT`); the 16-row kernels already give each row an 8-row call's bits | `test_kernels "" rg` and `rows16`: each row equal to an 8-row call |
 | The same request sent again | pico-dgx-ds4's `DSGB10_REUSE_EXACT=1`, served: a reused prompt's short remainder takes the prefill path | `serve_test.py --reuse-exact`: a regenerate equals the first reply bit for bit |
@@ -993,6 +1017,14 @@ Prompts that arrive together (a burst) are read whole, so the users who sent the
   pays that debt down whether the interleaver gave it a window or the loop started it with no long prompt waiting, never
   below zero, so a debt does not carry into the next window; while a long prompt only waits for the store and nobody is being processed,
   the decoders get no window at all.
+- **A run with no window still lets a long prompt in.** A decode run the pass gave no window (the loop's own run of the turns,
+  or a burst's step) ends at once for a queued long prompt that is being read or can begin, and an arrival during it is looked
+  at; before, such a prompt, or a resume queued by the run's own pass, waited for the run's end, which could take minutes.
+- **Arrivals are not held behind running replies.** Before an arrival is taken the loop may run one decode step so the decoders
+  do not stall behind it: one such step for each arrival, after which the arrival is taken. Before, when a prompt's estimate
+  alone passed the bound (a prompt of about 1M tokens read whole in an idle engine, or `--wait-bound-ms` under the estimate's
+  start), steps were forced for as long as anyone decoded, and requests that came meanwhile began one after another, each after
+  the one before it finished.
 
 Measured on four GB10 with `--slots 32` and synthetic token ids, through rank 0's socket; the last row through the front-end on
 the served build:
@@ -1358,9 +1390,15 @@ cannot compare equal (a wrong scale byte differs in 99.99 % of outputs).
 - `engine/server/tests/`: `squeeze_test.py`, `room_test.py`, `lines_test.py`, `fork_test.py`, `growth_test.py`,
   `stats_test.py`, `pool_soak.py` (every chunk taken and given back, with `DSGB10_VMM_POISON=1`), `free_at_start_test.py` (the
   memory `--pool-free-gib` leaves, under load), `prefill_loan_test.py` (the lent prefill set: chunks, cycle, asked, fault, digests), `split_test.py`, `disk_test.py`, `prefix_test.py`, `vit_engine_test.py`,
-  `image_store_test.py`, `hot_path_selftest.py` (the once-a-step bookkeeping), `turns_gap_test.py` (every request's longest gap between tokens stays inside the wait bound at 24 and 32 users).
+  `image_store_test.py`, `hot_path_selftest.py` (the once-a-step bookkeeping), `turns_gap_test.py` (every request's longest gap between tokens stays inside the wait bound at 24 and 32 users),
+  `resend_test.py` and `fork_end_test.py` (a regenerate, an edit and a fork restart where they should, bit for bit),
+  `pmirror_ab.py` (`DSGB10_COPY_DELTA` at each setting, replies compared bit for bit), `promise_test.py` (every Spark keeps
+  `--pool-free-gib` available beside a load).
 - `engine/server/tests/*.cpp` (host, no GPU): `pool_rules_test`, `reclaim_test`, `resv_test`, `admit_test`, `mem_watch_test`,
-  `split_pace_test`, `interleave_test`, `turns_test` (the turn rule and the decoders' step), `served_test` (the served variables), `prefix_test`, `ids_file_test`, `pixels_test`, `vit_sched_test`, `tenant_test`, `rows_loan_test` (the lent prefill set's policy).
+  `split_pace_test`, `interleave_test`, `turns_test` (the turn rule and the decoders' step), `served_test` (the served variables), `prefix_test`, `ids_file_test`, `pixels_test`, `vit_sched_test`, `tenant_test`, `rows_loan_test` (the lent prefill set's policy), `refusal_test` (each reason a request
+  is not run and what each protocol version reads), `resend_point_test`, `join_wait_test`, `drift_test` (rank 0's host memory
+  under steady traffic), `pmirror_test`, `pmaudit_test`; `engine/comm/tests/`: `qp_retry_test`, `ring_repair_test`,
+  `flag_order_test`; `engine/engram/tools/uring_resubmit_test`; `engine/model/tests/l2pf_skip_test`.
 - `engine/model/tests/`: `chunks_test.cpp`, `vmm_test.cpp` (host), `vmm_probe.cu` (GPU), `store_core_test.cpp` (the store's
   bookkeeping, replayed against traces recorded on the Sparks), `lend_test.cpp`, `quarter_test.cu`, `coll_tests.cu posted` (the FFN's
   posted mixes against `hc_project` + `mix_allreduce`, bit for bit, at 1 to 16 rows, on one Spark and on four, with a control that
