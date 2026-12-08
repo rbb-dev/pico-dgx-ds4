@@ -3480,8 +3480,8 @@ class Server {
           continue;
         }
         const double parked_s = now_s() - f.t_parked;
-        std::printf("serve: req %llu goes on from the SSD at %zu tokens (parked %.1f s)\n", (unsigned long long)f.rq.h.req_id,
-                    f.rq.prompt.size() + f.out.size(), parked_s);
+        std::printf("serve: req %llu goes on from the SSD at %zu tokens, %zu of them its reply (parked %.1f s)\n",
+                    (unsigned long long)f.rq.h.req_id, f.rq.prompt.size() + f.out.size(), f.out.size(), parked_s);
         f.parked = false;
         ++park_return_total_;
         wait_end(f.rq, "it goes on from the SSD");
@@ -3654,8 +3654,9 @@ class Server {
     f.parked = true, f.t_parked = now_s();
     ++park_total_;
     wait_say(f.rq, fe::kWaitParked, "parked on the SSD so that others can finish");  // its row says it waits, parked; nothing ends it
-    std::printf("serve: req %llu parked at %zu tokens: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD%s\n",
-                (unsigned long long)f.rq.h.req_id, f.out.size(), numbers, now.end_pos == E ? "" : " (its end bookmark did not fit: it goes on from an earlier restart point)");
+    std::printf("serve: req %llu parked at %zu tokens, %zu of them its reply: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD%s\n",
+                (unsigned long long)f.rq.h.req_id, f.rq.prompt.size() + f.out.size(), f.out.size(), numbers,
+                now.end_pos == E ? "" : " (its end bookmark did not fit: it goes on from an earlier restart point)");
     return true;
   }
 

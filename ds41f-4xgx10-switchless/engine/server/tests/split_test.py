@@ -1030,8 +1030,8 @@ def _eol(text, m):
     return text[m.start():e if e >= 0 else len(text)]
 
 
-PARK_LINE = re.compile(r'^serve: req (\d+) parked at (\d+) tokens: every request that holds memory waits to grow; its conversation \((\d+) numbers\) is on the SSD', re.M)
-GOES_ON_LINE = re.compile(r'^serve: req (\d+) goes on from the SSD at (\d+) tokens \(parked ([0-9.]+) s\)', re.M)
+PARK_LINE = re.compile(r'^serve: req (\d+) parked at (\d+) tokens, (\d+) of them its reply: every request that holds memory waits to grow; its conversation \((\d+) numbers\) is on the SSD', re.M)
+GOES_ON_LINE = re.compile(r'^serve: req (\d+) goes on from the SSD at (\d+) tokens, (\d+) of them its reply \(parked ([0-9.]+) s\)', re.M)
 
 
 def ext_counts(text, four, want_new=None):

@@ -570,9 +570,9 @@ report('ext8', 'reclaim::ext_standstill(' in rb8 and 'reclaim::ext_blocks(left)'
        and 'reclaim::ext_pick(' not in rb8 and 'finish(victim, fe::kLength)' not in rb8,
        'run() asks ext_standstill, ext_blocks(left), ext_end_due, park_pick, parks the pick with park_flight and lets a parked flight back by park_may_resume; no ext_pick and no finish(victim, fe::kLength) is left')
 rb8p = body_of(src, 'bool park_flight(')
-report('ext8', 'kStPark' in rb8p and 'kStSave' in rb8p and 'parked at %zu tokens: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD' in rb8p and 'slot_[s] = 0' in rb8p,
+report('ext8', 'kStPark' in rb8p and 'kStSave' in rb8p and 'parked at %zu tokens, %zu of them its reply: every request that holds memory waits to grow; its conversation (%zu numbers) is on the SSD' in rb8p and 'slot_[s] = 0' in rb8p,
        'park_flight saves the turn, issues kStPark, lets the slot go and says the `parked` line')
-report('ext8', 'goes on from the SSD at %zu tokens (parked %.1f s)' in rb8 and 'sleep_for(std::chrono::milliseconds(20))' in rb8 and 'pool_waits > 0 && pfq_.empty()' in rb8,
+report('ext8', 'goes on from the SSD at %zu tokens, %zu of them its reply (parked %.1f s)' in rb8 and 'sleep_for(std::chrono::milliseconds(20))' in rb8 and 'pool_waits > 0 && pfq_.empty()' in rb8,
        'the `goes on from the SSD` line, and the 20 ms rest after any pool wait that took the pass')
 report('ext8', "def cmd_ext(" in open(FILE, errors='replace').read() and "'ext'" in open(FILE, errors='replace').read(), 'split_test.py has the row ext')
 if os.path.exists('/tmp/split_test.earlier12.py'):
@@ -643,8 +643,8 @@ if os.path.exists(_run):
 # row ext's journal checks: the engine's lines of one standstill with a park, each count read in its place
 BUG_W = 'serve: BUG: every flight waits for an extension (4 flights)'
 ENDS_W = 'serve: req 8 ends at 8858 tokens (length): every request that holds memory waits to grow and nothing can be freed (4 requests, 688 numbers in the pool)'
-PARK_W = 'serve: req 8 parked at 8858 tokens: every request that holds memory waits to grow; its conversation (110 numbers) is on the SSD'
-GOES_W = 'serve: req 8 goes on from the SSD at 8858 tokens (parked 41.3 s)'
+PARK_W = 'serve: req 8 parked at 364301 tokens, 8858 of them its reply: every request that holds memory waits to grow; its conversation (110 numbers) is on the SSD'
+GOES_W = 'serve: req 8 goes on from the SSD at 364301 tokens, 8858 of them its reply (parked 41.3 s)'
 GR = 'serve: req %d grows: its reservation reaches 356230 positions (was 355973)'
 EXT_GOOD = '\n'.join([BUG_W, PARK_W, GR % 6, 'store-check: rank 0 state command (2 ops, first 1) digest 7ad07aa41c6ff0a9', GR % 5, GOES_W, GR % 8]) + '\n'
 

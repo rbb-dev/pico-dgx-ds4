@@ -1041,10 +1041,10 @@ free:
 - **When every request that holds memory is waiting to grow** and nothing can be freed (nothing is being imaged, no
   conversation is coming back, no prompt is being processed), the engine logs `serve: BUG: every flight waits for an extension` once the
   standstill has lasted 2 seconds and parks one request on the SSD: the waiting one whose conversation holds the most chunks. Its turn
-  is saved, its conversation goes to the SSD (`serve: req N parked at T tokens: ...`, T the tokens of its reply so far) and the others
+  is saved, its conversation goes to the SSD (`serve: req N parked at T tokens, R of them its reply: ...`, T its prompt and reply so far, R its reply) and the others
   go on at once. A parked request waits (its row on the dashboard says WAITING; its tip names the wait, parked) and comes back, oldest
-  first, when no request on a line waits to grow and the store holds its whole need (`serve: req N goes on from the SSD at T tokens
-  (parked S s)`, T its prompt and reply); its output is the same as if it had never been parked. When its end bookmark did not fit, the
+  first, when no request on a line waits to grow and the store holds its whole need (`serve: req N goes on from the SSD at T tokens,
+  R of them its reply (parked S s)`, the same two counts); its output is the same as if it had never been parked. When its end bookmark did not fit, the
   park line says so and the request goes on from an earlier restart point. Nothing is ended: a single waiting request is never parked,
   and with no SSD tier the requests wait. At most one request is parked in 2 seconds.
 - **A client that left** ends its request wherever it waits (for a line, for its session, to run, or for memory), and a

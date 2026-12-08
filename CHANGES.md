@@ -70,9 +70,9 @@ held counts in neither `in_memory` nor `on_disk`.
 **A standstill parks a request on the SSD and continues it.** When every request that holds memory waits to grow and nothing can be
 freed, and the standstill has lasted 2 seconds, the waiting request whose conversation holds the most chunks is parked: its turn is
 saved, its pieces are imaged, its end bookmark is taken, its line is let go and its conversation goes to the SSD (`serve: req N parked at
-T tokens: ...`); the others go on at once. It waits as parked (the dashboard's row says WAITING) and comes back, oldest first, when no
-request on a line waited to grow in the last pass and the pool holds its whole need (`serve: req N goes on from the SSD at T tokens
-(parked S s)`). Nothing is ended: a single waiting request is never parked, and with no SSD tier nothing is parked and the requests
+T tokens, R of them its reply: ...`, T its prompt and reply so far, R its reply); the others go on at once. It waits as parked (the dashboard's row says WAITING) and comes back, oldest first, when no
+request on a line waited to grow in the last pass and the pool holds its whole need (`serve: req N goes on from the SSD at T tokens,
+R of them its reply (parked S s)`, the same two counts). Nothing is ended: a single waiting request is never parked, and with no SSD tier nothing is parked and the requests
 wait. STATS `park_total`, `park_return_total`.
 - Measured: four conversations of about 355K tokens in a store too small for all of them to grow (60,000-token sampled second
   turns): 7 standstills, each parking one request on the SSD for 0.6 to 0.8 s; every reply whole and equal to its run alone bit for bit
