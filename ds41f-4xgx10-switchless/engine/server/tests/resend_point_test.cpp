@@ -181,6 +181,20 @@ int main() {
   check(resend::from_snap(1644, 1769, 1770, true, true) == -1, "encoder-only snapshot, fewer than 128 positions after it");
   check(resend::from_snap(1644, 1769, 1770, true, false) == 1644, "CED off: every snapshot holds every layer");
 
+  // 8. a fork that takes its base's line and restores the base's end bookmark: the base's save leaves the bookmark where choose() saw
+  //    it (serve.cpp persist_ops). The base checkpointed at 5,283, then decoded to 5,934; the fork's common prefix 5,303 (no window
+  //    snapshot in (5,283, 5,303]): the plan restores the bookmark at 5,283 and cuts at 5,283.
+  {
+    auto old_rule = [](int end_pos, int E, bool) { return end_pos != E ? E : end_pos; };  // the save before 12-08
+    const int E0 = 5283, E = 5934;
+    expect(resend::restored_end(E0, E, true), E0, "fork restoring the base's older end bookmark: the bookmark the plan chose");
+    expect(old_rule(E0, E, true), E, "control: the old save moves it to the base's end first [red before: the fork got E's rings over a cut at 5,283]");
+    expect(resend::restored_end(E0, E, false), E, "a fork from the live state or a snapshot: the base's bookmark moves to its end, as before");
+    expect(resend::restored_end(E, E, true), E, "a bookmark at the end already: nothing moves");
+    check(resend::save_moves_end(E0, E, false) && !resend::save_moves_end(E0, E, true) && !resend::save_moves_end(E, E, false),
+          "the save pushes kStSnapEnd exactly when the bookmark is elsewhere and the fork does not restore it");
+  }
+
   std::printf("resend_point_test: %d of %d checks pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;
 }

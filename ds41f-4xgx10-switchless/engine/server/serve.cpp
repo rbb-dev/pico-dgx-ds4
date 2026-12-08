@@ -1233,12 +1233,13 @@ class Server {
     if (expired) std::printf("serve: %d sessions unused for %.0f days dropped\n", expired, keep_age_s_ / 86400);
   }
   // Operations that move session x's working state (its slot's) into the store: its compressed caches as
-  // far as its history goes, and its end snapshot. They act on its slot (the command's).
-  void persist_ops(Session& x, std::vector<StateOp>& v) {
+  // far as its history goes, and its end snapshot. They act on its slot (the command's). `fork_restores_end`: a fork on x's line
+  // restores x's end bookmark in the same command (resend::save_moves_end): the bookmark stays where it is.
+  void persist_ops(Session& x, std::vector<StateOp>& v, bool fork_restores_end = false) {
     const int E = (int)x.hist.size();
     const model::Model::StateInfo info = m_.state_info(x.h);
     if (info.saved < E) v.push_back({kStSave, x.h, info.saved, E});
-    if (info.end_pos != E) {
+    if (resend::save_moves_end(info.end_pos, E, fork_restores_end)) {
       v.push_back({kStSnapEnd, x.h, E, 0});
       x.end_lo = x.lo, x.end_clo = x.clo, x.end_w = x.w, x.end_dec_lo = x.dec_lo;
     }
@@ -2610,7 +2611,8 @@ class Server {
     if (slot_[s] && slot_[s] != h.session_id) {  // the slot's session (a fork's base too) keeps its state in the store
       if (Session* y = find(slot_[s])) {
         // a fork's base on this line saves its turn after the reservation; the fork then takes its numbers by count
-        persist_ops(*y, src_live ? pv : v);
+        // its end bookmark stays when the fork restores it (choose() planned with it where it is)
+        persist_ops(*y, src_live ? pv : v, src_live && y == src && pl.how == kEnd);
         y->slot = -1;
       }
       // the line lets its conversation go (it keeps its numbers); a fork's base leaves at the attach below
