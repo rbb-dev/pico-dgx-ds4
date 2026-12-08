@@ -1145,7 +1145,7 @@ function rateTiles() {
       if (none(live.generated_tokens)) g.set('-', '', 'not reported', GTIP);
       else {
         const [v, u] = countFmt(live.generated_tokens);
-        g.set(v, u, 'tokens since start', `${GTIP} Now ${whole.format(Number(live.generated_tokens))} tokens.`);
+        g.set(v, u, 'tokens total', `${GTIP} Now ${whole.format(Number(live.generated_tokens))} tokens.`);
       }
       const ttfts = (recent || []).map((x) => x.ttft_s).filter((x) => !none(x));
       const n = ttfts.length;
@@ -1214,7 +1214,7 @@ function engramTile() {
       if (e.wait_marker && WHY[Number(e.wait_why)]) t.qual.setAttribute('title', WHY[Number(e.wait_why)]); else t.qual.removeAttribute('title');
       const failed = Number(e.lend_failed);
       t.qual.classList.toggle('warn', failed > 0);
-      t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %', e.hit_rate_1m == null ? '' : 'hit, 1 min', e.hit_rate_1m == null ? `no lookups, last minute${going}` : `${countText(e.lookups)} rows since start${going}`,
+      t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %', e.hit_rate_1m == null ? '' : 'hit, 1 min', e.hit_rate_1m == null ? `no lookups, last minute${going}` : `${countText(e.lookups)} rows total${going}`,
         `The cache's rows take ${whole.format(Number(e.size_mib))} MiB on each Spark; it borrows ${pl(e.groups, 'group')} of the pool${groupDef} (see LENT OUT). ${rate[0].toUpperCase() + rate.slice(1)}. ` +
         `Since the engine started: ${whole.format(Number(e.lookups))} rows looked up, ${whole.format(Number(e.hits))} found, ${whole.format(Number(e.evictions))} dropped to make room. ` +
         `Size changes: ${whole.format(Number(e.lend_ok))} done, ${whole.format(failed)} failed (a failed change leaves the old size)` +

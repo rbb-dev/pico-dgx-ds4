@@ -1955,7 +1955,7 @@ mod tests {
         let Some(out) = node(&src) else { eprintln!("no node here"); return };
         assert_eq!(out, r#"["7","1.08 K","1.47 B","-"]"#);
         let page = include_str!("dashboard.html");
-        assert!(page.contains("`${countText(e.lookups)} rows since start${going}`"), "the Engram rows are a count, not token positions");
+        assert!(page.contains("`${countText(e.lookups)} rows total${going}`"), "the Engram rows are a count, not token positions");
         assert!(page.contains("`${countText(cv.on_disk)} saved to SSD`"));
     }
 
@@ -2161,7 +2161,7 @@ mod tests {
         let page = include_str!("dashboard.html");
         // ENGRAM CACHE: the value is the last minute's hit rate, the size is in the tip only; SSD CACHE: held GiB, the size in the tip only
         assert!(page.contains("t.set(e.hit_rate_1m == null ? '-' : one.format(100 * Number(e.hit_rate_1m)) + ' %'"));
-        assert!(page.contains("`${countText(e.lookups)} rows since start${going}`"));
+        assert!(page.contains("`${countText(e.lookups)} rows total${going}`"));
         // every top-strip qualifier is short enough for one line at 1920 px (dash-tiles.mjs measures it with worst-case values)
         for t in ["no lookups, last minute", "lentQual(SPARKS, gb, [gg(0), gg(1), 0, gg(3)])", "memory ${one.format(sh.memory)} · SSD ${one.format(sh.ssd)}"] { assert!(page.contains(t), "{t}"); }
         assert!(!page.contains("t.set(whole.format(Number(e.size_mib))"));
