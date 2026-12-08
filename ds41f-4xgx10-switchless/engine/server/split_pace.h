@@ -268,5 +268,20 @@ inline double run_window(bool pf_waits, bool reading, double owed_ms, double bur
 }
 // The ask's pace: not within 50 ms of the last ask, not within 1 s of a miss.
 inline bool ask_due(double now, double last, double miss_until) { return now - last >= 0.05 && now >= miss_until; }
+// The run ended for a waiter (`id`, its request): when it is asked again and can begin again, the run that was ended for it was a miss,
+// unless it moved since (a unit of its return, its begin, its admission): then the grant is spent, and a later wait of the same
+// request is a new one. PICO_GRANT_V1 (its RED): a grant is spent only by a miss.
+struct Grant {
+  uint64_t id = 0;
+  bool miss(uint64_t asker) const { return id != 0 && id == asker; }
+  void give(uint64_t asker) { id = asker; }
+  void moved(uint64_t who) {
+#ifdef PICO_GRANT_V1
+    (void)who;
+#else
+    if (id == who) id = 0;
+#endif
+  }
+};
 
 }  // namespace splitpace

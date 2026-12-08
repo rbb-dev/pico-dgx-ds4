@@ -44,14 +44,15 @@ The code: [`interleave.h`](../ds41f-4xgx10-switchless/engine/server/interleave.h
   the one being processed and processes its pieces first, so a 60K prompt does not wait behind a 1M one.
   So at most two long prompts are read at once. The GPU runs one pass at a time and a pass keeps it busy, so a third reader
   would not read faster, only delay every prompt in flight, and each reader holds a line while it is read.
-- **Resumes.** A paused request whose state left its slot, with more rows to process again than the rules above allow whole, is processed
-  again in pieces like a new long prompt; the shared session store keeps a paused session's state, so a resume
-  continues from it. `resume_test.py` checks that resumes in turns are exact; with `--ctx 20000 --want-pieces 1` it is meant to drive
-  resumes processed in pieces as brief readers and judge that they happened; no run has reached that path. A paused session keeps its
-  slot (a newcomer never takes it), and a session's first reservation covers its whole reply, so pauses beside other sessions never
-  make a session leave the store; the resumes that do read a context again (one parked on the SSD, a window crossing) are joins or
-  long prompts, which go in pieces by their own rules. Whether a short context can reach this branch at all is open, and it is
-  untested.
+- **Resumes.** A paused request keeps its line (a newcomer never takes it, and the store never evicts a conversation a line
+  holds), so a resume in turns goes on from its line and reads nothing again. A context is read again only when the request's
+  reply crosses its window (the whole conversation, at the next factor) or it comes back from a park on the SSD (from its end
+  bookmark: a few rows, unless that bookmark did not fit). Such a resume is judged as a prompt is, never as part of a burst: whole
+  when the rules above allow, else in pieces like a new long prompt (a split conversation's join goes in units by its own rule).
+  A crossing's rows pass 1,048,576, so with the default `--interleave-whole-rows` its resume is a long prompt; with
+  `--interleave-whole-rows` at or above them it is a brief reader. `resume_test.py` checks that resumes in turns are exact, and its
+  crossing row (`--lead-ctx`, engine at `--max-ctx 2097152 --interleave-whole-rows 2097152`) drives a crossing beside other
+  sessions and judges that its resume was read in pieces as a brief reader (rank 0's log: `resumes in pieces: R rows`).
 - **Images.** Each conversation's images (their spans and rows) are kept with its slot and switched in with it, so the
   pieces of two image prompts processed in turns each see their own images only.
 

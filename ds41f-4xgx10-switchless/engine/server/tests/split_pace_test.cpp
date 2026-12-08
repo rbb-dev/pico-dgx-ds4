@@ -213,6 +213,37 @@ int main() {
     check(run_window(true, false, 335, 1000) == 0 && run_window(true, true, 335, 1000) == 335 && run_window(false, false, 0, 1000) == 1000, "red: run_window: 0 for a front that only waits, else today's");
     check(ask_due(10.0, 9.9, 0) && !ask_due(10.0, 9.97, 0) && !ask_due(10.0, 9.0, 10.5) && ask_due(10.6, 9.0, 10.5), "the ask's pace: 50 ms apart, not within 1 s of a miss");
   }
+  // the run ended for a waiter (Grant): a miss only when it can begin again without having moved. The cases marked "red (grant)" fail
+  // with -DPICO_GRANT_V1 (a grant spent only by a miss)
+  {
+    Grant g;
+    g.give(7);
+    check(g.miss(7), "a run was ended for req 7 and it waits again, not having moved: a miss");
+    g.moved(8);
+    check(g.miss(7), "another request moving spends nothing");
+    g.moved(7);
+    check(!g.miss(7), "red (grant): req 7's unit moved since: its next wait is a new one, not a miss");
+    // a return of three units, each waiting for the pool beside decoders (serve.cpp can_begin_ask): ask, the run ended, the unit moves; the
+    // next wait is asked 50 ms on. A miss holds every waiter's ask back 1 s (cb_miss_until_) and ends no run.
+    Grant c;
+    double t = 0, last = -1, miss_until = 0;
+    int misses = 0, units = 0;
+    while (units < 3 && t < 10) {
+      t += 0.05;
+      if (!ask_due(t, last, miss_until)) continue;
+      last = t;
+      if (c.miss(7)) {
+        ++misses, c.give(0), miss_until = t + 1.0;
+        continue;
+      }
+      c.give(7);  // the run is ended for it
+      ++units;    // its unit moves (il_pass: join_unit 1)
+      c.moved(7);
+    }
+    char m[160];
+    std::snprintf(m, sizeof m, "red (grant): three units of one return, a run ended for each: %d misses, the last unit at %.2f s", misses, t);
+    check(misses == 0 && t < 0.2, m);
+  }
   check(slot_free_for_arrival(false, false) && !slot_free_for_arrival(true, false), "a slot with no request in flight is free; one with a request in flight is not");
   check(slot_free_for_arrival(true, true), "red (named control: false under OLD=1): the slot of a request that ended in the run is free for an arrival's question");
   // the decoders' owed time is settled by every decode run

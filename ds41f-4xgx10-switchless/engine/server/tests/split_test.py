@@ -35,6 +35,18 @@ reach it proves nothing).
            the bookmarks from the conversation's own `req` line in --log): --need-split-bookmarks makes fewer slots NOT REACHED. Any log line BUG
            fails. The gap is judged only when a decoder ran through the return's window (--decode-new keeps them alive) and no decoder's line
            was given back in it; else it prints `the gap is not judged` and does not fail, and an empty window never passes.
+           --join-wait (back, exchange, ssd; needs --log): the return into a pool that gives it nothing for a while (a test build,
+           DSGB10_TEST_FAULTS, started with DSGB10_JOIN_SHORT_MS=N, and --kv-join-whole-ms 0 so that the return is units). Premise: rank 0's
+           log names the conversation's `waits for the pool` after the return's submit (else NOT REACHED). Judged: the gap is judged, and
+           the longest neighbour gap is at most --interleave-gap-ms besides the control's line; the wait's `goes on after N ms` is printed.
+             DSGB10_JOIN_SHORT_MS=3000 ... --kv-split cache --kv-join-whole-ms 0
+             split_test.py --arm gap --event exchange --join-wait --socket S --tokens T.npy --log L --size 1000000 --sessions 8 --decode-new 70000
+           --join-bound-ms B (with --join-wait): the wait is bounded (interleave.h kReturnWaitGaps x --interleave-gap-ms: 3000 at 600):
+           judged: the return's wait ended within B + --gap-slack-ms, by a unit that moved (`goes on after N ms`) or by the begin that
+           reads it (`is read at its begin after N ms of waiting`). A fault longer than the bound (DSGB10_JOIN_SHORT_MS=60000) reaches
+           the begin; the RED build (-DPICO_RETURN_WAIT_V1, no bound) waits the fault's 60 s: FAIL.
+             DSGB10_JOIN_SHORT_MS=60000 ... --kv-split cache --kv-join-whole-ms 0 --disk-gib D
+             split_test.py --arm gap --event ssd --join-wait --join-bound-ms 3000 --socket S --tokens T.npy --log L --size 1000000 --sessions 4 --decode-new 70000
   tiers    Row L of `--kv-split tiered` (needs --log; the start sets --kv-split-after-s 20 and marks so that A and B of --tier-size fit above
            the high mark, C lands between the marks and the fillers reach under the low mark): A and B idle 25 s split nothing at level 0;
            after C one conversation (A) is demoted, level 1, pressure above 0; C returns with no join, A with one; fillers until level 2: the
@@ -439,9 +451,11 @@ def cmd_gap(a):
     T = list(load_npy_i32(a.tokens))
     e = Engine(a.socket)
     d = Decoders(e, T, a.sessions, a.decode_new)
-    log = Log(a.log) if a.event == 'ssd' and a.log else None
-    if a.event == 'ssd':
-        need(log is not None, 'the ssd row reads the engine log: --log')
+    log = Log(a.log) if (a.event == 'ssd' or a.join_wait) and a.log else None
+    if a.event == 'ssd' or a.join_wait:
+        need(log is not None, 'the %s row reads the engine log: --log' % ('join-wait' if a.join_wait else 'ssd'))
+    if a.join_wait:
+        need(a.event in ('back', 'exchange', 'ssd'), '--join-wait is a return row: --event back, exchange or ssd')
     given_back = 0
     d.window(20)
     s0 = d.poll_stats()
@@ -530,6 +544,18 @@ def cmd_gap(a):
                 need(s4['join_bytes_total'] == s3['join_bytes_total'], 'nothing crossed the ring: every ghost was taken back')
             if a.event in ('exchange', 'ssd'):
                 need(s4['join_bytes_total'] > s3['join_bytes_total'], 'the Sparks exchanged quarters')
+            if a.join_wait:
+                waits, goes = join_wait_lines(log.text(mark), sid)
+                need(waits >= 1, 'the return waited for the pool: %d `waits for the pool` lines for session %016x' % (waits, sid))
+                print('  the return waited for the pool %s' % (', '.join('%d ms' % g for g in goes) if goes else '(no `goes on` line)'))
+                if a.join_bound_ms:
+                    at_begin = [int(m) for m in re.findall(JOIN_BEGIN % sid, log.text(mark), re.M)]
+                    ends = goes + at_begin
+                    print('  its waits ended after %s%s' % (', '.join('%d ms' % g for g in ends) or 'nothing',
+                                                           ' (the last read at its begin)' if at_begin else ''))
+                    check(bool(ends) and max(ends) <= a.join_bound_ms + a.gap_slack_ms,
+                          'every wait of the return ended within the bound %d ms + %d ms: %s' % (a.join_bound_ms, a.gap_slack_ms,
+                                                                                               max(ends) if ends else 'no end line'))
             ttft = (d.watch[rid]['first'] or ev1) - t0
             print('join_max_ns %.1f ms, join_ns_total %.1f ms, TTFT %.2f s' % (s4['join_max_ns'] / 1e6, s4['join_ns_total'] / 1e6, ttft))
             if a.event == 'ssd':
@@ -548,8 +574,21 @@ def cmd_gap(a):
         check(ok, '%s (%.1f s): %s' % (a.event, ev1 - ev0, what))
     else:
         print('  %s (%.1f s): %s' % (a.event, ev1 - ev0, what))
+    if a.join_wait:
+        check(judged, 'the gap is judged (a decoder ran through the return, no decoder line given back)')
+        check(g <= a.interleave_gap_ms / 1000.0, 'the longest neighbour gap %.0f ms is at most the gap setting %.0f ms' % (g * 1e3, a.interleave_gap_ms))
     d.finish()
     return 0
+
+
+JOIN_WAITS = r'^serve: req \d+: the return of session %016x waits for the pool'
+JOIN_GOES = r'^serve: req \d+: the return of session %016x goes on after (\d+) ms of waiting for the pool'
+JOIN_BEGIN = r'^serve: req \d+: the return of session %016x is read at its begin after (\d+) ms of waiting for the pool'
+
+
+def join_wait_lines(text, sid):
+    """(the `waits for the pool` lines of the conversation's return, the ms of each `goes on after` line) in rank 0's log text"""
+    return (len(re.findall(JOIN_WAITS % sid, text, re.M)), [int(m) for m in re.findall(JOIN_GOES % sid, text, re.M)])
 
 
 STORE_BACK = re.compile(r'^state: session \d+ back from disk: ([\d.]+) MiB in [\d.]+ ms \(.*?(\d+) pieces checked', re.M)
@@ -1805,6 +1844,8 @@ def main():
     ap.add_argument('--tier-fillers-max', type=int, default=40, help='tiers arm: fillers made at most, until the pool is under the low mark')
     ap.add_argument('--need-split-bookmarks', action='store_true', help='ssd event: the window bookmarks must be split too (slots >= lists + bookmarks), else NOT REACHED')
     ap.add_argument('--ssd-fillers-max', type=int, default=0, help='ssd event: more fillers, up to this many, while no conversation is only on the disk tier (0: exactly --ssd-fillers)')
+    ap.add_argument('--join-wait', action='store_true', help='gap arm, back/exchange/ssd: the return waits for the pool (DSGB10_JOIN_SHORT_MS on a test build); judged against --interleave-gap-ms')
+    ap.add_argument('--join-bound-ms', type=int, default=0, help='with --join-wait: every wait of the return ends within this + --gap-slack-ms (0: not judged)')
     ap.add_argument('--ttft-max', type=float, default=30, help='ssd event: the return\'s time to its first token, at most (s)')
     ap.add_argument('--cache', action='store_true', help='grow arm: the engine runs --kv-split cache (without: the off run to compare with)')
     ap.add_argument('--out')

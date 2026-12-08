@@ -185,6 +185,34 @@ inline bool brief_whole_pass(bool join_active, bool decoders, double owed_ms, in
   return !join_active && !(decoders && owed_ms > 0) && read_this_pass == 0;
 #endif
 }
+// credit_start: where a begin's credit to the decoders starts: the end of their last run, at most a second back, and never before
+// what an earlier credit (an admission, a join unit, a piece, a burst's whole read) already owed them, so no wait is owed twice.
+inline double credit_start(double dec_end, double t0, double owed_upto) {
+  double s = dec_end > t0 - 1.0 ? dec_end : t0 - 1.0;
+  return owed_upto > s ? owed_upto : s;
+}
+// credit: every credit to the decoders (an admission, a begin, a join unit, a piece, a burst's whole read): `add_ms` more is owed, for
+// their wait up to `now`, so a begin that follows (credit_start) owes none of that wait again. PICO_OWED_V1 (its RED): the time is added
+// and `owed_upto` stays where it was, so a begin right after the credit owes the credited wait a second time.
+inline void credit(double& owed_ms, double& owed_upto, double add_ms, double now) {
+  owed_ms += add_ms;
+#ifdef PICO_OWED_V1
+  (void)owed_upto, (void)now;
+#else
+  owed_upto = now;
+#endif
+}
+// decoders_beside: the sessions decoding beside a request being judged: those still in the turns (`in_turns`) and, inside a pass,
+// those the pass already took (`taken`): a resume judged last in its pass has every other decoder in the pass, none in the turns.
+// PICO_DECODERS_V1 (its RED): the turns only, so that resume is judged as if nobody decoded.
+inline size_t decoders_beside(size_t in_turns, int taken) {
+#ifdef PICO_DECODERS_V1
+  (void)taken;
+  return in_turns;
+#else
+  return in_turns + (size_t)(taken > 0 ? taken : 0);
+#endif
+}
 // Defined below with the gap rule's own comment; declared here for read_whole_now.
 inline bool read_whole(const Settings& st, int rows_to_compute, double img_ms, double step_ms);
 
@@ -316,10 +344,10 @@ inline ReturnUnit return_unit(int disk_left, int split_left, int J) {
 #endif
   return u;
 }
-// Whether the units of a return's SSD pieces may run: the numbers the pool gives without a running request's line (free and unreserved
-// numbers, the idle store, the lines no request is in flight on) cover every list still on the SSD below `upto`. What a unit reads back
-// is idle store until the request begins; where the room is short each unit would take it from a decoder's line, and the next would take
-// it back. PICO_OLD_RULES: always.
+// Whether a unit of a return's SSD pieces may run: the numbers the pool gives without a running request's line (free and unreserved
+// numbers, the idle store, the lines no request is in flight on) cover `left`, the lists the unit needs room for (return_need). A unit
+// never takes a decoder's line (a read-back unit's give_back leaves paused lines alone), so what it reads back is not taken back by
+// the next. PICO_OLD_RULES: always.
 inline bool return_fits(int left, int64_t room) {
 #ifdef PICO_OLD_RULES
   (void)left, (void)room;
@@ -339,7 +367,7 @@ inline bool return_asks(int back, int exch, int disk) {
 }
 
 // A join unit that found no number (or whose pieces `give_back` could not cover) waits: the next unit is tried after `retry_s`, and
-// nothing else is held up meanwhile (arrivals are admitted, tenant changes and split commands run).
+// nothing else is held up meanwhile (the decoders run, arrivals are admitted, tenant changes and split commands run: join_waits below).
 struct JoinWait {
   double retry_at = 0;
   bool live = false;  // the last unit made progress: a join is in flight (the store change in the tenants' one queue)
@@ -347,6 +375,112 @@ struct JoinWait {
   void stuck(double now, double retry_s = 0.05) { live = false, retry_at = now + retry_s; }
   bool may_try(double now) const { return now >= retry_at; }
 };
+
+// A return while the pool is short. The return's units take numbers the pool gives without a running request's line; when it gives too
+// few (a unit found no number, or the SSD's lists do not fit) the return waits for the pool as a queued prompt waits for its begin: the
+// decoders run meanwhile, the imager's rides make room, arrivals are held back (return_holds), and the run is ended for the return only
+// when its next unit can have its numbers (unit_fits) or its wait has passed the bound (return_wait_over: then it is read at the
+// request's begin). Nobody decoding (no flight in the turns that decodes): the return is read at the request's begin, back to back
+// (it stops nobody).
+// PICO_OLD_JOIN_WAIT (and PICO_OLD_RULES) build the rules before: a joining request was the reader of every pass, so a unit that found no
+// number was asked again at each retry time with no decode run between (the decoders silent until the pool gave the number), and SSD
+// lists the pool did not give were read at the begin, back to back beside the decoders (their silence: every list's read, ~0.9 ms each).
+#if defined(PICO_OLD_JOIN_WAIT) || defined(PICO_OLD_RULES)
+#define IL_OLD_JOIN_WAIT 1
+#endif
+
+// Whether a joining request waits for the pool: its last unit found no number and none has moved since.
+inline bool join_waits(bool joining, const JoinWait& jw) {
+#ifdef IL_OLD_JOIN_WAIT
+  (void)joining, (void)jw;
+  return false;
+#else
+  return joining && !jw.live && jw.retry_at > 0;
+#endif
+}
+// Whether a joining request is the reader of this pass (State::reader): its retry time has come. One that waits for it is not, so
+// next() gives the decoders their run.
+inline bool join_reads(bool joining, bool may_try) {
+#ifdef IL_OLD_JOIN_WAIT
+  (void)may_try;
+  return joining;
+#else
+  return joining && may_try;
+#endif
+}
+// What a unit does when the SSD's lists do not fit what the pool gives without a running request's line: wait for the pool (true), or end
+// the units so that the request's begin reads them back to back (false). Beside decoders it waits (`decoders`: flights that decode,
+// decodes()); with nobody decoding it is read.
+inline bool short_return_waits(bool decoders) {
+#ifdef IL_OLD_JOIN_WAIT
+  (void)decoders;
+  return false;
+#else
+  return decoders;
+#endif
+}
+// Whether a return judged for units (join_in_units) is units when its SSD lists do not fit the pool now (`fits`, return_fits): it is, and
+// its units wait for the room. The old rule read such a return back to back at the admission.
+inline bool return_deferred(int disk, bool fits) {
+#ifdef IL_OLD_JOIN_WAIT
+  return disk == 0 || fits;
+#else
+  (void)disk, (void)fits;
+  return true;
+#endif
+}
+// The lists a read-back unit needs room for: its own command's (at most J), never every list still on the SSD: a 4M conversation's
+// 1,220 lists beside decoders whose lines the unit may not take can need more than the pool ever gives while they decode.
+// PICO_RETURN_WAIT_V1 (the RED of the bounded return): every list left.
+inline int return_need(int disk_left, int J) {
+#ifdef PICO_RETURN_WAIT_V1
+  (void)J;
+  return disk_left;
+#else
+  return std::min(disk_left, std::max(1, J));
+#endif
+}
+// Whether the next unit of a return can have its numbers (`room`: what the pool gives without a running request's line): the next
+// read-back command's lists (return_need, the rule a read-back unit runs under), else the next join command's pieces (at most J).
+// Nothing left: true.
+inline bool unit_fits(int disk_left, int split_left, int J, int64_t room) {
+  if (disk_left > 0) return return_fits(return_need(disk_left, J), room);
+  if (split_left <= 0) return true;
+  return room >= std::min(split_left, std::max(1, J));
+}
+// The bound on a return that waits for the pool beside decoders: kReturnWaitGaps gap periods (--interleave-gap-ms each) since its first
+// unit that found no number after the last one that moved. Past it the return is read at the request's begin, as with nobody decoding:
+// the begin may detach paused lines, which a unit may not, so the wait ends whatever the decoders hold. PICO_RETURN_WAIT_V1: no bound.
+constexpr int kReturnWaitGaps = 5;
+inline bool return_wait_over(double waited_ms, int gap_ms) {
+#ifdef PICO_RETURN_WAIT_V1
+  (void)waited_ms, (void)gap_ms;
+  return false;
+#else
+  return waited_ms >= (double)kReturnWaitGaps * gap_ms;
+#endif
+}
+// Whether a return that waits for the pool holds arrivals back (`waits`: join_waits): it does, so that no admission, wait_'s front
+// or a burst's whole read takes the room its next unit waits for; the bound above ends the hold. PICO_RETURN_WAIT_V1: never.
+inline bool return_holds(bool waits) {
+#ifdef PICO_RETURN_WAIT_V1
+  (void)waits;
+  return false;
+#else
+  return waits;
+#endif
+}
+// Whether a flight in the turns decodes, for a return's choice between waiting and its begin (short_return_waits): one parked on
+// the SSD, or one that waits for the pool, a line or a window (its wait note), decodes nothing and frees nothing by running.
+// PICO_RETURN_WAIT_V1: every flight in the turns.
+inline bool decodes(bool parked, bool waits) {
+#ifdef PICO_RETURN_WAIT_V1
+  (void)parked, (void)waits;
+  return true;
+#else
+  return !parked && !waits;
+#endif
+}
 
 // Whether a queued prompt may be begun now: a slot and memory for it (`picked`), and its retry time reached when its start waited
 // (`jw`, the same wait a join unit has). PICO_OLD_RULES: `picked` (a start that found no slot ended the engine).

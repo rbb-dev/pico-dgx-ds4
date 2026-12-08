@@ -78,6 +78,16 @@ latest, then cache entries from the latest position down), and admission counts 
 an image returns its chunk at once. A take that still finds only plain pieces (a broken count) makes the piece's image, waits
 for it, counts it (`image_waits_total`, expected 0) and takes.
 
+## A return beside decoders
+
+A return estimated above `--kv-join-whole-ms` while sessions decode is read as units: commands of at most `--kv-join-pieces` pieces
+(the SSD's lists first, then the slots), each followed by the decoders' window. A unit takes only numbers the pool gives without a
+running request's line. When the pool gives too few (a unit finds no number, or the SSD's lists do not fit), the return waits for the
+pool as a prompt that cannot begin does: the decoders run, the imager's rides make room, and the run is ended for the return only when
+its next unit has its numbers. The log says `the return of session ... waits for the pool` when it starts to wait and
+`goes on after N ms of waiting for the pool` when it moves again. With nobody decoding, a return the pool does not give is read at
+the request's begin, back to back.
+
 ## Options
 
 | Option | Default | |
@@ -123,7 +133,7 @@ position. A conversation evicted and read back is bit-equal at its restart point
 ## Tests
 
 `engine/model/tests/store_core_test.cpp` (the core: imaging, settling, marking, the cut on take and on write, the return, each
-rule with a control that fails without it), `engine/server/tests/split_pace_test.cpp`, `mem_watch_test.cpp`,
+rule with a control that fails without it), `engine/server/tests/split_pace_test.cpp`, `join_wait_test.cpp` (a return into a short pool beside decoders), `mem_watch_test.cpp`,
 `split_return_selftest.py` and `split_wait_selftest.py` (source checks that the request paths reach no ride, mark or join),
 `split_test.py` (GPU cases: the imager, the return, the wait, the reader), `quarter_test.cu` (a quarter made on a second
 stream beside a busy one is byte-equal to the as-built image), `disk_test.py`, `fork_test.py`, `squeeze_test.py`.

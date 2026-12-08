@@ -496,6 +496,24 @@ int main() {
     check(!il::read_whole_now(st, c0, 40000, false, il::whole_read_ms(c0, 40000, true, false), e4, step4, true), "a burst never reads a long prompt (over whole_rows) whole");
     check(!il::read_whole_now(st, c0, 8000, true, il::img_read_ms(c0, 8000), edge4, step4, true), "an image request in a burst: the image rule, as before");
     check(il::read_whole_now(st, c0, 8000, false, 0.0, 0.0, 0.0, false), "nobody decoding: whole, as before");
+    // a resume that reads its context again (serve.cpp run(): whole_now(f, rows, true), never in a burst). A paused request keeps its line,
+    // so the context is read again only after a window crossing (rows = the whole conversation, past 1,048,576) or a park on the SSD.
+    // With --interleave-whole-rows at or above the crossing's rows, that resume is a brief reader beside decoders; with the default,
+    // a long prompt; a resume that fits one brief piece is read whole.
+    {
+      il::Settings wide = st;
+      wide.whole_rows = 2097152;
+      const int cross = 1048800;  // the prompt and the reply at the crossing, read again at factor 32
+      const bool b = il::burst_for(true, 2, 0, false);
+      check(!il::read_whole_now(wide, c0, cross, false, il::whole_read_ms(c0, cross, true, false), e4, step4, b),
+            "red: a crossing's resume under --interleave-whole-rows 2097152 beside four decoders is read in pieces (the gap rule)");
+      check(il::brief_reader(wide, cross, false), "red: as a brief reader");
+      check(il::read_whole_now(wide, c0, cross, false, 0.0, 0.0, 0.0, b), "the same resume with nobody decoding: whole (the rows rule)");
+      check(!il::read_whole_now(st, c0, cross, false, il::whole_read_ms(c0, cross, true, false), e4, step4, b) && !il::brief_reader(st, cross, false),
+            "with the default whole_rows the crossing's resume is a long prompt, not a brief reader");
+      check(il::read_whole_now(st, c0, 128, false, il::whole_read_ms(c0, 128, true, false), e4, step4, b),
+            "a resume from its end bookmark (at most 128 rows to read again) is read whole beside decoders");
+    }
     // the burst rule's guards: a queued reader's rows counted again, the owed time and a join respected, resumes never in a burst.
     // The cases marked "red (guard)" fail when built with -DPICO_BURST_UNGUARDED (the burst rule without its guards)
     check(!il::burst_for(true, 3, 2, false), "red (guard): a resume is never read whole by a burst (it is already in the batch)");
@@ -508,6 +526,50 @@ int main() {
     check(il::brief_whole_pass(false, false, 120.0, 0), "nobody decoding: nothing is owed to anyone");
     check(!il::brief_whole_pass(false, true, 0.0, 1), "red (guard): one a pass, so the decoders get their window between two whole reads");
     check(il::brief_whole_pass(false, true, 0.0, 0), "the first, with nothing owed and no join: read whole");
+    // a begin's credit starts after what an earlier credit owed (credit_start), and every credit sets how far it owed (il::credit), so a begin
+    // right after a piece, an admission or a join unit owes the decoders its own setup only. The decoders' last run ended at 10.0 s;
+    // the credit runs 10.0 to 10.5 s, the begin 10.5 to 10.6 s. The cases marked "red (owed)" fail with -DPICO_OWED_V1 (a credit that does
+    // not say how far it owed: the begin owes the credit's 500 ms again)
+    check(il::credit_start(10.0, 10.5, 0.0) == 10.0, "with no earlier credit: from the decoders' last run");
+    check(il::credit_start(5.0, 10.5, 0.0) == 9.5, "at most a second back");
+    {
+      const double dec_end = 10.0, t_credit = 10.5, t_begin_end = 10.6;
+      const auto owed_after = [&](double credit_ms) {  // the credit, then the begin's credit (serve.cpp il_pass, BeginReader)
+        double owed = 0, upto = 0;
+        il::credit(owed, upto, credit_ms, t_credit);
+        il::credit(owed, upto, il::window_ms(st, 1e3 * (t_begin_end - il::credit_start(dec_end, t_credit, upto))), t_begin_end);
+        return owed;
+      };
+      const double begin_ms = il::window_ms(st, 100.0);                                    // the begin's own 100 ms
+      const double piece = il::reader_window_ms(st, 500.0, false, edge4, step4);           // a long prompt's piece of 500 ms
+      const double brief = il::reader_window_ms(st, 500.0, true, edge4, step4);            // a brief reader's piece
+      const double admit = il::window_ms(st, 500.0);                                       // an admission read whole, or a join unit
+      char m[200];
+      std::snprintf(m, sizeof m, "red (owed): a begin right after a piece owes %.1f ms (the piece's window and its own), not the piece's 500 ms again (%.1f)",
+                    piece + begin_ms, owed_after(piece));
+      near(owed_after(piece), piece + begin_ms, m);
+      near(owed_after(brief), brief + begin_ms, "red (owed): after a brief reader's piece, the same");
+      near(owed_after(admit), admit + begin_ms, "red (owed): after an admission (or a join unit) of 500 ms, the begin owes its own 100 ms only");
+      double owed = 0, upto = 0;
+      il::credit(owed, upto, admit, t_credit);
+      near(upto, t_credit, "red (owed): every credit says how far it owed");
+    }
+    // a resume judged last in its pass (serve.cpp run(): the flights the pass already took are in `fl`, none left in rot_) is judged beside
+    // them (il::decoders_beside). The cases marked "red (decoders)" fail with -DPICO_DECODERS_V1 (the turns only: nobody decodes)
+    {
+      il::Settings wide = st;
+      wide.whole_rows = 2097152;
+      const int cross = 1048800;
+      const size_t last = il::decoders_beside(0, 3), first = il::decoders_beside(3, 0);
+      eq((int)last, 3, "red (decoders): a resume judged after the three other flights of its pass is judged beside three decoders");
+      eq((int)first, 3, "a resume judged first in its pass: the three still in the turns");
+      eq((int)il::decoders_beside(0, 0), 0, "nobody in the pass or the turns: nobody decodes");
+      const double ms = last > 0 ? il::whole_read_ms(c0, cross, true, false) : 0.0;  // serve.cpp whole_ms: 0 when decoders_now() is 0
+      check(!il::read_whole_now(wide, c0, cross, false, ms, e4, step4, false),
+            "red (decoders): the crossing's resume judged last in its pass beside three decoders is read in pieces, not whole (a ~97 s silence)");
+      check(il::join_in_units(400.0, 250, step4, st.gap_ms, last > 0),
+            "red (decoders): its return of 400 ms estimated goes out as units beside them, not back to back");
+    }
     // when nobody reads, the first queued prompt that can begin begins
     eq(il::first_that_begins({false, true, true}), 1, "red: a front that finds no line does not hold back the one behind it that can begin");
     eq(il::first_that_begins({true, true}), 0, "the front first when it can");
