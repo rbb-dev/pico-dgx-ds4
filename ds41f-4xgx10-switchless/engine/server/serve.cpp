@@ -4752,8 +4752,9 @@ class Server {
       r.rides0 = a.rides, r.imaged0 = a.imaged, r.marked0 = a.split_pieces, r.started = true;
     }
     ride_split_end(r, t);
-    if (r.flipped || pausing || t - split_ride_at_ < o_.kv_split_ride_ms / 1e3 || t - split_check_at_ < 0.05 || !imager_work()) return;
-    split_check_at_ = t;  // the readings below walk the store's records: at most every 50 ms, not every token row
+    if (r.flipped || pausing || t - split_ride_at_ < o_.kv_split_ride_ms / 1e3 || t - split_check_at_ < 0.05) return;
+    split_check_at_ = t;  // imager_work and the readings below walk the store's records: at most every 50 ms, not every token row
+    if (!imager_work()) return;
     RideReq q;
     if (!imager_live(q.live)) return;
     std::vector<int> live;
