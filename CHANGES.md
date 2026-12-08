@@ -318,6 +318,21 @@ not yet begun) are still read whole, so their users decode together in wide step
   39 rows a step; with it they reach 128. Replies equal to the build before (1,344 + 2,600 positions).
 - Test: `interleave_test` (its burst cases fail without the rule), `brief_queue_test`, `fork_point_test`, `prefix_test`.
 
+**A prompt goes to the Sparks from where their copy of the conversation stops.** With copy drafting on, every Spark keeps each
+line's token history on its GPU, yet every request sent its whole prompt to every Spark from position 0 (12.6 ms a request at 1M
+tokens, 51.3 ms at 4M, measured on an earlier build). With `DSGB10_COPY_DELTA=1` rank 0 sends the prompt from the first position the
+Sparks may not hold, and each Spark rebuilds its copy table from its own history with the kernels a whole prompt runs, so the
+history, its length and its table come out bit for bit as the whole prompt's. Rank 0 keeps a record of what each line holds and
+every rank keeps the same record from the same commands; before the tokens go, every rank confirms its record agrees, and if one
+does not, the whole prompt goes on every rank. The rule (from the first position not held, at most q - 3; the whole prompt for a
+line that held another conversation), the check on every rank and the setting's name are from pico-dgx-ds4's `0580fe6` by Pico; its
+host matcher over each rank's whole history and its stop on a mismatch are not taken.
+- Setting: `DSGB10_COPY_DELTA=1` (not served; only rank 0 reads it); `=2` runs the same path and compares, on every rank, the
+  history, its length and its table with the whole prompt's, one `pmirror-audit` line a rank for each request that sends a tail.
+- Measured: replies bit-equal at 0, 1 and 2 (128K and 1M tokens, turns, regenerate, edit, forks); the audit equal on every rank.
+- Test: `pmirror_test` (fails built with `-DPICO_OLD_PMIRROR` or `-DPICO_PMIRROR_NAIVE`), `pmaudit_test`, `copy_match_test`,
+  `pmirror_ab.py`, `pmirror_ab_log_test.py`.
+
 ## Weights and kernels
 
 **Weights loaded into place.** Each Spark loads its own quarter of the gathered weights straight into its slot of the whole
@@ -575,6 +590,14 @@ their own up kernel wanted for that whole time. The finishing kernel still waits
   Outputs bit-identical.
 - Test: `coll_tests posted` (the posted pair against the old one, bit for bit, at 1 to 16 rows, on one Spark and on four, with a
   control that must differ).
+
+**Skipping the L2 prefetch in steps of chosen sizes, to measure it.** `DSGB10_L2PF_SKIP=LO-HI[:WINDOWS]` turns the L2 weight
+prefetch off in steps of LO to HI rows, in the listed windows (1 the FFN's all-reduce, 2 the attention's all-gather, 3 the
+attention, 4 its all-reduce; none listed: all four). A prefetch writes nothing the model reads, so the output keeps its bits. The
+idea of no prefetch in steps of more than 16 rows is bonellisystems' ([DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark),
+commit `8fdcb2b`); here it is a control over any range, and no skip is served.
+- Setting: `DSGB10_L2PF_SKIP` (unset: the prefetch runs in every step, as served; a value that does not parse stops the start).
+- Test: `l2pf_skip_test` (the parser).
 
 ## Drafting
 
@@ -897,3 +920,9 @@ Fixes to code this repository builds on; each was shown failing before the fix.
 | After a start that lost its conversations, the front end gives way to the next entry | a turn naming a conversation the engine no longer held was read whole, cold, though another entry held most of its prompt | the entry is forgotten and the turn continues the next one |
 | Two settings sent before the loop reads them are both applied | the first was lost (2 of 2 runs) | both are applied |
 | A request the engine will never run is the client's error, not the server's | a prompt past the context the engine allows (with `extend` 0), a request its pool cannot hold, a value out of range or an image the encoder cannot take answered 500, which the clients' SDKs retry | 400 `invalid_request_error` on every route (a prompt past what the engine holds: `prompt is too long`, and `context_length_exceeded` on the OpenAI routes), 503 with `Retry-After` while the engine stops; the engine says which in protocol version 7 ([protocol.md](docs/protocol.md#a-request-the-engine-will-not-run)); mock-engine tests of each route, whole and streamed, and a host test of the engine's choice |
+| A fork that restarts from its base's older end bookmark gets that bookmark's state | the base's save moved the end bookmark to the base's live end first, so the fork restored those rings and carries over a cache cut at the older position: 64 of 64 log-probabilities differed from the same fork of a conversation checkpointed there | the save leaves the bookmark where it is: bit-equal, 64 of 64. Found by ajclark ([ajclark/pico-dgx-ds4 `333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) |
+| The Engram reader's io_uring submits what an earlier call left in the ring | SQEs an enter answered with EAGAIN or EBUSY, or left by a short count, were never submitted again, and a wait on their reads never returned (an injected EAGAIN: 0 of 3 reads) | every SQE published and not yet consumed is submitted, as liburing counts them: 3 of 3 reads complete with the file's bytes. Found by ajclark ([ajclark/pico-dgx-ds4 `333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) |
+| A relayed collective carries the size its sender wrote | in relay mode (`DSGB10_RING_DIRECT` unset), a proxy that saw a neighbour's new sequence number could read the slot's previous size and operation, which the card places before it, and relay the wrong length | the sender also writes a check word after them and the proxy reads the size only once it has landed; the flag's layout, which the GPU reads, is unchanged; the served direct ring never relays; a host test lands the flag in pieces. Found by Rikka-Sei ([Rikka-Sei/pico-dgx-ds4 `df76db3`](https://github.com/Rikka-Sei/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)); the fix there reorders the struct |
+| A very small temperature samples as DeepSeek's reference does | the sampler divided by the temperature as sent: at 1e-38 every logit above 3.4 became infinite, the lowest such id won and the log-probabilities were NaN (ids 0, 3, 0, 3, ... with 64 NaN log-probabilities) | a temperature above 0 samples at max(T, 1e-5), the rule of DeepSeek's reference sampler ([`inference/model.py`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/inference/model.py), `sample()`); 1e-38 replies as 1e-5 with the same seed, and every temperature from 1e-5 up keeps its bits. Found by Rikka-Sei ([`df76db3`](https://github.com/Rikka-Sei/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) and ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) |
+| A row with no finite logit never sends a token | the argmax of a row whose every logit is NaN or -inf is 2,147,483,647, which went out as a token | the request ends with an error at that row, every rank stops after the step that reads it, and its conversation is not kept; a host test of the rule. Found by Rikka-Sei ([`df76db3`](https://github.com/Rikka-Sei/pico-dgx-ds4/commit/df76db3c0bdb51c93cb5120295f15fcea3f36690)) and ajclark ([`333faf9`](https://github.com/ajclark/pico-dgx-ds4/commit/333faf94830d6df2c3f9784c5d0f82d7ef77f087)) |
+| Image rows with a value that is not finite are refused | image rows sent as rows were copied unchecked, and one inf or NaN turned every later position into NaN through attention | the frame is refused (400) before anything runs; a host test |
