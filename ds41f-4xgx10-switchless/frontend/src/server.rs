@@ -141,6 +141,41 @@ pub struct App {
     counter: AtomicU64,
     /// Loop Repair's switch and counts (repair.rs)
     pub repair: crate::repair::LoopRepair,
+    /// The replies' stream ends by who ended them (Ender's order): every end is counted once and logged once
+    pub ends: [AtomicU64; 4],
+}
+
+/// Who ended a reply's stream. Every end writes one line, "req N session S: stream ended by WHO (why; the engine's reason R)", and
+/// counts in App::ends. Client: the client went away before the end (the front then cancels the engine's run, which reports
+/// "cancelled"). Front: the front's own stop rule (a stop string in the answer, or Loop Repair's follow-up that could not go). LoopGuard:
+/// the guard saw a repetition loop and ended the reply (Loop Repair off, already used, or the loop outside the reasoning). Engine: the
+/// engine ended the run by itself (a stop, the length or window limit, an error, or its own cancel) or its stream closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ender {
+    Client = 0,
+    Front = 1,
+    LoopGuard = 2,
+    Engine = 3,
+}
+
+impl Ender {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Ender::Client => "the client",
+            Ender::Front => "the front",
+            Ender::LoopGuard => "the loop guard",
+            Ender::Engine => "the engine",
+        }
+    }
+}
+
+/// The stream-end line (one a reply; `reason`: the engine's Done reason when one came).
+pub(crate) fn end_line(req: u64, session: u64, who: Ender, why: &str, reason: Option<DoneReason>) -> String {
+    format!(
+        "req {req} session {session}: stream ended by {} ({why}; the engine's reason: {})",
+        who.as_str(),
+        reason.map_or("none: no DONE came".to_string(), |r| format!("{r:?}").to_lowercase())
+    )
 }
 
 impl App {
@@ -168,6 +203,7 @@ impl App {
             dsml_id,
             counter: AtomicU64::new(0),
             repair,
+            ends: Default::default(),
         });
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let (weak, mut rx) = (Arc::downgrade(&app), app.engine.watch_info());
@@ -824,6 +860,12 @@ struct Gen {
     repair_images: Option<Vec<u8>>,
     /// For the log line: how long this request held the session table's lock, its plan's turns and its finish.
     lock_held: Duration,
+    /// Who cut the reply short, when the front did (a stop string, the loop guard, a follow-up that could not go), and why; None: the
+    /// engine's own end, or the client's when the reply is dropped unfinished. `ended`: the end line is written (once).
+    ender: Option<(Ender, &'static str)>,
+    hold_end: bool,             // a route that reads the reply itself (recipe) records the engine's end only once it has its verdict
+    held_done: Option<DoneReason>, // the engine's end held meanwhile (finish_end)
+    ended: bool,
     /// With `Prepared::raw`: the reply's text as the stop matcher passed it, not yet taken, and how many output ids it
     /// stands for (every id `kept` counts, a stop id included, so the counts add up to the usage's completion tokens).
     raw: Option<RawOut>,
@@ -991,7 +1033,10 @@ impl Gen {
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
-                None => return Some(Err(GenError::server("engine stream ended".into()))),
+                None => {
+                    self.record_end(Ender::Engine, "its stream to the front closed", None);
+                    return Some(Err(GenError::server("engine stream ended".into())));
+                }
             };
             match ev {
                 EngineEvent::Tokens(t) => {
@@ -1039,6 +1084,7 @@ impl Gen {
                         self.feed(&pass, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
+                            self.ender.get_or_insert((Ender::Front, "a stop string in the answer"));
                             self.app.engine.cancel(self.req_id);
                         }
                     }
@@ -1064,6 +1110,10 @@ impl Gen {
                                         self.app.repair.still_looped.fetch_add(1, Ordering::Relaxed);
                                     }
                                     self.stopped = Some(Finish::Stop);
+                                    self.ender.get_or_insert((
+                                        Ender::LoopGuard,
+                                        if self.repaired { "a repetition loop after the loop repair" } else { "a repetition loop" },
+                                    ));
                                 }
                                 self.app.engine.cancel(self.req_id);
                             }
@@ -1094,6 +1144,7 @@ impl Gen {
                             Err(e) => {
                                 eprintln!("req {} session {}: loop repair not started ({e}); the reply ends here", self.req_id, self.session_id);
                                 self.stopped = Some(repair_not_sent(&e, false).unwrap_or(Finish::Stop)); // always Ok here
+                                self.ender.get_or_insert((Ender::LoopGuard, "a repetition loop; the loop repair could not start"));
                             }
                         }
                     }
@@ -1107,10 +1158,12 @@ impl Gen {
                                 }
                                 Err(e) => {
                                     eprintln!("req {} session {}: loop repair: the engine does not hold the conversation ({}) and it cannot go whole ({e}); the reply ends here", d.req_id, self.session_id, d.error);
+                                    self.ender.get_or_insert((Ender::Front, "the loop repair's follow-up could not go whole"));
                                     match repair_not_sent(&e, true) {
                                         Ok(f) => self.stopped = Some(f),
                                         Err(err) => {
                                             self.done = true;
+                                            self.record_done(d.reason);
                                             self.give_up();
                                             return Some(Err(err));
                                         }
@@ -1120,6 +1173,7 @@ impl Gen {
                         } else {
                             if let Err(e) = self.resend(&d.error).await {
                                 self.done = true;
+                                self.record_end(Ender::Engine, "it no longer holds the conversation and it could not go whole", Some(d.reason));
                                 self.give_up();
                                 return Some(Err(e));
                             }
@@ -1127,6 +1181,7 @@ impl Gen {
                         }
                     }
                     self.done = true;
+                    self.record_done(d.reason);
                     if d.reason == DoneReason::Error || d.reason == DoneReason::TooLarge {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
@@ -1226,6 +1281,26 @@ impl Gen {
                 }
             }
         }
+    }
+
+    /// The end line and its count, once a reply: `who` and `why` as given.
+    fn record_end(&mut self, who: Ender, why: &str, reason: Option<DoneReason>) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        self.app.ends[who as usize].fetch_add(1, Ordering::Relaxed);
+        eprintln!("{}", end_line(self.req_id, self.session_id, who, why, reason));
+    }
+
+    /// The end of a reply that a DONE ended: whoever cut it short in the front (`ender`), else the engine, with its reason.
+    fn record_done(&mut self, reason: DoneReason) {
+        if self.hold_end {
+            self.held_done = Some(reason);
+            return;
+        }
+        let (who, why) = self.ender.unwrap_or((Ender::Engine, "its own end of the run"));
+        self.record_end(who, why, Some(reason));
     }
 
     /// Pass on the text still held by the decoder and the stop matcher.
@@ -1536,11 +1611,38 @@ fn parser_start(reasoning_first: bool) -> ThinkingMode {
     if reasoning_first { ThinkingMode::Thinking } else { ThinkingMode::Chat }
 }
 
+impl Gen {
+    /// The front ends the reply (recipe's side failed: an unreadable call, a reply it could not read) before the generation is dropped.
+    pub(crate) fn front_ends(&mut self, why: &'static str) {
+        self.ender.get_or_insert((Ender::Front, why));
+    }
+    /// The route reads the reply itself (recipe): the engine's end is held until the route knows whether it ended the reply (finish_end).
+    pub(crate) fn hold_done_end(&mut self) {
+        self.hold_end = true;
+    }
+    /// The route's verdict is in: the engine's end, if one came, is recorded now, named by whoever ended the reply (front_ends first).
+    pub(crate) fn finish_end(&mut self) {
+        self.hold_end = false;
+        if let Some(r) = self.held_done.take() {
+            self.record_done(r);
+        }
+    }
+}
+
 impl Drop for Gen {
     fn drop(&mut self) {
+        if let Some(r) = self.held_done.take() {
+            // the engine's end was held for a route's verdict and the route never gave it (the client left and the handler was dropped):
+            // the reply was whole on the engine's side, so the client ended it unless the front had already
+            let (who, why) = self.ender.unwrap_or((Ender::Client, "it went away before the front had read the whole reply"));
+            self.record_end(who, why, Some(r));
+        }
         if !self.done {
             // The client went away mid-request: the session stays as it was. If the engine cut its history meanwhile, the
             // conversation's next request is answered `PrefixGone` and goes whole.
+            // whoever had already cut the reply short (a stop string, the loop guard, the front on recipe's error) ended it; else the client
+            let (who, why) = self.ender.unwrap_or((Ender::Client, "it went away before the end; the front cancels the engine's run"));
+            self.record_end(who, why, None);
             self.app.engine.cancel(self.req_id);
             self.give_up();
         }
@@ -1647,6 +1749,10 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         held: Vec::new(),
         repair_images: None,
         lock_held,
+        ender: None,
+        hold_end: false,
+        held_done: None,
+        ended: false,
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1799,6 +1905,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         held: Vec::new(),
         repair_images,
         lock_held: plan_lock,
+        ender: None,
+        hold_end: false,
+        held_done: None,
+        ended: false,
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,

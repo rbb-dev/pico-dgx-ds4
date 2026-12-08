@@ -1060,6 +1060,44 @@ async fn a_last_tag_that_cannot_be_read_streams_closed_and_unreadable() {
     assert!(ends_with_the_error(&ev), "{ev:?}");
 }
 
+/// A stream that recipe cannot read (an unreadable call) is ended by the front: its end line names the front, never the client, which
+/// is still there and gets the error event (not "the client went away").
+#[tokio::test]
+async fn an_unreadable_call_ends_the_stream_by_the_front() {
+    // the engine's DONE arrives with the last chunk at once (no delay): the end must still be the front's, recorded after recipe's verdict
+    let r = rig("unreadend", None, false).await;
+    let last = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"a\">\n<｜DSML｜parameter name=\"p\" string=\"yes\"/>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let read = || -> [u64; 4] { std::array::from_fn(|i| r.app.ends[i].load(std::sync::atomic::Ordering::Relaxed)) };
+    let before = read();
+    let ev = streamed_block(&r, &["a"], last).await;
+    assert!(ends_with_the_error(&ev), "{ev:?}");
+    let mut now = read();
+    for _ in 0..100 {
+        if now != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        now = read();
+    }
+    assert_eq!(now[Ender::Front as usize] - before[Ender::Front as usize], 1, "the front ended it: {before:?} -> {now:?}");
+    assert_eq!(now[Ender::Client as usize], before[Ender::Client as usize], "red: not the client, which got the error: {before:?} -> {now:?}");
+}
+
+/// A whole (not streamed) /v1/messages reply with an unreadable call is answered 500 by the front: its end line names the front, not the
+/// engine, though the engine's DONE came first.
+#[tokio::test]
+async fn an_unreadable_call_in_a_whole_reply_is_ended_by_the_front() {
+    let r = rig("unreadwhole", None, false).await;
+    let last = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"a\">\n<｜DSML｜parameter name=\"p\" string=\"yes\"/>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let read = || -> [u64; 4] { std::array::from_fn(|i| r.app.ends[i].load(std::sync::atomic::Ordering::Relaxed)) };
+    let before = read();
+    let (messages, _) = calls_both(&r, &["a"], last).await;
+    assert_eq!(messages, Err(500), "the whole reply is the protocol's error");
+    let now = read();  // the whole reply's end is recorded before it is answered: no wait
+    assert_eq!(now[Ender::Front as usize], before[Ender::Front as usize] + 1, "red: the front ended the whole reply, once: {before:?} -> {now:?}");
+    assert_eq!(now[Ender::Client as usize], before[Ender::Client as usize], "no client went away: {before:?} -> {now:?}");
+}
+
 /// A value written as an attribute (`<｜DSML｜parameter data="[1,2,3]" string="false" />`, the form deepseek-recipe issue #61
 /// captured from V4; the reference encoder writes `name="data"` and the value inside the tag) cannot be read: the call comes as
 /// arguments no JSON reader takes, never {} or a call without that argument, which a client would run.

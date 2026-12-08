@@ -126,6 +126,17 @@ async fn client_leaves(tag: &str, stream: bool, bound: Duration) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(app.gate.status(true).contains("in_flight 0"), "the request stays counted: {}", app.gate.status(true));
+    // the end is named the client's (the engine's run is then cancelled by the front, which the engine reports as
+    // "cancelled": the line tells the two apart)
+    let mut ends = [0u64; 4];
+    for _ in 0..100 {
+        ends = std::array::from_fn(|i| app.ends[i].load(Ordering::Relaxed));
+        if ends.iter().sum::<u64>() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ends, [1, 0, 0, 0], "one end, by the client");
     server.abort();
 }
 
@@ -187,6 +198,31 @@ async fn a_frame_over_the_engines_limit_is_413() {
     assert!(sse.contains("\"code\":413") && sse.contains("400 MiB"), "{sse}");
     let control = answer_of("err-chat", false, DoneReason::Error).await;
     assert!(control.starts_with("HTTP/1.1 500"), "an engine error stays 500: {control}");
+}
+
+/// An end the engine makes by itself is named the engine's, with its reason, and the line says who ended a stream in
+/// each of the four cases (the words the logs are read by).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_the_engine_makes_is_named_the_engines() {
+    let (app, addr, _fake, server) = rig_with("end-engine", Some((DoneReason::Error, "a fault".into())), super::tests::cfg()).await;
+    let mut client = post(addr, false).await;
+    let mut buf = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+    let mut ends = [0u64; 4];
+    for _ in 0..100 {
+        ends = std::array::from_fn(|i| app.ends[i].load(Ordering::Relaxed));
+        if ends.iter().sum::<u64>() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ends, [0, 0, 0, 1], "one end, by the engine");
+    server.abort();
+    let l = end_line(7, 9, Ender::LoopGuard, "a repetition loop", Some(DoneReason::Cancelled));
+    assert_eq!(l, "req 7 session 9: stream ended by the loop guard (a repetition loop; the engine's reason: cancelled)");
+    assert!(end_line(1, 2, Ender::Client, "it went away", None).contains("stream ended by the client (it went away; the engine's reason: none"));
+    assert!(end_line(1, 2, Ender::Front, "a stop string in the answer", Some(DoneReason::Cancelled)).contains("stream ended by the front"));
+    assert!(end_line(1, 2, Ender::Engine, "its own end of the run", Some(DoneReason::Stop)).contains("stream ended by the engine (its own end of the run; the engine's reason: stop)"));
 }
 
 /// The front-end's governor is switched on by --front-mib and by nothing else: with the flag a process over its limit refuses image

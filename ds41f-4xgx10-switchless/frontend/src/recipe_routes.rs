@@ -594,6 +594,7 @@ where
         Err(e) => return api_error(api, e.0, &e.1, e.2),
     };
     dump(&app, &asked.dump, &p, &gen);
+    gen.hold_done_end(); // the engine's end is recorded once recipe has read the reply (finish_end below)
     let mut chunks = vec![ready(&gen)];
     let mut out = Vec::new();
     let (finish, usage) = loop {
@@ -603,7 +604,10 @@ where
         match end {
             None => continue,
             Some(Ok(x)) => break x,
-            Some(Err(e)) => return api_error(api, e.status, e.kind, e.msg),
+            Some(Err(e)) => {
+                gen.finish_end();
+                return api_error(api, e.status, e.kind, e.msg);
+            }
         }
     };
     chunks.push(last_chunk(finish));
@@ -616,18 +620,29 @@ where
     while let Some(c) = events.next().await {
         match c {
             Ok(c) => response.accumulate(c),
-            Err(e) => return api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("the reply could not be read: {e:?}")),
+            Err(e) => {
+                gen.front_ends("recipe could not read the reply; the front answered the protocol's error");
+                gen.finish_end();
+                return api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("the reply could not be read: {e:?}"));
+            }
         }
     }
     // a call whose arguments could not be read is no call a client may run (Anthropic's SDK throws on one; on /v1/responses the
     // input would be the parser's marker); the last call, when the engine's limit cut it inside, stays as cut
     if api != Api::Chat && calls.lock().unwrap().unreadable(gen.cut_by_limit) {
+        gen.front_ends("a tool call in the reply could not be read; the front answered the protocol's error");
+        gen.finish_end();
         return api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "server_error", UNREADABLE);
     }
     let mut body = match serde_json::to_value(&response) {
         Ok(v) => v,
-        Err(e) => return api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+        Err(e) => {
+            gen.front_ends("the response could not be written; the front answered the protocol's error");
+            gen.finish_end();
+            return api_error(api, StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string());
+        }
     };
+    gen.finish_end();
     if let Some(u) = body.get_mut("usage") {
         engine_usage(api, u, &usage);
     }
@@ -940,6 +955,7 @@ where
         let engine = std::sync::Mutex::new(None); // the engine's usage and the reply's stop string, set before its last chunks go to recipe
         let failed = AtomicBool::new(false); // the generation failed: its error event ends the stream, not recipe's finish
         let seq = AtomicU64::new(0); // the Responses stream's next sequence_number, for its error event
+        gen.hold_done_end(); // the engine's end is recorded once recipe's verdict is in (finish_end below)
         let (fed, forwarded) = {
             let feed = feed(&mut gen, itx, &tx, &engine, &failed);
             let forward = forward::<T>(api, processor.into_protocol_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(irx)), &tx, &engine, &failed, &calls, &seq);
@@ -955,6 +971,10 @@ where
                 f = &mut feed => (f, (&mut forward).await),
             }
         };
+        if forwarded.is_err() {
+            gen.front_ends("recipe could not read the reply (or a tool call in it); the front ended it with the protocol's error");
+        }
+        gen.finish_end();
         drop(gen); // a generation still running is cancelled on the engine (`Gen`'s drop)
         let seq = seq.load(Ordering::SeqCst);
         // a failure ends the stream with the protocol's error event, once: the engine's first, else recipe's

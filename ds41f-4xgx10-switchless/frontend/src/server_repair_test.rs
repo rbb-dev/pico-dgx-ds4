@@ -108,6 +108,19 @@ fn reasoning_and_answer(v: &Value) -> (String, String) {
     (m["reasoning_content"].as_str().unwrap_or("").to_string(), m["content"].as_str().unwrap_or("").to_string())
 }
 
+/// The stream ends so far by who ended them: [client, front, loop guard, engine] (App::ends, the "stream ended by" lines). The count
+/// comes a moment after the answer (the request's task writes it after its last frame): read until it stops at `want` or 2 s pass.
+async fn ends_reach(r: &Rig, want: [u64; 4]) -> [u64; 4] {
+    let read = || -> [u64; 4] { std::array::from_fn(|i| r.app.ends[i].load(Ordering::Relaxed)) };
+    for _ in 0..100 {
+        if read() == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    read()
+}
+
 /// The prompt lengths the mock engine saw, in order.
 fn prompt_lens(r: &Rig) -> Vec<usize> {
     r.seen.lock().unwrap().iter().filter_map(|s| if let Seen::Submit { n_prompt, .. } = s { Some(*n_prompt) } else { None }).collect()
@@ -155,6 +168,8 @@ async fn off_a_reasoning_loop_ends_the_reply_as_before() {
     assert!(answer.is_empty(), "no answer without Loop Repair: {v}");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     assert_eq!(r.app.repair.json()["repaired"], 0);
+    // the end is the loop guard's, not the engine's "cancelled" (which is what the engine reports after the guard's cancel)
+    assert_eq!(ends_reach(&r, [0, 0, 1, 0]).await, [0, 0, 1, 0], "one end, by the loop guard");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -171,6 +186,8 @@ async fn on_a_reasoning_loop_ends_the_reasoning_and_the_model_answers() {
     let (completion, reasoning_tokens) = (u["completion_tokens"].as_u64().unwrap(), u["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap());
     assert!(completion > reasoning_tokens && reasoning_tokens > 0, "both parts counted: {u}");
     assert_eq!(r.app.repair.json()["repaired"], 1);
+    // a repaired reply ends once, by the engine's own end of the follow-up: the guard's cut and the follow-up are not ends
+    assert_eq!(ends_reach(&r, [0, 0, 0, 1]).await, [0, 0, 0, 1], "one end, by the engine");
     // the follow-up continues the conversation the engine holds: it names that entry and carries only what follows it, </think>
     // (and the last reasoning id when the engine held none past it), on the same session, at top_p 1.0; the prompt it makes is the
     // request's, the reasoning the client got, </think>
@@ -247,11 +264,14 @@ async fn an_answer_that_loops_ends_as_before_and_a_loop_in_the_answer_is_not_rep
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     assert_eq!(r.app.repair.json()["repaired"], 1, "one repair at most");
     assert_eq!(r.app.repair.json()["still_looped"], 1);
+    // looped again after the repair: the loop guard ended it
+    assert_eq!(ends_reach(&r, [0, 0, 1, 0]).await, [0, 0, 1, 0], "one end, by the loop guard");
     // MOCK_LOOP loops after its reasoning ended: the answer phase, never repaired
     let (_, body) = post(r.addr, "/v1/chat/completions", chat_body("MOCK_LOOP", false)).await;
     let v: Value = serde_json::from_str(&body).unwrap();
     assert!(reasoning_and_answer(&v).1.contains("Let me think about this again."), "{v}");
     assert_eq!(r.app.repair.json()["repaired"], 1);
+    assert_eq!(ends_reach(&r, [0, 0, 2, 0]).await, [0, 0, 2, 0], "a loop in the answer: the loop guard again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
