@@ -8,6 +8,11 @@ After=network-online.target
 Type=exec
 WorkingDirectory=%h/dsgb10
 EnvironmentFile=%h/dsgb10/pico.env
+# a user unit's After=network-online.target orders nothing (the user manager has no such target): at boot dsfront could start
+# before its LAN or WireGuard address was assigned ("cannot listen on ...: Cannot assign requested address"). It waits for every
+# address it will listen on (LAN_ADDR and FRONT_ARGS' --listen values) for at most 120 s, then starts or fails with their names.
+ExecStartPre=%h/dsgb10/bin/wait-addr 120 ${LAN_ADDR} $FRONT_ARGS
+TimeoutStartSec=150
 # listens on loopback and on rank 0's LAN address, never 0.0.0.0. The key file is the API key every request and the
 # dashboard need; the table file keeps the session table across a restart; the admin socket is the service's own.
 ExecStart=%h/dsgb10/bin/dsfront serve --listen 127.0.0.1:${PORT} --listen ${LAN_ADDR}:${PORT} --engine-socket %h/dsgb10/run/engine.sock --api-key-file %h/dsgb10/api-key --admin-socket %h/dsgb10/run/admin.sock --hold-s ${HOLD_S} --table-file %h/dsgb10/run/front.table $FRONT_ARGS

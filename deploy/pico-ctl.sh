@@ -141,6 +141,8 @@ do_install() {
   [ -r "$BIN/fleet.conf" ] || die "put your fleet file at $BIN/fleet.conf (deploy/fleet.conf.example)"
   [ -r "$src/tools/gpu-clock" ] || die "the clock tool $src/tools/gpu-clock is missing"
   install -m 755 "$src/tools/gpu-clock" "$BIN/gpu-clock"
+  [ -r "$src/tools/wait-addr" ] || die "the address waiter $src/tools/wait-addr is missing"
+  install -m 755 "$src/tools/wait-addr" "$BIN/wait-addr"  # pico-front.service's ExecStartPre
   install -m 755 "$0" "$BIN/pico-ctl.sh"
   local here; here=$(cd "$(dirname "$0")" && pwd)
   install -m 644 "$here/pico-engine.service" "$HOME/.config/systemd/user/pico-engine.service"

@@ -14,6 +14,9 @@ named on its first lines; [`docs/setup.md`](../docs/setup.md) gives the order an
   (copy `setup.conf.example`; the filled-in copy is not committed). [README, Install](../README.md#install).
 - `fabric-xfer/` sends the workers their files over RDMA on both rails, each file read once on rank 0 and every chunk
   checked on arrival (C, libibverbs; its README says how). `setup.sh` builds it and sends the weight files and Engram shards with it.
+- `pico-front.service` waits for the addresses it listens on (`ExecStartPre`: [`tools/wait-addr`](../ds41f-4xgx10-switchless/tools/wait-addr),
+  at most 120 s): a user unit's `After=network-online.target` orders nothing, so at boot it could start before the LAN or WireGuard
+  address was assigned. `pico-ctl.sh install` puts the tool in `~/dsgb10/bin`.
 - The GPU clock tool is [`ds41f-4xgx10-switchless/tools/gpu-clock`](../ds41f-4xgx10-switchless/tools/gpu-clock); `pico-ctl.sh install` puts it in `~/dsgb10/bin` and stops if it is missing.
 
 Replace every `<placeholder>` (a user name, an address, a host name) before the first start. `pico-ctl.sh install` copies the

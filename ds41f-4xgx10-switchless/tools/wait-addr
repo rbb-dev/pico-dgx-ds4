@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# wait-addr SECONDS ADDR_OR_ARGS...: wait until every address a service will listen on is assigned on this machine, at most SECONDS.
+# pico-front.service runs it as its ExecStartPre (deploy/pico-front.service): a user unit's After=network-online.target orders nothing
+# (the user manager has no such target), so at boot dsfront could start before the LAN or WireGuard address was assigned and fail
+# with "cannot listen on ADDR:PORT: Cannot assign requested address".
+# The arguments are read as the unit passes them: a bare address before the first option (LAN_ADDR) is waited for; after it only the
+# value of each --listen (ADDR:PORT, or [ADDR]:PORT for IPv6) is; every other word is skipped (an option's value that is an address,
+# such as --dashboard-host's, is not one dsfront listens on). 127.0.0.1, ::1, 0.0.0.0 and :: are never waited for.
+# Exit 0 when all are assigned (one line naming them), 1 when the time runs out (one line naming the ones missing), 2 on bad usage.
+set -u
+secs=${1:-}
+[[ $secs =~ ^[0-9]+$ ]] || { echo "wait-addr: usage: wait-addr SECONDS ADDR_OR_ARGS..." >&2; exit 2; }
+shift
+command -v ip > /dev/null || { echo "wait-addr: the ip command is not on PATH ($PATH)" >&2; exit 2; }
+want=()
+opts=0  # an option was seen: bare words are option values from here on
+add() {  # an address, without the port and brackets
+  local a=$1
+  case $a in 127.0.0.1|::1|0.0.0.0|::|"") return ;; esac
+  want+=("$a")
+}
+while (($#)); do
+  case $1 in
+    --listen) opts=1; shift; v=${1:-}
+              if [[ $v == \[*\]:* ]]; then v=${v#[}; v=${v%%]*}; else v=${v%:*}; fi
+              add "$v" ;;
+    --listen=*) opts=1; v=${1#--listen=}
+                if [[ $v == \[*\]:* ]]; then v=${v#[}; v=${v%%]*}; else v=${v%:*}; fi
+                add "$v" ;;
+    -*) opts=1 ;;
+    *) ((opts == 0)) && [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || $1 =~ ^[0-9a-fA-F]*:[0-9a-fA-F:]*$ ]] && add "$1" ;;
+  esac
+  shift || true
+done
+((${#want[@]})) || { echo "wait-addr: nothing to wait for"; exit 0; }
+missing() {  # the wanted addresses not assigned now
+  local have m=() a
+  have=$(ip -o addr show 2>/dev/null | awk '{print $4}' | sed 's|/.*||')
+  for a in "${want[@]}"; do grep -qxF -- "$a" <<< "$have" || m+=("$a"); done
+  printf '%s\n' "${m[@]}"
+}
+end=$((SECONDS + secs))
+while :; do
+  m=$(missing)
+  [[ -z $m ]] && { echo "wait-addr: assigned: ${want[*]} (after $((SECONDS)) s)"; exit 0; }
+  ((SECONDS >= end)) && { echo "wait-addr: after ${secs} s these addresses are still not assigned here: $(echo $m)" >&2; exit 1; }
+  sleep 1
+done
