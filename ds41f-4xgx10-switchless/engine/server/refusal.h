@@ -41,6 +41,49 @@ struct Ask {
   int32_t vocab;
 };
 
+// A sampled token outside the vocabulary [0, vocab) (the sampler's argmax of a row whose every logit is NaN or -inf keeps its start,
+// INT_MAX: a numerical fault upstream). The request ends at that row with kError and this text; the token is never sent and its
+// conversation is not kept (its state is what gave the NaNs). Host only: the device is not changed (the step queued behind it may
+// still stop the engine at its embedding's range check; no wrong token reaches a client first). A token in range: no Why.
+inline Why sample_end(int32_t token, int32_t vocab) {
+  if (token >= 0 && token < vocab) return Why{};
+  return Why{fe::kError, "the engine could not sample a token: the row had no token in the vocabulary (non-finite logits)"};
+}
+
+// The temperature the engine samples a request at: greedy at 0, else at least kRefMinTemperature, as DeepSeek's reference sampler
+// (deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py:1291-1293: `if temperature == 0: return logits.argmax`, then
+// `logits / max(temperature, 1e-5)`). The sampler, the certified head and the drafter all divide by this one value: below 1e-5 the
+// sampler's 1 / T overflowed (1e-38: every logit above 3.4 became +inf, the lowest such id won, the logprobs were NaN). Every
+// T >= 1e-5 is passed as it is. (T < 0 and NaN are refused before: check_start.)
+constexpr float kRefMinTemperature = 1e-5f;
+inline float temperature_floor(float t) { return t > 0.f && t < kRefMinTemperature ? kRefMinTemperature : t; }
+
+// Image rows sent as rows (kFlagImages, bf16): a value that is not finite (exponent all ones: inf or NaN) would make every position
+// after it NaN through attention, then the router's and the sampler's ids out of range. Refused (kRefused), checked when the frame is
+// read (the Io thread), before anything runs. Rows made by the engine's own encoder (kFlagPixels) are not these.
+inline Why rows_refused(const uint16_t* bf16, size_t n) {
+  for (size_t i = 0; i < n; ++i)
+    if ((bf16[i] & 0x7F80u) == 0x7F80u) return refused(fe::kRefused, "an image row holds a value that is not finite (inf or NaN)");
+  return Why{};
+}
+
+// The name a DONE reason has in the server's log lines (the run's ends, a request's closing line)
+inline const char* reason_name(uint32_t reason) {
+  switch (reason) {
+    case fe::kStop: return "stop";
+    case fe::kLength: return "length";
+    case fe::kCancelled: return "cancelled";
+    case fe::kContext: return "context";
+    case fe::kError: return "error";
+    case fe::kTooLarge: return "too large";
+    case fe::kPrefixGone: return "prefix gone";
+    case fe::kRefused: return "refused";
+    case fe::kTooLong: return "too long";
+    case fe::kUnavailable: return "unavailable";
+    default: return "?";
+  }
+}
+
 // The first check the request fails, in start()'s order: kTooLong for a prompt past ctx_limit, kRefused for any value no request may
 // have (the front-end's own checks keep a client's request from reaching most of them). kTooLong's text is the end of Anthropic's
 // "prompt is too long: N tokens > M maximum", the form the front-end's own check uses; the front-end puts the beginning before it.

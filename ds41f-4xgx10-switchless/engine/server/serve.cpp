@@ -402,6 +402,7 @@ class Io {
         if (p.size() != off + rows * fe::kImageDim * 2) return false;
         r.img.resize(rows * fe::kImageDim);
         std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        if (const refusal::Why w = refusal::rows_refused(r.img.data(), r.img.size()); w.stops()) r.refuse = w.text;  // refused at admit
       }
       if (r.h.flags & fe::kFlagPixels) {  // vision: the images as pixels (pixels.h)
         pixels::Result pr = pixels::parse(p.data(), p.size(), base, r.h.flags);
@@ -666,6 +667,7 @@ struct Flight {
   imghold::Hold img;                 // its image rows in the store: the key the ranks hold them under, and how many rows
   std::vector<char> enc;             // a pixel request: which spans' rows are written (the images encoded so far)
   std::string err;                   // the error its DONE carries when it ends in one
+  bool sample_failed = false;        // a row of its came back with no token (refusal::sample_end): it ends kError, its conversation dropped
   bool parked = false;               // a standstill parked it on the SSD: its conversation is off its line and comes back when the pool can hold it
   double t_parked = 0;               // when (now_s); the oldest parked flight comes back first
   turns::Wait wt;                    // the turn rule's tie: whether the last run took it, and when its last wait ended
@@ -1600,7 +1602,21 @@ class Server {
     return best;
   }
 
+  // The one way a sampled token reaches its client and the response (the prompt's first token, decode_one's and the batch's runs,
+  // drafts and copy rows included: they all come here). A row with no token (refusal::sample_end) is not sent: the flight is marked
+  // to end kError (its DONE text, its conversation dropped at finish) and false comes back; the caller stops the request.
+  [[nodiscard]] bool emit(Flight& f, const model::SampleOut& o, int row) {
+    if (const refusal::Why w = refusal::sample_end(o.row[row].token, (int32_t)model::kVocab); w.stops()) {
+      f.sample_failed = true, f.err = w.text;
+      return false;
+    }
+    tokens(f.rq, o, row);
+    f.out.push_back(o.row[row].token);
+    return true;
+  }
+  // The TOKENS frame of row `row` (only emit() calls it; it sends no row without a token either)
   void tokens(const Request& rq, const model::SampleOut& o, int row) {
+    if (refusal::sample_end(o.row[row].token, (int32_t)model::kVocab).stops()) return;
     const bool lp = rq.h.flags & fe::kFlagLogprobs;
     const int nt = lp ? std::min<int>({(int)rq.h.n_top_logprobs, model::ops::kTopLogprobs, o.n_top}) : 0;
     const fe::TokensHeader t{rq.h.req_id, 1, (lp ? fe::kTokLogprobs : 0u) | (nt ? fe::kTokTop : 0u)};
@@ -1707,6 +1723,11 @@ class Server {
   void admit(Request&& rq, bool front = false) {
     if (Io::cancelled(rq)) {  // its client left (or the server stops) while it queued: nothing is made for it
       done(rq, fe::kCancelled, 0, 0, now_s(), 0);
+      return Io::forget(rq);
+    }
+    if ((rq.h.flags & fe::kFlagImages) && !rq.refuse.empty()) {  // rows sent as rows with a value that is not finite (refusal::rows_refused)
+      const refusal::Why why = refusal::refused(fe::kRefused, rq.refuse);
+      done(rq, why.reason, 0, 0, now_s(), 0, why.text);
       return Io::forget(rq);
     }
     if (rq.h.flags & fe::kFlagPixels) {  // pixels.h: a frame the engine will not run, or a request the encoder cannot take
@@ -1831,7 +1852,7 @@ class Server {
       done(f.rq, why.stops() ? why.reason : fe::kCancelled, 0, 0, f.t_start, 0, why.text);
       return Io::forget(f.rq);
     }
-    f.sp.temperature = h.temperature;
+    f.sp.temperature = refusal::temperature_floor(h.temperature);  // DeepSeek's max(T, 1e-5); 0 greedy
     f.sp.top_p = h.top_p;
     // the Gumbel-path bit rides in top_k (model.h gsample_top_k); the client's value never reaches the bit's own pattern
     f.sp.top_k = model::gsample_top_k(model::ops::client_top_k(h.top_k), h.temperature, h.top_p, (h.flags & fe::kFlagSeed) != 0);
@@ -2999,10 +3020,12 @@ class Server {
       return ended(f, r.fail ? fe::kError : fe::kCancelled);
     }
 
-    // ---- the token, the next to feed; then the last chunk's tail drains
-    const int32_t tok0 = first.row[first_row].token;
-    tokens(f.rq, first, first_row);
-    f.out.push_back(tok0);
+    // ---- the token, the next to feed; then the last chunk's tail drains. A first row with no token ends the request kError (emit)
+    if (!emit(f, first, first_row)) {
+      drain();
+      return ended(f, fe::kError);
+    }
+    const int32_t tok0 = f.out.back();
     drain();
     tu.ops_gpu_ms = m_.mark_ms(0, 1);
     if (tu.pending) tu.add_split(m_);  // the last chunk's
@@ -3768,8 +3791,11 @@ class Server {
         ctl = cancel = true;
         return;
       }
-      tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
-      f.out.push_back(o.row[row].token);
+      if (!emit(f, o, row)) {  // a row with no token: not sent; every rank stops after the step that reads the word, as for a cancel
+        if (!ctl) m_.set_ctl(word |= 1);
+        ctl = cancel = true;
+        return;
+      }  // a paused request's last tokens are sent too: the session holds them
       // a new request: this one pauses for its prefill; while long prompts are prefilled, at its window's end instead
       if (!ctl && pause_wanted(false, false)) {
         m_.set_ctl(word |= 1);
@@ -3792,7 +3818,8 @@ class Server {
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    const uint32_t end = cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
+    const uint32_t end = f.sample_failed                              ? fe::kError
+                         : cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
                          : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
                          : e.why == kEndContext                          ? window_end(f)
                          : (int)f.out.size() >= max_new                  ? fe::kLength
@@ -3920,8 +3947,19 @@ class Server {
         if (gap > worst_gap) worst_gap = gap, worst_req = f.rq.h.req_id;
         if (fc_req_ == f.rq.h.req_id && fc_ms_ > 0) margin_.add(fc_ms_, gap), fc_ms_ = 0, fc_req_ = 0;
       }
-      tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
-      f.out.push_back(t);
+      if (!emit(f, o, row)) {  // a row with no token: not sent; the entry ends kError after the step that reads its bit (a cancel's way)
+        cancel[k] = 1;
+        m_.set_ctl(ctl |= ctlw::entry_bit(k));
+#ifndef PICO_OLD_RULES
+        ended[k] = 1;
+        run_ended_.insert(f.rq.h.session_id);
+        f.done_sent = true;
+        const fe::DoneTail tail = report_of(f, (int64_t)f.rq.prompt.size() + (int64_t)f.out.size() - 1);
+        done(f.rq, fe::kError, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err, &tail);
+        if (!(ctl & kCtlPause) && pause_wanted(true, true)) m_.set_ctl(ctl |= kCtlPause);
+#endif
+        return;
+      }  // a paused request's last tokens are sent too: the session holds them
       // a new request pauses the batch when it can have a slot; one waiting for a slot does when this one
       // ends, which frees one (its session no longer in flight)
       const bool stop = stop_id(f, t), ends = stop || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
@@ -3991,7 +4029,8 @@ class Server {
         S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
       }
       const int max_new = (int)f.rq.h.max_new_tokens;
-      why[k] = cancel[k] || x.why == kEndCancel                ? fe::kCancelled
+      why[k] = f.sample_failed                                 ? fe::kError
+               : cancel[k] || x.why == kEndCancel              ? fe::kCancelled
                : x.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
                : x.why == kEndContext                          ? window_end(f)
                : (int)f.out.size() >= max_new                  ? fe::kLength
@@ -3999,8 +4038,7 @@ class Server {
                                                                : kTurn;
       char b[64];
       std::snprintf(b, sizeof b, "%s%llu %d %s", k ? ", " : "", (unsigned long long)f.rq.h.req_id, x.sampled,
-                    why[k] == kPaused ? "paused" : why[k] == kTurn ? "turn" : why[k] == fe::kStop ? "stop"
-                    : why[k] == fe::kLength ? "length" : why[k] == fe::kCancelled ? "cancelled" : "context");
+                    why[k] == kPaused ? "paused" : why[k] == kTurn ? "turn" : refusal::reason_name(why[k]));
       ends += b;
     }
     if (g_log_detail) {  // DSGB10_LOG_DETAIL: the run's line
@@ -4255,7 +4293,8 @@ class Server {
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
-    Session* S = (h.flags & fe::kFlagKeep) && !released ? find_at(h.session_id, f.fac) : nullptr;
+    // a failed sample's conversation is not kept (refusal::sample_end): released below like one the front-end let go
+    Session* S = (h.flags & fe::kFlagKeep) && !released && !f.sample_failed ? find_at(h.session_id, f.fac) : nullptr;
     if (S && S->hist.size() < S->ep.reported) {  // a DONE told more than the history holds: its epoch is not true any more
       std::printf("serve: BUG: req %llu: the history holds %zu positions, its DONE reported %llu; the epoch changes\n", (unsigned long long)h.req_id,
                   S->hist.size(), (unsigned long long)S->ep.reported);
@@ -4315,7 +4354,7 @@ class Server {
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
-                why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
+                refusal::reason_name(why),
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl, gp);
     const Turn& u = f.tu;
     if (g_log_detail)

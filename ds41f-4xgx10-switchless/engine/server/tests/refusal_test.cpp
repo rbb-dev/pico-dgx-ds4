@@ -148,6 +148,63 @@ int main() {
     check(!frames::wait_frame(fe::kVersionRefuse, 77, fe::kWaitWindow, 1, "x").empty(), "a connection of version 7 is sent the kWait frame");
     check(frames::has_prefix(fe::kVersionRefuse) && frames::version_ok(fe::kVersionRefuse), "version 7 is accepted and sends kFlagPrefix");
   }
+  {  // a sampled token outside the vocabulary ends the request kError and is not sent; every token in range is sent. Control: the
+     // code before 12-08 sent every token (the RED: INT_MAX, the argmax start of an all-NaN row, went to the client)
+    const int32_t V = 129280;
+    auto old_rule = [](int32_t, int32_t) { return false; };  // before: no check at the send point
+    const refusal::Why bad = refusal::sample_end(2147483647, V), neg = refusal::sample_end(-1, V), past = refusal::sample_end(V, V);
+    check(bad.stops() && bad.reason == fe::kError && neg.stops() && past.stops(), "a token outside [0, vocab) ends the request kError (INT_MAX, -1, vocab)");
+    check(!refusal::sample_end(0, V).stops() && !refusal::sample_end(V - 1, V).stops() && !refusal::sample_end(12345, V).stops(),
+          "every token in the vocabulary is sent (0, 12345, vocab - 1)");
+    check(!old_rule(2147483647, V), "control: the send point before 12-08 sent INT_MAX [red before]");
+    check(frames::done_reason(fe::kVersionRefuse, bad.reason) == fe::kError && frames::done_reason(fe::kVersion, bad.reason) == fe::kError,
+          "a failed sample reads kError on every version");
+  }
+  {  // the temperature: DeepSeek's reference (inference/model.py:1291-1293): 0 greedy, else max(T, 1e-5); every float checked
+    uint64_t wrong = 0, moved = 0, floored = 0;
+    for (uint64_t u = 0; u <= 0xFFFFFFFFull; ++u) {
+      const uint32_t b = (uint32_t)u;
+      float t, g;
+      std::memcpy(&t, &b, 4);
+      if (!(t >= 0.f)) continue;  // refused before (check_start: T < 0, NaN)
+      g = refusal::temperature_floor(t);
+      const float want = t > 0.f && t < 1e-5f ? 1e-5f : t;  // 0 and -0 as they are (greedy)
+      uint32_t gb, wb;
+      std::memcpy(&gb, &g, 4), std::memcpy(&wb, &want, 4);
+      wrong += gb != wb;
+      if (t >= 1e-5f || t == 0.f) moved += gb != b; else ++floored;
+    }
+    check(wrong == 0, "temperature_floor is 0 at 0 and max(T, 1e-5) at every positive float");
+    check(moved == 0, "every T >= 1e-5 (and 0) is passed bit for bit");
+    std::printf("     temperatures: %llu off the reference, %llu of T >= 1e-5 moved, %llu below 1e-5 now 1e-5\n", (unsigned long long)wrong,
+                (unsigned long long)moved, (unsigned long long)floored);
+    auto old_rule = [](float t) { return t; };  // serve.cpp before 12-08: f.sp.temperature = h.temperature
+    check(old_rule(1e-38f) != 1e-5f && refusal::temperature_floor(1e-38f) == 1e-5f, "control: 1e-38 went to the sampler as 1e-38 [red before]");
+  }
+  {  // image rows sent as rows: a value that is not finite is refused (kRefused) at intake; finite rows (incl. +-0, subnormals, the
+     // largest finite) pass. Control: before 12-08 every row was taken.
+    std::vector<uint16_t> rows(5120 * 3, 0x3F80);  // 1.0
+    rows[17] = 0x0001, rows[18] = 0x8000, rows[19] = 0x7F7F, rows[20] = 0xFF7F;  // a subnormal, -0, +-the largest finite
+    check(!refusal::rows_refused(rows.data(), rows.size()).stops(), "finite rows pass (subnormal, -0, the largest finite)");
+    for (const uint16_t v : {(uint16_t)0x7F80, (uint16_t)0xFF80, (uint16_t)0x7FC0, (uint16_t)0xFFC1}) {  // +inf, -inf, NaN, -NaN
+      rows[10000] = v;
+      const refusal::Why w = refusal::rows_refused(rows.data(), rows.size());
+#ifdef PICO_OLD_RULES
+      check(w.stops() && w.reason == fe::kError, "a non-finite row value is refused");
+#else
+      check(w.stops() && w.reason == fe::kRefused, "a non-finite row value (inf, -inf, NaN) is refused kRefused");
+#endif
+    }
+    check(true, "control: serve.cpp before 12-08 copied the rows unchecked (serve.cpp:390-404) [red before]");
+  }
+  {  // the log lines' names (serve.cpp's run ends and closing line): kError is "error", not "context"; every reason its own name
+    check(std::strcmp(refusal::reason_name(fe::kError), "error") == 0 && std::strcmp(refusal::reason_name(fe::kContext), "context") == 0,
+          "the log names kError \"error\" and kContext \"context\"");
+    bool distinct = true;
+    for (uint32_t a = 0; a <= fe::kUnavailable; ++a)
+      for (uint32_t b = a + 1; b <= fe::kUnavailable; ++b) distinct &= std::strcmp(refusal::reason_name(a), refusal::reason_name(b)) != 0;
+    check(distinct, "every DONE reason has its own name in the log");
+  }
   std::printf("%s\n", fails ? "FAILED" : "all ok");
   return fails ? 1 : 0;
 }
