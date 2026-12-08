@@ -200,11 +200,18 @@ int wide_mt() {
   static const int v = std::max(1, exact::wide_mt(getenv("DSGB10_WIDE_EXACT_MT")));
   return v;
 }
-// DSGB10_WIDE_EXACT_RS (0, 1): the exact wide FP8 sites (wq_a + wkv, wq_b, wo_b, the Engram's GEMV) write the activations once in
-// the MMA's operand order and run the slice-serial row-group kernel (the same bits; kernels/gemv_fp8.cu). 0 / unset: the
-// row-group kernel. The block's warps: 4 for wq_a + wkv (56 tiles), 16 for the others.
-bool wide_rs() {
-  static const bool v = exact::wide_rs(getenv("DSGB10_WIDE_EXACT_RS")) == 1;
+// DSGB10_WIDE_EXACT_RS (0, 1, 2): the exact wide FP8 sites (wq_a + wkv, wq_b, wo_b, the Engram's GEMV) write the activations once in
+// the MMA's operand order and run the slice-serial row-group kernel (the same bits; kernels/gemv_fp8.cu): 1 at every row count, 2 each
+// site by the step's rows (exact::rs_runs), 0 / unset: the row-group kernel. The block's warps: 4 for wq_a + wkv (56 tiles), 16 for the
+// others. Each rank's own kernel choice: a step's collectives are the same in every mode, so the ranks need not agree on it.
+int wide_rs_mode() {
+  static const int v = [] {
+    const int x = std::max(0, exact::wide_rs(getenv("DSGB10_WIDE_EXACT_RS")));
+    if (x == 2)
+      std::fprintf(stderr, "exact shared steps: the slice-serial kernel by site and rows (DSGB10_WIDE_EXACT_RS=2: wq_a + wkv up to 80 rows "
+                   "and wq_b with the indexer up to 32 on the row-group kernel)\n");
+    return x;
+  }();
   return v;
 }
 // DSGB10_NORM_EXACT=1: the separate RMSNorm launches of a 9..64-row step (attn_norm, q_norm, ffn_norm) add each row's squares in
@@ -958,7 +965,7 @@ void Model::Impl::engram_apply(int L, int R) {
   if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
     dsk::GemvCfg ce = c8k;
-    ce.rs = wide_rs() ? 16 : 0;
+    ce.rs = exact::rs_runs(wide_rs_mode(), exact::kRsEngram, R) ? 16 : 0;
     dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, ce, st);
   } else if (eg) {  // exact: the decode GEMV in groups
     for (int r0 = 0; r0 < R; r0 += eg)
@@ -1066,7 +1073,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if ((wx & 65) == 65) {  // exact wide: the 16-row GEMV's sums, one read of the weights
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
     dsk::GemvCfg ca = c8k;
-    ca.rs = wide_rs() ? 4 : 0;
+    ca.rs = exact::rs_runs(wide_rs_mode(), exact::kRsWqaWkv, R) ? 4 : 0;
     dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, ca, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
@@ -1131,7 +1138,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if ((wx & 65) == 65) {  // exact wide
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::GemvCfg cq = c8k;
-    cq.rs = wide_rs() ? 16 : 0;
+    cq.rs = exact::rs_runs(wide_rs_mode(), idx_src(L) ? exact::kRsWqbIx : exact::kRsWqb, R) ? 16 : 0;
     dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
@@ -1171,7 +1178,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::GemvCfg cb = c8;
     cb.mt = wide_mt();
-    cb.rs = wide_rs() ? 16 : 0;
+    cb.rs = exact::rs_runs(wide_rs_mode(), exact::kRsWob, R) ? 16 : 0;
     dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);
   } else if ((wx | lx) & 2) {  // exact: wo_a and wo_b as the 16-row (wide) or 8-row (9..16 rows) step runs them, in groups
     const size_t ostride = (size_t)(kOPart / kOGroupRows) * kWoaK;

@@ -3,6 +3,8 @@
 //  H2  DSGB10_WIDE_EXACT: every value 0..95 without bit 32 is a value (and returns itself); 32..63 with bit 32, 96 and up, signs
 //      and text are refused; 95 is the whole exact wide body
 //  H3  DSGB10_WIDE_EXACT_MT: 1 and 2 only, default 1; GQ: 0, 2, 4 and each plus 16, default 0; R16_EXACT: 0..63
+//  H3b DSGB10_WIDE_EXACT_RS: 0, 1 and 2 only, default 0; rs_runs: mode 2 puts wq_a + wkv on the row-group kernel up to 80 rows and
+//      wq_b with the indexer's head up to 32, every other site and row count on the slice-serial kernel (RED with -DPICO_OLD_RULES)
 //  H4  env_error names the first setting outside its range, with its text, and says 0 for a good set; unset settings are good
 //  H5  the defaults are the present behaviour: every parser of an unset setting returns 0 (MT: 1)
 //  H6  DSGB10_WIDE_EXACT_SH: 0 and 1 are values; unset / empty follow DSGB10_WIDE_SH (the second argument); 2, -1, "01", "on" are refused;
@@ -99,9 +101,24 @@ int main() {
   check(env_error("1", "95", "2", "1", "64", msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_EXACT_GQ=1"), "H4 gq", 0, 0);
   check(env_error("1", "95", "2", "4", "64", msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_R16_EXACT=64"), "H4 r16", 0, 0);
 
-  // H3b DSGB10_WIDE_EXACT_RS: 0 and 1 only, default 0; env_error(msg, n) names it
-  check(wide_rs(nullptr) == 0 && wide_rs("") == 0 && wide_rs("0") == 0 && wide_rs("1") == 1, "H3b rs values");
-  for (const char* bad : {"2", "-1", "x", "10", "01 "}) check(wide_rs(bad) == -1, bad);
+  // H3b DSGB10_WIDE_EXACT_RS: 0, 1 and 2 only, default 0; env_error(msg, n) names it
+  check(wide_rs(nullptr) == 0 && wide_rs("") == 0 && wide_rs("0") == 0 && wide_rs("1") == 1 && wide_rs("2") == 2, "H3b rs values");
+  for (const char* bad : {"3", "-1", "x", "10", "01 "}) check(wide_rs(bad) == -1, bad);
+  // the slice-serial kernel by site and rows (mode 2), every site at every row count (1), none (0)
+  check(!rs_runs(2, kRsWqaWkv, 17) && !rs_runs(2, kRsWqaWkv, 64) && !rs_runs(2, kRsWqaWkv, 80) && rs_runs(2, kRsWqaWkv, 81) &&
+            rs_runs(2, kRsWqaWkv, 128),
+        "RED: wq_a + wkv runs the row-group kernel up to 80 rows (faster or equal), the slice-serial one above");
+  check(!rs_runs(2, kRsWqbIx, 17) && !rs_runs(2, kRsWqbIx, 32) && rs_runs(2, kRsWqbIx, 33) && rs_runs(2, kRsWqbIx, 128),
+        "RED: wq_b with the indexer's head runs the row-group kernel up to 32 rows");
+  check(rs_runs(2, kRsWqb, 17) && rs_runs(2, kRsWob, 17) && rs_runs(2, kRsEngram, 17) && rs_runs(2, kRsWob, 128),
+        "wq_b alone, wo_b and the Engram's GEMV keep the slice-serial kernel at every row count");
+  for (int site = 0; site <= kRsEngram; ++site)
+    for (int r : {17, 32, 64, 96, 128}) check(rs_runs(1, site, r) && !rs_runs(0, site, r), "modes 1 and 0: every site, every row count");
+  setenv("DSGB10_WIDE_EXACT_RS", "3", 1);
+  check(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_EXACT_RS=3"), "H3b env_error names RS=3", 0, 0);
+  setenv("DSGB10_WIDE_EXACT_RS", "2", 1);
+  check(!(env_error(msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_WIDE_EXACT_RS")), "H3b RS=2 is a value", 0, 0);
+  unsetenv("DSGB10_WIDE_EXACT_RS");
 
   // H5
   check(norm_exact(nullptr) == 0 && wide_exact(nullptr) == 0 && wide_gq(nullptr) == 0 && r16_exact(nullptr) == 0 && wide_mt(nullptr) == 1,
@@ -207,7 +224,12 @@ int main() {
     check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, "DSGB10_CF_MLP") && std::strstr(msg, "rank 2"),
           "H9 env red: a rank whose confidence network file differs is named");
     check(env_text_hash("") != env_text_hash(nullptr), "H9 env an empty setting is not an unset one");
-    for (int i = 14; i < kAgreeEnvN; ++i) {  // DSGB10_CF_TAIL, DSGB10_WIDE_AR, DSGB10_RING_RSBAL: each one is compared
+    static_assert(kAgreeEnvN == 17, "the agreement's names: each one needs its case below");
+    for (const char* name : {"DSGB10_CF_TAIL", "DSGB10_WIDE_AR", "DSGB10_RING_RSBAL"}) {  // each one is compared
+      int i = 0;
+      while (i < kAgreeEnvN && std::strcmp(kAgreeEnv[i], name) != 0) ++i;
+      check(i < kAgreeEnvN, "H9 env: the name is in the agreement");
+      if (i == kAgreeEnvN) continue;
       const uint32_t keep = a[2].env[i];
       a[2].env[i] = env_text_hash("7");
       check(wide_disagree(a, 4, msg, sizeof msg) == 1 && std::strstr(msg, kAgreeEnv[i]) && std::strstr(msg, "rank 2") &&

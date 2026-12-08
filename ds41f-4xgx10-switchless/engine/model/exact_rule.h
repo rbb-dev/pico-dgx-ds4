@@ -8,7 +8,8 @@
 //                                       64 runs the selected families through the row-group kernels (one read of the weights);
 //                                       95 = all of them. Bit 32 is not a family.
 //   DSGB10_WIDE_EXACT_MT    1 | 2       wo_b's row-group kernel's tiles of 8 weight rows per warp (the same bits)
-//   DSGB10_WIDE_EXACT_RS    0 | 1       the exact wide FP8 sites run the activation tile and the slice-serial kernel (the same bits)
+//   DSGB10_WIDE_EXACT_RS    0 | 1 | 2   the exact wide FP8 sites run the activation tile and the slice-serial kernel (the same bits):
+//                                       1 every site at every row count, 2 each site by the step's rows (rs_runs), 0 none
 //   DSGB10_WIDE_EXACT_GQ    0 | 2 | 4 (+16)   moe_rows' groups of 16 row slots a pass; + 16: the raw scales are read
 //   DSGB10_WIDE_EXACT_SH    0 | 1       with the row-group MoE (bits 8 and 64): the shared expert's tasks on the side stream, beside the gate and the
 //                                       router (1), or inside the routed up kernel (0); unset follows DSGB10_WIDE_SH
@@ -58,7 +59,28 @@ inline int wide_mt(const char* e) {
 inline int wide_rs(const char* e) {
   if (!e || !*e) return 0;
   int v;
-  return parse_uint(e, &v) && v <= 1 ? v : -1;
+  return parse_uint(e, &v) && v <= 2 ? v : -1;
+}
+// The exact wide FP8 sites, for rs_runs
+enum RsSite : int { kRsWqaWkv = 0, kRsWqb = 1, kRsWqbIx = 2, kRsWob = 3, kRsEngram = 4 };
+// Whether a site runs the slice-serial kernel in a step of `rows` rows (mode: DSGB10_WIDE_EXACT_RS). Both forms give the same
+// bits; mode 2 takes the faster by the kernel test's TIME lines on the 96-row build (ms a layer, row-group / slice-serial):
+// wq_a + wkv 0.013 / 0.023 at 17 rows, 0.016 / 0.024 at 32, 0.023 / 0.028 at 48, 0.033 / 0.037 at 64, 0.045 / 0.049 at 80,
+// 0.050 / 0.049 at 96; wq_b with the indexer's head 0.065 / 0.068 at 17, 0.066 / 0.069 at 32, 0.074 / 0.069 at 48; wq_b alone and
+// wo_b equal at 17 rows and the slice-serial kernel faster from 32 (wo_b 0.095 / 0.052 at 64). The Engram's GEMV keeps it.
+// Past 96 rows every site takes the slice-serial kernel, as mode 1.
+inline bool rs_runs(int mode, int site, int rows) {
+#ifdef PICO_OLD_RULES
+  (void)site, (void)rows;
+  return mode != 0;  // the older rule: one form for every site and row count
+#else
+  if (mode != 2) return mode == 1;
+  switch (site) {
+    case kRsWqaWkv: return rows > 80;
+    case kRsWqbIx: return rows > 32;
+    default: return true;
+  }
+#endif
 }
 inline int wide_gq(const char* e) {
   if (!e || !*e) return 0;
@@ -190,7 +212,7 @@ inline int env_error(char* msg, size_t n) {
     return std::snprintf(msg, n, "DSGB10_NARROW_MOE=%s: 0, or 2..16 (the fewest rows), plus 32 for the one-group build",
                          std::getenv("DSGB10_NARROW_MOE")), 1;
   if (wide_rs(std::getenv("DSGB10_WIDE_EXACT_RS")) < 0)
-    return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_RS=%s: 0 or 1", std::getenv("DSGB10_WIDE_EXACT_RS")), 1;
+    return std::snprintf(msg, n, "DSGB10_WIDE_EXACT_RS=%s: 0, 1 or 2", std::getenv("DSGB10_WIDE_EXACT_RS")), 1;
   return env_error(std::getenv("DSGB10_NORM_EXACT"), std::getenv("DSGB10_WIDE_EXACT"), std::getenv("DSGB10_WIDE_EXACT_MT"),
                    std::getenv("DSGB10_WIDE_EXACT_GQ"), std::getenv("DSGB10_R16_EXACT"), std::getenv("DSGB10_WIDE_EXACT_SH"), msg, n);
 }
