@@ -27,7 +27,7 @@ Contents: [The memory store](#the-memory-store) · [Context to 4M](#context-to-4
 of equal chunks, the same on all four Sparks. It holds every conversation's cache, its restart points and its image rows. A
 conversation that moves between a running line and the store copies nothing, and a fork shares its base's chunks.
 - Setting: `--pool-free-gib` (served: 6.3 GiB kept for the host on every Spark).
-- Measured: the served store is 25.38 GiB on every Spark, 30.6 million cached positions. Against the same engine with fixed
+- Measured: the served store is 23.81 GiB on every Spark (8,768 chunks), 28.7 million cached positions. Against the same engine with fixed
   memory per line: TG equal, outputs bit-equal; a fork of a 40K-token conversation and its base hold 58 chunks, where two copies
   would hold about 98.
 
