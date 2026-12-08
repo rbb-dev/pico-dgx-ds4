@@ -11,6 +11,9 @@ pub const VERSION_PREFIX: u32 = 5;
 /// The version of a front-end that reads the WAIT frame (`kVersionWait`): everything `VERSION_PREFIX` has, and the engine tells it what
 /// a request waits for. The engine answers it with a second HELLO as it answers version 5.
 pub const VERSION_WAIT: u32 = 6;
+/// The text of a `PrefixGone` DONE whose entry the engine does not hold at all (engine/server/prefix.h `gone_text`, `Gone::kNoEntry`).
+/// A request that named it may continue another entry; every other `PrefixGone` names an entry the engine still holds, changed.
+pub const GONE_NO_ENTRY: &str = "no such conversation at the prompt's window";
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Up to 100 image spans, plus room for a 1M-token prompt and framing.
 pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);

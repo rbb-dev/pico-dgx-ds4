@@ -1240,6 +1240,20 @@ impl SessionTable {
         }
     }
 
+    /// The engine does not hold `named`, the entry a request of session `own` continued (its DONE was `PrefixGone` with
+    /// `GONE_NO_ENTRY`): `named` goes from the table, so no plan names it again, and `own` leaves its request (a fork's own record,
+    /// which never ran, goes too). Returns whether `named` was in the table.
+    pub fn forget_lost(&mut self, named: u64, own: u64) -> bool {
+        let had = self.sessions.contains_key(&named);
+        if had {
+            self.remove(named);
+        }
+        if own != named {
+            self.give_up(own);
+        }
+        had
+    }
+
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {

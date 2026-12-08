@@ -392,7 +392,7 @@ async fn generate(mut s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSe
             let ss = sessions.lock().unwrap();
             let entry = ss.get(&(if s.base_session_id != 0 { s.base_session_id } else { s.session_id }));
             match entry {
-                None => Err("no such entry".to_string()),
+                None => Err(crate::protocol::GONE_NO_ENTRY.to_string()),
                 Some(e) if e.epoch != epoch => Err("the entry's epoch is another".to_string()),
                 Some(e) if n_prefix as usize > e.n_reported => Err("n_prefix is past what the entry reported".to_string()),
                 Some(e) => {

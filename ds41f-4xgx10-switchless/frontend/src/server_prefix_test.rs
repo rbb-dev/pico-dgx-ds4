@@ -129,6 +129,7 @@ fn never_two_open(seen: &[Seen]) -> bool {
 const U1: &str = "please tell me about the build and the tests of this project, in a few words";
 const U2: &str = "and the second question about it";
 const U3: &str = "one more turn on the same conversation";
+const U4: &str = "and a third question after the second answer";
 
 fn turn_two(reply1: &str) -> Value {
     json!([{"role": "user", "content": U1}, {"role": "assistant", "content": reply1}, {"role": "user", "content": U2}])
@@ -165,9 +166,9 @@ async fn the_second_turn_of_a_conversation_carries_only_its_suffix() {
     assert!(never_two_open(&r.seen.lock().unwrap()));
 }
 
-/// The engine no longer holds the entry (its session was released between the turns): DONE says so, the front-end tokenises the whole
-/// prompt, sends it again with no prefix, and the answer is the one a cold request gives. The session's cuts come from that request, so
-/// the turn after it names a prefix again.
+/// The engine no longer holds the entry (its session was released between the turns): DONE says so, the front-end forgets the entry,
+/// finds no other that shares the prompt, tokenises the whole prompt and sends it with no prefix on a new session, and the answer is the
+/// one a cold request gives. The session's cuts come from that request, so the turn after it names a prefix again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prefix_the_engine_no_longer_holds_is_sent_again_whole() {
     let r = rig("gone", VERSION_PREFIX).await;
@@ -179,7 +180,7 @@ async fn a_prefix_the_engine_no_longer_holds_is_sent_again_whole() {
     let s = submits(&r);
     assert_eq!(s.len(), 3, "the prefix request, then the whole one: {s:?}");
     assert!(s[1].2.is_some(), "the second request named a prefix");
-    assert!(s[2].2.is_none() && s[2].0 == s[1].0, "the third is the same session, whole");
+    assert!(s[2].2.is_none() && s[2].0 != s[1].0 && s[2].1 == 0, "the third is whole, on a new session that names no base: {s:?}");
     assert_eq!(s[2].3 as u64, n(&b, &["usage", "prompt_tokens"]), "it carries the whole prompt");
     assert!(s[2].3 > s[1].3, "the whole prompt is longer than the suffix");
     let c = chat(r.addr, json!([{"role": "user", "content": U1}, {"role": "assistant", "content": reply_of(&a)}, {"role": "user", "content": U2},
@@ -189,6 +190,33 @@ async fn a_prefix_the_engine_no_longer_holds_is_sent_again_whole() {
     assert_eq!(s.len(), 4);
     let (_, n4) = s[3].2.expect("after the whole request the next turn names a prefix again");
     assert_eq!(n4 as u64, n(&b, &["usage", "prompt_tokens"]) + n(&b, &["usage", "completion_tokens"]) - 1);
+}
+
+/// The table names an entry the engine no longer holds (a table kept over an engine start that came back without it, or one the
+/// engine let go) and a shorter one the engine holds: the prompt continues the one the engine holds instead of going cold. Conversation
+/// one has two turns on session A; a branch from its first turn forks B from A; the engine then loses A. Conversation one's third
+/// turn shares most with A, and its first turn with B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_entry_gives_way_to_the_next_one_the_engine_holds() {
+    let r = rig("stale", VERSION_PREFIX).await;
+    let a = chat(r.addr, json!([{"role": "user", "content": U1}])).await;
+    let b = chat(r.addr, turn_two(&reply_of(&a))).await;
+    let c = chat(r.addr, json!([{"role": "user", "content": U1}, {"role": "assistant", "content": reply_of(&a)}, {"role": "user", "content": U3}])).await;
+    assert_eq!(reply_of(&c), format!("Mock reply to: {U3}"));
+    let s = submits(&r);
+    let (sa, sb) = (s[0].0, s[2].0);
+    assert_eq!((s[1].0, s[2].1), (sa, sa), "fixture: turn two continues A in place, the branch forks B from A: {s:?}");
+    assert_ne!(sa, sb);
+    r.app.engine.release(sa); // the engine loses A; the table still names it
+    let d = chat(r.addr, json!([{"role": "user", "content": U1}, {"role": "assistant", "content": reply_of(&a)}, {"role": "user", "content": U2},
+                                 {"role": "assistant", "content": reply_of(&b)}, {"role": "user", "content": U4}])).await;
+    assert_eq!(reply_of(&d), format!("Mock reply to: {U4}"));
+    let s = submits(&r);
+    let last = *s.last().unwrap();
+    assert_eq!(last.1, sb, "the request that went after A was lost continues B, which the engine holds: {s:?}");
+    let shared = n(&c, &["usage", "prompt_tokens"]) / 2;
+    assert!(n(&d, &["usage", "prompt_tokens_details", "cached_tokens"]) >= shared,
+            "it reuses at least the first turn B holds, not 0 (cold): {}", d["usage"]);
 }
 
 /// Against an engine of version 4 the connection says 5, is closed, and the next one says 4: every request carries its whole

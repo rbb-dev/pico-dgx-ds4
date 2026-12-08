@@ -492,6 +492,8 @@ fn models_body(names: &[String], max_len: Option<u32>) -> Value {
     json!({"object": "list", "data": data})
 }
 
+/// How many times a request is planned again when the engine does not hold the entry it continued (`Gen::replan`).
+const MAX_REPLANS: u32 = 4;
 /// Loop Repair's follow-up not sent because the request's max_tokens is used up (its reply ends at its length).
 const NO_BUDGET: &str = "the request's max_tokens is used up";
 /// Loop Repair's follow-up has no room in the context window: like NO_BUDGET, the reply ends at its length.
@@ -780,6 +782,8 @@ struct Gen {
     expects_tail: bool,
     /// What a request that went with a prefix needs to go again whole if the engine no longer holds it.
     retry: Option<Retry>,
+    /// Times the request was planned again because the engine did not hold the entry it continued (`replan`).
+    replans: u32,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -1280,6 +1284,10 @@ impl Gen {
         let Some(r) = self.retry.take() else {
             return Err(GenError::server("the engine lost a prefix this request did not name".into()));
         };
+        if why == crate::protocol::GONE_NO_ENTRY && self.replans < MAX_REPLANS {
+            self.replans += 1;
+            return self.replan(r).await;
+        }
         let (app, prompt) = (self.app.clone(), self.prompt.clone());
         let ids = tokio::task::spawn_blocking(move || app.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app.cfg.tokenize_threads))
             .await
@@ -1299,6 +1307,62 @@ impl Gen {
         self.from = Cut::START;
         self.state = Resume::start();
         self.n_prompt = ids.len();
+        self.suffix = ids;
+        Ok(())
+    }
+
+    /// The engine does not hold the entry this request continued at all (`GONE_NO_ENTRY`: a table kept over an engine start that came
+    /// back without that conversation, or one the engine let go): the table forgets it and the prompt is planned again, so it continues
+    /// the next entry that shares most with it (in place or as a fork), or goes whole when none does. Nothing of the request had run.
+    /// A table that outlived the engine's conversations may name several such entries: each costs one answer of the engine, which
+    /// reads nothing, up to `MAX_REPLANS`; after that the prompt goes whole (`resend`).
+    async fn replan(&mut self, r: Retry) -> Result<(), GenError> {
+        let named = if r.submit.base_session_id != 0 { r.submit.base_session_id } else { r.submit.session_id };
+        let old = self.session_id;
+        self.app.sessions.lock().unwrap().forget_lost(named, old);
+        let (plan, planned) = plan_owned(&self.app, self.prompt.clone(), r.meta.ablit, Vec::new()).await.map_err(|e| GenError::server(e.2))?;
+        let version = self.app.engine.info().map_or(crate::protocol::VERSION, |i| i.version);
+        let prefix = plan.prefix_mode(version, false);
+        let describe = plan.describe(self.prompt.text.len());
+        let (from, state, ids) = if prefix || plan.from == Cut::START {
+            (plan.from, plan.state, plan.suffix)
+        } else {
+            let (app, prompt) = (self.app.clone(), self.prompt.clone());
+            let ids = tokio::task::spawn_blocking(move || app.tok.encode_checked_parallel(&prompt.text, &prompt.ranges, app.cfg.tokenize_threads))
+                .await
+                .map_err(|e| GenError::server(e.to_string()))?;
+            (Cut::START, Resume::start(), ids)
+        };
+        let n_prompt = from.ids as usize + ids.len();
+        let Some(max_new) = reply_room(r.ctx, n_prompt, r.max_tokens) else {
+            return Err(GenError::server(format!("the prompt is {n_prompt} tokens; the context window is {}", r.ctx))); // `planned` gives the session up
+        };
+        let template = Submit {
+            session_id: plan.session_id,
+            base_session_id: plan.base_session_id,
+            prefix_hint: plan.from.ids,
+            max_new_tokens: max_new,
+            prompt: Vec::new(),
+            prefix: None,
+            ..r.submit
+        };
+        let meta = ReqMeta { prompt_tokens: n_prompt as u32, ..r.meta };
+        let submit = Submit { prompt: ids.clone(), prefix: prefix.then_some((plan.epoch, from.ids)), ..template.clone() };
+        let (req_id, rx) = self.app.engine.submit(submit, meta.clone()).map_err(GenError::server)?;
+        planned.sent();
+        eprintln!("req {} session {old}: the engine does not hold session {named}; planned again: {describe}; sent as req {req_id}", self.req_id);
+        if let Some(rp) = self.repair.as_mut() {
+            rp.submit.session_id = plan.session_id;
+            rp.submit.base_session_id = plan.base_session_id;
+            rp.submit.prefix_hint = plan.from.ids;
+        }
+        self.retry = prefix.then(|| Retry { submit: template, meta, ctx: r.ctx, max_tokens: r.max_tokens });
+        self.session_id = plan.session_id;
+        self.req_id = req_id;
+        self.rx = rx;
+        self.from = from;
+        self.state = state;
+        self.n_prompt = n_prompt;
         self.suffix = ids;
         Ok(())
     }
@@ -1569,6 +1633,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         n_prompt,
         expects_tail: info.version >= crate::protocol::VERSION_PREFIX,
         retry,
+        replans: 0,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -1720,6 +1785,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         suffix: ids,
         expects_tail: info.version >= crate::protocol::VERSION_PREFIX,
         retry: None,
+        replans: 0,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
