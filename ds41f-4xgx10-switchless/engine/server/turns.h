@@ -199,6 +199,27 @@ struct BurstStep {
   void arrival_taken() { stepped = false; }
 };
 
+// A reader's last token when it enters the turns (serve.cpp pf_end's callers): the token its read just sent (`t_sent`). A first read's is its
+// first token (t_first, the same token); a resume's first token is long past (the request's first-ever), and its read sends a new one.
+// PICO_RESUME_TTOK_V1 (its RED): t_first whenever set, so a resumed request is "without a token" since its first token (night 12-09 A6:
+// "1135698 ms without a token" for a ~376 s silence).
+inline double reader_t_tok(bool resume, double t_first, double t_sent) {
+#ifndef PICO_RESUME_TTOK_V1
+  if (resume) return t_sent;
+#else
+  (void)resume;
+#endif
+  return t_first > 0 ? t_first : t_sent;
+}
+
+// The token a read sends (t_sent), for both of a resume's reads (in pieces, il_pass; whole, go() in run()) and a first read: a resume's
+// silence (its last token before it -> t_sent) goes into gap_max as any token's gap does (serve.cpp note_token), and its last token is
+// reader_t_tok's. So its first decode step's gap starts at the token its read sent, by either path. A first read changes no gap.
+inline void reader_token(double& t_tok, double& gap_max_ms, bool resume, double t_first, double t_sent) {
+  if (resume && t_tok > 0) gap_max_ms = std::max(gap_max_ms, 1e3 * (t_sent - t_tok));
+  t_tok = reader_t_tok(resume, t_first, t_sent);
+}
+
 // ---- the sessions a step takes ----
 
 // How many entries a run holds: the slots served and the entries the engine compiles (ops::kMaxSess), less the test's control

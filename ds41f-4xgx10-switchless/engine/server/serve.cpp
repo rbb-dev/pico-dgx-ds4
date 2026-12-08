@@ -2069,6 +2069,7 @@ class Server {
 #endif
       Flight f = std::move(q.f);
       pfq_.erase(pfq_.begin() + (std::ptrdiff_t)i);
+      pfq_left();
       f.t_start = now_s();  // its prefill starts here: its wait in the queue is queue time, as a reader's begin counts it
       {
         FacBusy busy_fac(fac_busy_);  // its window stays open while it is set up (it is in no queue now), as start() keeps it
@@ -2219,7 +2220,7 @@ class Server {
         if (!ok || r.pos >= r.n) {
           if (pf_end(r)) {  // it decodes from here, first in the next run
             P.f.t_paused = now_s();
-            P.f.t_tok = P.f.t_first > 0 ? P.f.t_first : P.f.t_paused;
+            turns::reader_token(P.f.t_tok, P.f.gap_max, P.resume, P.f.t_first, P.f.t_paused);  // as the whole resume below (run())
             P.f.wt = turns::Wait{false, P.f.t_tok};
             enter_rot(std::move(P.f));
             stalled_ = false;  // a request that just began to decode is not behind an idle command
@@ -2320,6 +2321,7 @@ class Server {
     splitpace::PauseIn o;
     o.batch = batch, o.pf = !pfq_.empty(), o.pf_busy = splitpace::pfq_busy(!pfq_.empty(), pf_reading(), pf_waits_), o.burst_over = burst_over();
     o.submit = io_.submit_waiting(), o.admissible = o.submit && !return_holds() ? admissible() : false, o.ends = ends, o.wait = !wait_.empty();
+    o.queued_here = pass_queued_ && burst_ms_ <= 0;  // a run with no window whose own pass queued a long prompt (splitpace::pause_for_others)
     if (splitpace::pause_for_others(o)) return true;
 #ifndef PICO_OLD_RULES
     if (o.pf && o.pf_busy) return false;
@@ -2361,10 +2363,12 @@ class Server {
   double cb_last_ = 0, cb_miss_until_ = 0;
   splitpace::Grant cb_grant_;  // the waiter a run was last ended for (spent when it moves)
   bool burst_over() {
-    if (burst_ms_ <= 0 || pfq_.empty()) return false;
+    const bool pf = !pfq_.empty();
     const double t = now_s();
-    if (burst_end_ == 0) burst_end_ = t + burst_ms_ / 1e3;
-    return t >= burst_end_;
+    if (pf && burst_ms_ > 0 && burst_end_ == 0) burst_end_ = t + burst_ms_ / 1e3;
+    const double elapsed = burst_ms_ > 0 && burst_end_ > 0 ? burst_ms_ - 1e3 * (burst_end_ - t) : 0;
+    // a run il_pass gave no window (the loop's run of rot_, a burst's step) ends at once for a queued prompt that can be read
+    return splitpace::window_over(burst_ms_, elapsed, pf, splitpace::pfq_busy(pf, pf_reading(), pf_waits_));
   }
 
   // A prompt being prefilled: what go()'s setup leaves for its pieces and its end (pf_begin, pf_piece, pf_end)
@@ -3499,6 +3503,7 @@ class Server {
   void run() {
     const int forced_steps = force_steps_;  // a burst's decode step (loop): asked for this run only
     force_steps_ = 0;
+    pass_queued_ = false;  // set by this pass's enqueue of a resume in pieces; read by this run's pause_wanted only
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
     std::deque<Flight> later;  // big_slots: flights that need a big slot while every one is in this run
@@ -3613,6 +3618,7 @@ class Server {
         L->ja = ja;
         L->joining = ja.deferred;
         enqueue_long(std::move(L));
+        pass_queued_ = true;  // this run, if it has no window, ends after its first step for it (splitpace::PauseIn::queued_here)
         continue;
       }
       if (!live) {
@@ -3625,6 +3631,7 @@ class Server {
           continue;
         }
         if (b == Begin::Ended) continue;
+        if (b == Begin::Began) turns::reader_token(f.t_tok, f.gap_max, true, f.t_first, now_s());  // the token go() sent, as the pieces path
       }
       keep.insert(f.rq.h.session_id);
       wait_end(f.rq, "it goes on");
@@ -3692,6 +3699,7 @@ class Server {
     std::vector<uint32_t> why(fl.size());
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns, tsteps);
     else decode_batch(fl, turns, tsteps, why);
+    pass_queued_ = false;
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
@@ -4244,6 +4252,7 @@ class Server {
       end_queued(*pfq_[i], fe::kCancelled);
       pfq_.erase(pfq_.begin() + (std::ptrdiff_t)i);
     }
+    pfq_left();
     for (size_t i = 0; i < rot_.size();) {
       if (!Io::cancelled(rot_[i].rq)) {
         ++i;
@@ -5498,6 +5507,8 @@ class Server {
     pfq_.insert(pfq_.begin() + (std::ptrdiff_t)il::queue_at(q, L->brief), std::move(L));
   }
   std::set<uint64_t> brief_reqs_;  // requests read as brief readers, for their "read in pieces" line (erased with it)
+  // A long prompt left pfq_: an empty queue has no front that waits for the pool (splitpace::pf_waits_left; the imager's tick did it alone)
+  void pfq_left() { pf_waits_ = splitpace::pf_waits_left(pf_waits_, pfq_.empty()); }
   // A long prompt out of the queue (ended, or read and decoding); the second reader that is now the front is the front
   void drop_long(Long* x) {
     for (auto it = pfq_.begin(); it != pfq_.end(); ++it)
@@ -5505,6 +5516,7 @@ class Server {
         pfq_.erase(it);
         break;
       }
+    pfq_left();
     if (push_ == x || (push_ && !pfq_.empty() && pfq_.front().get() == push_)) push_ = nullptr;
     if (brief_ == x || (brief_ && !pfq_.empty() && pfq_.front().get() == brief_)) brief_ = nullptr;
     if (!push_ && brief_) push_ = brief_, brief_ = nullptr;  // the third reader is now the second
@@ -5523,6 +5535,7 @@ class Server {
   double burst_end_ = 0;       // its end, set at the run's first step
   bool il_admitted_ = false;   // the scheduler's last unit was an admission (il::State::admitted_last)
   double dec_end_ = 0;         // when the last decode run ended: decoders owed for the time since (a long prompt's arrival)
+  bool pass_queued_ = false;   // inside run(): its pass queued a resume in pieces (one run ends for it: PauseIn::queued_here)
   int pass_taken_ = 0;         // inside run(): the flights this pass already took, counted as decoders when a resume is judged
   double owed_upto_ = 0;       // the decoders' wait is owed to them up to here (every credit sets it): never counted twice
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;

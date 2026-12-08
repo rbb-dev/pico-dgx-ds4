@@ -432,6 +432,19 @@ int main() {
     b.arrival_taken();
     check(b.due(1900, 100, 50, 2000), "the next arrival of a burst gets its own step");
   }
+  {  // night 12-09 A6: req 1's first token at t=0 (its whole read), its re-read in pieces after the crossing ends at t=1135.7 s
+    check(turns::reader_t_tok(true, 0.001, 1135.7) == 1135.7, "red (PICO_RESUME_TTOK_V1: 0.001): a resume's last token is the one its read just sent");
+    check(turns::reader_t_tok(false, 50.0, 50.2) == 50.0, "a first read: its first token, as before");
+    check(turns::reader_t_tok(false, 0, 50.2) == 50.2, "no first token yet: the time it enters");
+    // both resume paths (pieces, whole through go()): last token before the crossing at 100 s, the read's token at 476 s
+    double tt = 100, gm = 900;
+    turns::reader_token(tt, gm, true, 0.001, 476);
+    check(tt == 476 && gm == 376000, "red (PICO_RESUME_TTOK_V1: t_tok 0.001): a resume's read: its silence in gap_max (376 s), its last token the read's");
+    check(1e3 * (476.05 - tt) < 100, "red: its first decode step's gap starts at the read's token (50 ms, not the read's silence)");
+    double t1 = 0, g1 = 0;
+    turns::reader_token(t1, g1, false, 50.0, 50.2);
+    check(t1 == 50.0 && g1 == 0, "a first read: its first token, no gap");
+  }
   std::printf("%s\n", fails ? "turns_test FAILED" : "turns_test passed");
   return fails ? 1 : 0;
 }

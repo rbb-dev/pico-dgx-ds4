@@ -224,12 +224,19 @@ inline int ride_budget(int asked, const int* room, int n) {
 // that waits can begin now with what is free, what idle lines reserve and what is clean (no request in flight loses its line). PICO_OLD_RULES: the older expressions.
 struct PauseIn {
   bool batch = false, pf = false, pf_busy = false, burst_over = false, submit = false, admissible = false, ends = false, wait = false, can_begin = false;
+  // the run has no window and run()'s own pass queued a long prompt for it (a resume in pieces): set for that run only, so one run ends per enqueue
+  bool queued_here = false;
 };
 inline bool pause_for_others(const PauseIn& o) {
 #ifdef PICO_OLD_RULES
   if (o.pf) return o.burst_over;
   return o.batch ? (o.submit || o.wait) && (o.ends || o.admissible) : o.submit && o.admissible;
 #else
+  // A run with no window whose own pass queued a long prompt ends at once, whatever the front's state: can_begin asks only the front, so a
+  // resume queued behind a front that waits for the pool would wait for the run's own end (the run's reservation). PICO_QUEUED_V1: no term.
+#ifndef PICO_QUEUED_V1
+  if (o.queued_here) return true;
+#endif
   if (o.pf && o.pf_busy) return o.burst_over;
   if (o.submit && (o.ends || o.admissible)) return true;
   if (o.ends && (o.wait || o.pf)) return true;
@@ -265,6 +272,31 @@ inline double run_window(bool pf_waits, bool reading, double owed_ms, double bur
   if (pf_waits && !reading) return 0;
   return std::min(owed_ms > 0 ? owed_ms : burst_max_ms, burst_max_ms);
 #endif
+}
+// Whether a decode run's window is over (serve.cpp burst_over). `window_ms` is the window il_pass gave the run (0: none: the loop's own run of
+// rot_, or a burst's step, both chosen while pfq_ was empty). A run with no window while a long prompt is queued and busy (`pf_busy`: being
+// read, or able to begin) is over at once: nothing else bounds it (pause_for_others returns this before any other term, an arrival's too), so a
+// resume that run()'s own pass queued (resumes in pieces) would wait for the run's own end (night 12-09 A6: 188 s, the decoder's reservation).
+// PICO_WINDOW_V1 (its RED): such a run is never over.
+inline bool window_over(double window_ms, double elapsed_ms, bool pf, bool pf_busy) {
+  if (!pf) return false;
+#ifndef PICO_WINDOW_V1
+  if (window_ms <= 0) return pf_busy;
+#else
+  (void)pf_busy;
+#endif
+  return window_ms > 0 && elapsed_ms >= window_ms;
+}
+// pf_waits_ after a long prompt leaves pfq_ (its read ends, it is cancelled, it ends at its begin, a burst reads it whole): an empty queue has
+// no front to wait. Only the imager's tick cleared it, so with the imager off a stale `true` made the next queued prompt look as if it waited
+// (pfq_busy false: no window over for it, run_window 0). PICO_PFWAITS_V1 (its RED): kept as it was.
+inline bool pf_waits_left(bool pf_waits, bool queue_empty) {
+#ifndef PICO_PFWAITS_V1
+  if (queue_empty) return false;
+#else
+  (void)queue_empty;
+#endif
+  return pf_waits;
 }
 // The ask's pace: not within 50 ms of the last ask, not within 1 s of a miss.
 inline bool ask_due(double now, double last, double miss_until) { return now - last >= 0.05 && now >= miss_until; }

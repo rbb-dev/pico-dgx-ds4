@@ -211,6 +211,30 @@ int main() {
     one.wait = true, one.can_begin = true;
     check(pause_for_others(one), "red (control: false as built): one decoder, a request that can begin: ended");
     check(run_window(true, false, 335, 1000) == 0 && run_window(true, true, 335, 1000) == 335 && run_window(false, false, 0, 1000) == 1000, "red: run_window: 0 for a front that only waits, else today's");
+    {  // night 12-09 A6: run()'s pass queues a crossing's resume in pieces, then decodes req 2 alone in a run the loop started (no window)
+      PauseIn r;
+      r.pf = true, r.pf_busy = pfq_busy(true, false, false);  // queued, not read, not waiting for the pool
+      r.burst_over = window_over(0, 188000, r.pf, r.pf_busy);
+      check(pause_for_others(r), "red (PICO_WINDOW_V1: false): a run with no window while a resume is queued and can begin is ended at once");
+      r.submit = true, r.admissible = true;
+      check(pause_for_others(r), "red (PICO_WINDOW_V1: false): and an arrival beside it is looked at");
+      check(!window_over(0, 1e9, true, pfq_busy(true, false, true)), "a queued front that only waits for the pool: no window to be over (can_begin asks)");
+      check(!window_over(600, 599, true, true) && window_over(600, 600, true, true), "a window il_pass gave: over at its end, as before");
+      check(!window_over(0, 1e9, false, false), "nothing queued: no window");
+    }
+    {  // S1: queued_here; S2: pf_waits_ when pfq_ empties
+      PauseIn w;
+      w.pf = true, w.pf_busy = pfq_busy(true, false, true), w.queued_here = true;  // the front waits; the run's pass queued a resume behind it
+      check(pause_for_others(w), "red (PICO_QUEUED_V1: false): a run with no window whose own pass queued a long prompt ends, whatever the front");
+      w.queued_here = false;
+      check(!pause_for_others(w), "a run that queued nothing, beside a front that waits: not ended by this rule (no thrash)");
+      check(!pf_waits_left(true, true), "red (PICO_PFWAITS_V1: true): the queue emptied (the waiting front cancelled or ended at its begin): nobody waits");
+      check(pf_waits_left(true, false) && !pf_waits_left(false, false), "the queue not empty: as it was until il_pass asks again");
+      PauseIn n;  // the next resume queued into the empty queue, no window: with pf_waits_ cleared it ends the run as a prompt that can begin
+      n.pf = true, n.pf_busy = pfq_busy(true, false, pf_waits_left(true, true));
+      n.burst_over = window_over(0, 25.77, n.pf, n.pf_busy);
+      check(pause_for_others(n), "red (PICO_PFWAITS_V1 or PICO_WINDOW_V1: false, no queued_here): a stale pf_waits_ does not hide the next queued prompt");
+    }
     check(ask_due(10.0, 9.9, 0) && !ask_due(10.0, 9.97, 0) && !ask_due(10.0, 9.0, 10.5) && ask_due(10.6, 9.0, 10.5), "the ask's pace: 50 ms apart, not within 1 s of a miss");
   }
   // the run ended for a waiter (Grant): a miss only when it can begin again without having moved. The cases marked "red (grant)" fail

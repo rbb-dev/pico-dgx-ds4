@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../interleave.h"
+#include "../split_pace.h"
 #include "../turns.h"
 #include "../vit_sched.h"
 
@@ -173,6 +174,53 @@ static TwoE timeline_two(const il::Settings& st, const il::Cost& c, const vitsch
   }
   steps_until(now + step_ms);
   return t;
+}
+
+// The night 12-09 A6 sequence, in the loop's own order with the scheduler's pure rules (serve.cpp loop, run, pause_wanted, il_pass): a
+// request crosses its window while one other decodes. The run that follows has no window (the loop's run of rot_, serve.cpp:810, or
+// il_pass's Decode at window 0 because the front waits for the pool); run()'s pass queues the crossing's resume in pfq_ ("resumes in
+// pieces", PauseIn::queued_here for that run) and takes the other live, alone; each step asks pause_for_others with burst_over =
+// window_over(no window). Returns the steps of that run (the horizon: the decoder's reservation, 7,300 steps ~ 188 s at 25.77 ms a
+// step), the scheduler's next two actions, and the steps of a later run with no window that queued nothing (no thrash).
+// `front_waits`: an older long prompt is pfq_'s front and waits for the pool (pf_waits_), the resume queued behind it.
+// `resume_waits`: the resume itself cannot begin (the pool). `arrival`: a submit that can be admitted waits from the first step.
+// pause_wanted's can_begin_ask is not modelled: it asks only the front, and it is never reached when pf && pf_busy.
+struct CrossSeq {
+  int run_steps = 0, run2_steps = 0;
+  il::Next next1 = il::Next::Idle, next2 = il::Next::Idle;
+};
+static CrossSeq cross_seq(bool arrival, bool resume_waits, bool front_waits = false, int horizon = 7300, double step_ms = 25.77) {
+  CrossSeq r;
+  bool begun = false, arr = arrival;
+  const bool reading = false, pf_waits = front_waits || resume_waits;  // pf_waits_ is the front's
+  const bool pf_busy = splitpace::pfq_busy(true, reading, pf_waits);
+  auto run = [&](bool queued_here) {  // one step, then its callback asks
+    int k = 1;
+    for (; k <= horizon; ++k) {
+      splitpace::PauseIn o;
+      o.batch = false, o.pf = !begun, o.pf_busy = pf_busy, o.queued_here = queued_here;
+      o.burst_over = splitpace::window_over(0, k * step_ms, o.pf, o.pf_busy);
+      o.submit = arr, o.admissible = arr;
+      if (splitpace::pause_for_others(o)) break;
+    }
+    return k > horizon ? horizon : k;
+  };
+  r.run_steps = run(true);
+  auto pass = [&] {  // il_pass: the other is back in rot_; the first queued prompt that can begin is the front (il::first_that_begins)
+    std::vector<bool> fits;
+    if (front_waits) fits.push_back(false);
+    fits.push_back(!resume_waits);
+    il::State s;
+    s.decoders = true, s.owed_ms = 0, s.reader = begun, s.queued = !begun, s.reader_fits = il::first_that_begins(fits) >= 0, s.arrivals = arr;
+    const il::Next nx = il::next(s);
+    if (nx == il::Next::Admit) arr = false;
+    if (nx == il::Next::BeginReader) begun = true;
+    return nx;
+  };
+  r.next1 = pass();
+  r.next2 = pass();
+  r.run2_steps = begun ? 0 : run(false);  // a later run with no window whose pass queued nothing
+  return r;
 }
 
 int main() {
@@ -588,6 +636,23 @@ int main() {
     near(brief.end_ms, 8 * c0.piece_ms(3072) + c0.piece_ms(2112) + 8 * 3 * step4, "red: its first token after its pieces and eight windows of three steps (4,651 ms)");
     check(brief.end_ms < share.end_ms, "sooner than a long prompt's handling (4,877 ms)");
     check(brief.end_ms < 1.9 * c0.piece_ms(26688), "and under 1.9 times its read in one run (2,531 ms)");
+  }
+  {  // night 12-09 A6: a crossing's resume queued by run()'s own pass beside one decoder, in a run with no window
+    const CrossSeq a = cross_seq(false, false);
+    eq(a.run_steps, 1, "red (PICO_WINDOW_V1 + PICO_QUEUED_V1, 8aa2c0d's rules: 7300, the decoder's reservation): the run with no window ends after one step for the queued resume");
+    check(a.next1 == il::Next::BeginReader, "red: and the next pass begins the resume's reader");
+    const CrossSeq b = cross_seq(true, false);
+    eq(b.run_steps, 1, "red (PICO_WINDOW_V1 + PICO_QUEUED_V1: 7300): an arrival during that run is looked at, the run ends after one step");
+    check(b.next1 == il::Next::Admit && b.next2 == il::Next::BeginReader, "the arrival is admitted, then the reader begins");
+    const CrossSeq f = cross_seq(false, false, true);
+    eq(f.run_steps, 1, "red (PICO_QUEUED_V1: 7300): behind a front that waits for the pool, the resume queued by the run's own pass ends that run after one step");
+    check(f.next1 == il::Next::BeginReader, "and the next pass begins the resume (the first queued prompt that can begin)");
+    const CrossSeq c = cross_seq(false, true);
+    eq(c.run_steps, 1, "red (PICO_QUEUED_V1: 7300): a resume that waits for the pool, queued by the pass: that run ends once");
+    check(c.next1 == il::Next::Decode, "nothing can begin: the decoders run");
+    eq(c.run2_steps, 7300, "no thrash: a later run with no window that queued nothing is not ended by the waiting resume (can_begin_ask's path)");
+    const CrossSeq d = cross_seq(true, true);
+    eq(d.run_steps, 1, "control (PICO_OLD_RULES: 7300): beside a front that waits, an arrival is looked at, as before");
   }
   std::printf("interleave_test: %d of %d cases pass\n", g_n - g_bad, g_n);
   return g_bad ? 1 : 0;
