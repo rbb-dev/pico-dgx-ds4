@@ -3711,6 +3711,7 @@ static void time_nmoe(NMoe& n) {
   };
   struct Fit { double n = 0, x = 0, y = 0, xx = 0, xy = 0; };  // a kernel's time over the experts of the call
   double loss16 = 0, qloss16 = 0, qalone16 = 0, down16 = 0, down16k3 = 0, pair16 = 0, pair16k3 = 0, null16 = 0;
+  double f3up16 = 0, f3both16 = 0, f3null16 = 0;
   for (int m : {4, 8, 12, 16}) {
     std::vector<std::pair<std::string, Fit>> fits;
     for (int u : {20, 40, 54, 70}) {
@@ -3740,6 +3741,10 @@ static void time_nmoe(NMoe& n) {
         arms.push_back(arm("down", "t16k3", false, 0, false));
         arms.push_back(arm("both", "queue-t16k3", true, 0, false));
         arms[12].cfg.down16 = arms[13].cfg.down16 = 5, arms[14].cfg.down16 = arms[15].cfg.down16 = 8;
+        // F3 (DSK_SEL16): the up kernel with the queue and the selector step (16); the served pair (13: the queue, down16 5) with it (17)
+        arms.push_back(arm("up", "queue-sel", true, 0, false));
+        arms.push_back(arm("both", "queue-t16-sel", true, 0, false));
+        arms[16].cfg.up16 = arms[17].cfg.up16 = 5, arms[17].cfg.down16 = 5;
       }
       const size_t kUpArm = 8;
       for (auto& a : arms) run(m, a.cfg, 0);  // warm; the workspace then holds this route's activations for the down alone
@@ -3778,6 +3783,10 @@ static void time_nmoe(NMoe& n) {
                nl, dd, db, d3, b3);
         if (m == 16 && (u == 40 || u == 54))
           down16 += dd / 2, pair16 += db / 2, down16k3 += d3 / 2, pair16k3 += b3 / 2, null16 += nl / 2;
+        // F3 against the served up kernel with the queue (9) and the served pair (13), in the same binary, the arms taking turns
+        const double fu = arms[16].med() - arms[9].med(), fb = arms[17].med() - arms[13].med();
+        printf("NARROW-F3 m=%d u=%d null_us=%.1f up_us=%+.1f both_us=%+.1f\n", m, u, nl, fu, fb);
+        if (m == 16 && (u == 40 || u == 54)) f3up16 += fu / 2, f3both16 += fb / 2, f3null16 += nl / 2;
       }
     }
     std::vector<double> slope, fixed;  // the down kernel's, twice
@@ -3809,6 +3818,10 @@ static void time_nmoe(NMoe& n) {
   printf("NARROW-VERDICT F2 rows=16 experts=40,54 null_us=%.1f down_alone_us=%+.1f up_and_down_us=%+.1f k3_down_alone_us=%+.1f "
          "k3_up_and_down_us=%+.1f ms_a_16_row_step=%+.2f arm_DSK_DOWN16=%d faster=%s\n", null16, down16, pair16, down16k3, pair16k3, best * 40 / 1e3,
          k3 ? 3 : 1, best < -10 && best < -2 * null16 ? "yes" : best > 2 * std::max(null16, 1.0) ? "SLOWER" : "NO");
+  // F3: a 16-row layer's served pair with up16 5 in up16 4's place; ms_a_16_row_step = 40 expert layers (ESTIMATED from the kernel times)
+  printf("NARROW-VERDICT F3 rows=16 experts=40,54 null_us=%.1f up_us=%+.1f both_us=%+.1f ms_a_16_row_step=%+.2f faster=%s\n", f3null16, f3up16,
+         f3both16, f3both16 * 40 / 1e3,
+         f3both16 < -2 * std::max(f3null16, 1.0) ? "yes" : f3both16 > 2 * std::max(f3null16, 1.0) ? "SLOWER" : "not-seen");
   CUDA_CHECK(cudaDeviceSynchronize());
   cudaFree(ws), cudaFree(y), cudaFree(evict), cudaFree(src), cudaFree(sink);
   CUDA_CHECK(cudaFreeHost(flag));
@@ -3823,6 +3836,7 @@ static void test_nmoe() {
   const bool timed = mode && !strcmp(mode, "1"), ncu = mode && !strcmp(mode, "ncu");
   if (mode && mode[0] && !timed && !ncu) die("test_kernels nmoe: TK_NARROW=%s (1 or ncu)", mode);
   unsetenv("DSK_DOWN16");  // the arms name their down kernel themselves
+  unsetenv("DSK_SEL16");   // and their up kernel
   NMoe n;
   constexpr int kD = NMoe::kD, kR = NMoe::kR;
   if (timed) return time_nmoe(n);
@@ -3904,6 +3918,57 @@ static void test_nmoe() {
         }
       }
     cudaFree(ws8), cudaFree(yr);
+    n.route(2);
+  }
+  // F3: up16 5 (the selector step) against up16 4 at 9..16 rows, each beside the served down kernel (down16 5): the outputs and the
+  // workspace (the up kernel's activations, the queue's counters), with the queue and without, on both scale sets. The control: one of
+  // row 8's input scales changed (an odd block's: the MMA's upper half and the second selector byte) for the up16 5 call only, which
+  // must show.
+  {
+    uint8_t* sc8 = n.dqs + (size_t)8 * kD / 32 + 1;
+    const uint8_t was = host(sc8, 1)[0], other = was + 1;
+    auto run = [&](int m, const dsk::MoeCfg& c, const dsk::MoeWeights& w) {
+      CUDA_CHECK(cudaMemset(ws, 0xAB, n.wsb - 2 * sizeof(int)));
+      CUDA_CHECK(cudaMemset(y, 0xFF, (size_t)kR * kD * 4));
+      n.call(0, m, w, ws, y, c, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      return Out(host(y, (size_t)kR * kD), host(ws, n.wsb));
+    };
+    auto served = [](int m, bool queue) {
+      dsk::MoeCfg c = NMoe::cfg(m, queue);
+      c.down16 = 5;  // server/served.h DSK_DOWN16=1
+      return c;
+    };
+    for (int set = 0; set < 2; ++set)
+      for (int route = 0; route < 3; ++route) {
+        n.route(route);
+        const dsk::MoeWeights& w = set ? n.model : n.mixed;
+        for (int m = 9; m <= 16; ++m) {
+          size_t bad = 0;
+          size_t not_ran = 0;
+          for (int queue = 0; queue < 2; ++queue) {
+            const dsk::MoeCfg cs = served(m, queue);
+            dsk::MoeCfg cf = cs;
+            cf.up16 = 5;
+            const size_t l0 = dsk::moe_up16_sel_launches();
+            const Out o_served = run(m, cs, w);
+            not_ran += dsk::moe_up16_sel_launches() != l0;  // the served call must not take the selector step
+            const size_t l1 = dsk::moe_up16_sel_launches();
+            bad += !same(o_served, run(m, cf, w));
+            not_ran += dsk::moe_up16_sel_launches() != l1 + 1;  // up16 5 must have run, once
+          }
+          bad += not_ran;
+          dsk::MoeCfg cf = served(m, true);
+          cf.up16 = 5;
+          const Out a = run(m, served(m, true), w);
+          CUDA_CHECK(cudaMemcpy(sc8, &other, 1, cudaMemcpyHostToDevice));
+          const bool seen = !same(a, run(m, cf, w));
+          CUDA_CHECK(cudaMemcpy(sc8, &was, 1, cudaMemcpyHostToDevice));
+          g_fail += bad != 0 || !seen;
+          printf("  F3 == served, %-9s %s M=%2d %s %zu of 2 calls differ or ran the wrong form; CONTROL a changed scale: %s\n", NMoe::name(route),
+                 set ? "model scales" : "mixed scales", m, !bad && seen ? "ok  " : "FAIL", bad, seen ? "differs" : "NOT SEEN");
+        }
+      }
     n.route(2);
   }
   // the queue in a captured graph, replayed, with a call of another row count between two replays (as two step graphs alternate)

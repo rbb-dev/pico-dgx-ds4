@@ -357,7 +357,8 @@ struct MoeCfg {
   int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
                              // fastest pair at 9, 12 and 16 rows (README, 9-16 rows). down16 5: one warp a tile
                              // (k_moe_down_t16; DSK_DOWN16=1 puts it in 2's place), 6 its test control, 8 the
-                             // same asking for three steps' activations at a time (DSK_DOWN16=3)
+                             // same asking for three steps' activations at a time (DSK_DOWN16=3). up16 5: 4 with
+                             // selector MMAs and 16-bit scale loads (DSK_SEL16=1 puts it in 4's place)
 };
 
 // down16 2, 5 or 8, on the scale code: the blocks of it that fit an SM, its registers a thread, its shared bytes a block, its stack bytes a thread
@@ -410,6 +411,7 @@ int moe_down_f();
 void set_moe_down_f(int v);
 // The NCH 4 launches with moe_down_f() & 3 == f so far in this process (controls counted with their form): the tests' proof that a form ran.
 size_t moe_down_f_launches(int f);
+size_t moe_up16_sel_launches();  // host calls of up16 5 (DSK_SEL16), for the tests
 // That form's blocks an SM (the design wants 2), registers a thread and local (spill) bytes a thread; f 1, 2 or 3.
 int moe_down_f_blocks_per_sm(int f, int* regs, size_t* local_bytes);
 // A 128 build's k_moe_down_ra at 97 to 128 rows with NCH 3: 4 warps a block (form 1, the default) or 7 (form 2), DSK_DOWN128=4|7, read

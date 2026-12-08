@@ -218,6 +218,38 @@ __device__ __forceinline__ void mma4h(float c[4], uint2 a, uint2 a2, uint32_t wo
   e2m1x8_split(word, lo, hi);
   mma_e4m3_e2m1(c, a.x, a2.x, a.y, a2.y, lo, hi, sfa, sfb);
 }
+// mma4h with the scale words handed whole: byte ba of the activations' sfa, byte bb of the weights' sfb (the MMA's byte selectors)
+__device__ __forceinline__ void mma4hs(float c[4], uint2 a, uint2 a2, uint32_t word, uint32_t sfa, uint16_t ba, uint32_t sfb,
+                                       uint16_t bb) {
+  uint32_t lo, hi;
+  e2m1x8_split(word, lo, hi);
+  mma_e4m3_e2m1_sel(c, a.x, a2.x, a.y, a2.y, lo, hi, sfa, ba, sfb, bb);
+}
+// One step of a 16-row unit (k_moe_up_r16): the activations of rows g and g + 8 (act16), then the four MMAs on the weight word w and
+// its scale word sc (mma16; c0: the tile's first 8 columns, c1: the other 8). SEL false: a scale byte a load and each weight scale
+// byte shifted and masked out; true (DSK_SEL16=1): the step's two activation scale bytes in one 16-bit load (act_frag2w) and the
+// scale words handed whole to the MMAs' byte selectors (mma4hs). The same operands, the same MMAs: the same bits.
+template <bool SEL>
+__device__ __forceinline__ void act16(uint2 (&a)[2], uint2 (&a2)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* arow2,
+                                      const uint8_t* srowm, int p, bool live, bool live2, bool slive) {
+  if constexpr (SEL) act_frag2w(a, a2, sfa, arow, arow2, srowm, p, live, live2, slive);
+  else act_frag2(a, a2, sfa, arow, arow2, srowm, p, live, live2, slive);
+}
+template <bool SEL>
+__device__ __forceinline__ void mma16(float c0[4], float c1[4], const uint2 (&av)[2], const uint2 (&av2)[2], const uint32_t (&sfa)[2],
+                                      uint4 w, uint32_t sc) {
+  if constexpr (SEL) {
+    mma4hs(c0, av[0], av2[0], w.x, sfa[0], 0, sc, 0);
+    mma4hs(c0, av[1], av2[1], w.y, sfa[1], 1, sc, 1);
+    mma4hs(c1, av[0], av2[0], w.z, sfa[0], 0, sc, 2);
+    mma4hs(c1, av[1], av2[1], w.w, sfa[1], 1, sc, 3);
+  } else {
+    mma4h(c0, av[0], av2[0], w.x, sfa[0], sc & 0xFFu);
+    mma4h(c0, av[1], av2[1], w.y, sfa[1], (sc >> 8) & 0xFFu);
+    mma4h(c1, av[0], av2[0], w.z, sfa[0], (sc >> 16) & 0xFFu);
+    mma4h(c1, av[1], av2[1], w.w, sfa[1], sc >> 24);
+  }
+}
 // mma4 with the scale words handed whole (the MMA's byte selectors pick each byte: no shift and mask before it), and the
 // activation's two scale bytes of a step in one 16-bit load (act_frag_w): k_moe_down's form of k_moe_up_rg's form 3 (in k_moe_up
 // it costs two more spilled pointers under the 512-thread block's 128 registers, so k_moe_up keeps mma4).
@@ -635,8 +667,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 // moe_up for 9..16 rows: k_moe_up's tasks and weight loads, rows g and g + 8 in the MMAs' two halves; in
 // the epilogue one warp per row, or two rows per warp when there are fewer warps. Tensor cores only.
 // srowm: the scale row this lane gives the MMAs (row g + 8's for odd lanes), slive whether it is live.
-// CS: the routed scales from their 1-bit code, as in k_moe_up.
-template <int NT, int WK, int KU, bool CS = false>
+// CS: the routed scales from their 1-bit code, as in k_moe_up. SEL: the routed steps' form (act16, mma16; DSK_SEL16).
+template <int NT, int WK, int KU, bool CS = false, bool SEL = false>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) {
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   constexpr int RB = kMaxRows, WN = 4 / NT, KH = KU / 2 > 0 ? KU / 2 : 1;
@@ -759,16 +791,9 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
           if (p + q < p1) {
             uint2 av[2], av2[2];
             uint32_t sfa[2];
-            act_frag2(av, av2, sfa, arow4, arow4_2, srowm, p + q, live, live2, slive);
+            act16<SEL>(av, av2, sfa, arow4, arow4_2, srowm, p + q, live, live2, slive);
 #pragma unroll
-            for (int i = 0; i < NT; ++i) {
-              const uint4 w = b[q][i];
-              const uint32_t sc = s[q][i];
-              mma4h(c[i][0], av[0], av2[0], w.x, sfa[0], sc & 0xFFu);
-              mma4h(c[i][0], av[1], av2[1], w.y, sfa[1], (sc >> 8) & 0xFFu);
-              mma4h(c[i][1], av[0], av2[0], w.z, sfa[0], (sc >> 16) & 0xFFu);
-              mma4h(c[i][1], av[1], av2[1], w.w, sfa[1], sc >> 24);
-            }
+            for (int i = 0; i < NT; ++i) mma16<SEL>(c[i][0], c[i][1], av, av2, sfa, b[q][i], s[q][i]);
           }
       };
       if constexpr (CS) {  // k_moe_up's
@@ -801,15 +826,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
             if (p + q < p1) {
               uint2 av[2], av2[2];
               uint32_t sfa[2];
-              act_frag2(av, av2, sfa, arow4, arow4_2, srowm, p + q, live, live2, slive);
+              act16<SEL>(av, av2, sfa, arow4, arow4_2, srowm, p + q, live, live2, slive);
 #pragma unroll
               for (int i = 0; i < NT; ++i) {
-                const uint4 w = b[q][i];
                 const uint32_t sc = fl[i] >> (p + q - p0) & 1u ? s[q][i] : ((s[q][i] >> g) & 0x01010101u) + b4[i];
-                mma4h(c[i][0], av[0], av2[0], w.x, sfa[0], sc & 0xFFu);
-                mma4h(c[i][0], av[1], av2[1], w.y, sfa[1], (sc >> 8) & 0xFFu);
-                mma4h(c[i][1], av[0], av2[0], w.z, sfa[0], (sc >> 16) & 0xFFu);
-                mma4h(c[i][1], av[1], av2[1], w.w, sfa[1], sc >> 24);
+                mma16<SEL>(c[i][0], c[i][1], av, av2, sfa, b[q][i], sc);
               }
             }
         };
@@ -2600,20 +2621,21 @@ int resident_ctas(F kernel, int threads, size_t smem) {
   return n * sms;
 }
 
-template <int NT, int WK, int KU, bool CC = false, int RB = kLowRows>
+template <int NT, int WK, int KU, bool CC = false, int RB = kLowRows, bool SEL = false>
 void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
+  static_assert(!SEL || RB != kLowRows, "the selector step is built for the 9..16-row kernel only");
   constexpr int threads = 32 * (4 / NT) * WK;
   // the builds that read the scale code (when the weights carry it): the engine's, variant 0 up to 8 rows
   // and 4 above (up16)
   constexpr bool kCs = !CC && (RB == kLowRows ? NT == 1 && WK == 4 && KU == 4 : NT == 2 && WK == 4 && KU == 2);
   constexpr auto kernel = [] {
     if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC>;
-    else return k_moe_up_r16<NT, WK, KU>;
+    else return k_moe_up_r16<NT, WK, KU, false, SEL>;
   }();
   constexpr auto kernel_cs = [] {
     if constexpr (!kCs) return kernel;
     else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true>;
-    else return k_moe_up_r16<NT, WK, KU, true>;
+    else return k_moe_up_r16<NT, WK, KU, true, SEL>;
   }();
   const bool cs = kCs && p.w.c1.code && p.w.c3.code;
   static const int resident = resident_ctas(kernel, threads, 0);
@@ -2710,8 +2732,24 @@ int down_t16() {
   return v;
 }
 
+// DSK_SEL16 (unset or 0: off): 1 runs up16 5 (k_moe_up_r16<2, 4, 2> with the selector step, act16 / mma16) in up16 4's place (the
+// engine's). The down kernel of these steps already has that step (k_moe_down_t16, DSK_DOWN16=1). Read once; anything else dies.
+bool sel16() {
+  static const bool on = [] {
+    const char* e = getenv("DSK_SEL16");
+    if (e && e[0] && strcmp(e, "0") && strcmp(e, "1")) die("DSK_SEL16=%s: 0 (up16 4) or 1 (up16 5, the selector step)", e);
+    const bool u = e && e[0] == '1';
+    if (u) fprintf(stderr, "moe: DSK_SEL16=1: the experts' up kernel of steps of 9..16 rows with selector MMAs and 16-bit scale loads (up16 5)\n");
+    return u;
+  }();
+  return on;
+}
+
+// host calls of up16 5 (the tests' proof that the selector step ran; a captured graph counts its capture only)
+static size_t g_up16_sel_launches = 0;
 // 9..16 rows: MoeCfg::up16/down16 pick from these (tensor cores; the builds that keep to their registers)
 void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
+  if (cfg.up16 == 4 && sel16()) cfg.up16 = 5;
   if (cfg.down16 == 2 && down_t16()) cfg.down16 = down_t16();
   if (cfg.down16 >= 5 && !p.w.c2.code) cfg.down16 = 2;  // k_moe_down_t16 reads the scale code only
   if (cfg.phases & 1) switch (cfg.up16) {
@@ -2720,6 +2758,7 @@ void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
     case 2: launch_up<4, 8, 2, false, kMaxRows>(p, cfg, st); break;
     case 3: launch_up<2, 8, 1, false, kMaxRows>(p, cfg, st); break;
     case 4: launch_up<2, 4, 2, false, kMaxRows>(p, cfg, st); break;
+    case 5: launch_up<2, 4, 2, false, kMaxRows, true>(p, cfg, st), ++g_up16_sel_launches; break;  // 4 with the selector step
     default: die("moe: up16 variant %d", cfg.up16);
   }
   if (cfg.phases & 2) switch (cfg.down16) {
@@ -2920,6 +2959,7 @@ void set_moe_down_f(int v) {
   g_down_f = v;
 }
 size_t moe_down_f_launches(int f) { return f >= 0 && f < 4 ? g_down_f_launches[f] : 0; }
+size_t moe_up16_sel_launches() { return g_up16_sel_launches; }
 #ifdef DSK_DOWNFIX_TEST
 // Test hooks of k_moe_down_ra's NCH 1 (tests/test_moedown.cu); compiled only into that binary (DSK_DOWNFIX_TEST), never into the engine.
 static int g_downfix_fx = 1;
