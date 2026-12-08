@@ -104,6 +104,21 @@ struct Options {
   // Proxy-side statistics per (op, size class), printed to stderr every stats_s seconds while there is traffic
   // (diagnostics: every data chain is then signalled). -1: from the environment (DSGB10_COMM_STATS), 0 = off.
   int stats_s = -1;
+  // The queue pairs' acknowledgement timeout exponent (comm/qp_retry.h): each try waits 4.096 us * 2^ack_timeout, and
+  // after 7 tries without an acknowledgement the ring stops the engine, so a link may be gone for 7 tries with traffic
+  // in flight (14: 0.47 s; 20: 30 s). -1: from the environment (DSGB10_RING_ACK_TIMEOUT), 14 if unset.
+  int ack_timeout = -1;
+  // Direct mode: a queue pair that runs out of resends (or is flushed into ERR) is rebuilt in place, with every
+  // other queue pair of the ring, and the posts that may be missing are resent (comm/ring_repair.h), instead of the
+  // engine stopping. Needs direct mode and stats_s 0; every rank must agree (checked at the bootstrap). -1: from the
+  // environment (DSGB10_RING_REPAIR=1), off if unset.
+  int repair = -1;
+  // How long a rank may be out of service in a repair before it stops the engine. -1: DSGB10_RING_REPAIR_S, 90 if unset.
+  int repair_s = -1;
+  // How long a rank's ports must have been up, after the STOP pass reached it, before it re-arms its queue pairs: longer
+  // than any packet stays in the fabric while the port it goes to is up (comm/ring_repair.h). -1:
+  // DSGB10_RING_REPAIR_QUIET_MS, 1000 if unset; under repair_s.
+  int repair_quiet_ms = -1;
 };
 
 // Proxy-side timeline of one collective, CLOCK_MONOTONIC_RAW ns on this box (0: not seen).

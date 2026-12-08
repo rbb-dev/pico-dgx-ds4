@@ -1,11 +1,14 @@
 // Collectives for the four-box ring: bootstrap, RDMA setup and the proxy thread (see ring.h).
 #include "comm/gid_pick.h"
 #include "comm/host_gather.h"
+#include "comm/qp_retry.h"
 #include "comm/ring.h"
+#include "comm/ring_repair.h"
 
 #include <arpa/inet.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
 #include <infiniband/verbs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -140,10 +143,17 @@ struct Link {
   int gid_index = -1;  // this side's entry of the fleet address (comm/gid_pick.h), the source GID of every packet
 };
 
-enum WrKind : uint64_t { kWrDirect = 0, kWrRelayToPrev = 1, kWrRelayToNext = 2, kWrStat = 3 };
+enum WrKind : uint64_t { kWrDirect = 0, kWrRelayToPrev = 1, kWrRelayToNext = 2, kWrStat = 3, kWrReplay = 4 };
 inline uint64_t wr_id(WrKind k, uint64_t seq) { return (uint64_t(k) << 56) | seq; }
 
 // ---------------------------------------------------------------- TCP bootstrap
+
+// TCP_RTO_MAX_MS from include/uapi/linux/tcp.h (Linux 6.15), for C libraries whose headers predate it.
+#ifdef TCP_RTO_MAX_MS
+constexpr int kTcpRtoMaxMs = TCP_RTO_MAX_MS;
+#else
+constexpr int kTcpRtoMaxMs = 44;
+#endif
 
 int tcp_listen(const char* ip, int port) {
   int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -221,6 +231,17 @@ std::string gid_text(const uint8_t* g) {
   return s;
 }
 
+// RESET -> INIT (ibv_modify_qp(3): RC needs STATE, PKEY_INDEX, PORT, ACCESS_FLAGS).
+void qp_init(Link& L, const char* devname) {
+  ibv_qp_attr at{};
+  at.qp_state = IBV_QPS_INIT;
+  at.pkey_index = 0;
+  at.port_num = 1;
+  at.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+  if (ibv_modify_qp(L.qp, &at, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS))
+    die("%s: qp init", devname);
+}
+
 // The link's device must carry the fleet's address for it (`key`=`ip`) as a RoCE v2 GID: a check that the fleet
 // file describes this box, before anything waits on a neighbour. The fleet's GID index is where it is looked for
 // first; the kernel's table can hold it at another index (comm/gid_pick.h), and then that index is used.
@@ -248,13 +269,7 @@ void open_link(Link& L, const char* devname, int gid_index, const std::string& i
   L.qp = ibv_create_qp(L.pd, &qia);
   if (!L.qp) die("%s: create_qp: %s", devname, strerror(errno));
   L.max_inline = qia.cap.max_inline_data;
-  ibv_qp_attr at{};
-  at.qp_state = IBV_QPS_INIT;
-  at.pkey_index = 0;
-  at.port_num = 1;
-  at.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
-  if (ibv_modify_qp(L.qp, &at, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS))
-    die("%s: qp init", devname);
+  qp_init(L, devname);
   // No relaxed ordering: a flag written after its data must not become visible first.
   L.mr = ibv_reg_mr(L.pd, region, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
   if (!L.mr) die("%s: ibv_reg_mr(%zu bytes): %s", devname, bytes, strerror(errno));
@@ -301,12 +316,12 @@ void open_link(Link& L, const char* devname, int gid_index, const std::string& i
   memcpy(L.me.gid, want, 16);
 }
 
-void connect_link(Link& L, const char* devname) {
+void qp_rtr(Link& L, const char* devname, uint32_t rq_psn) {
   ibv_qp_attr at{};
   at.qp_state = IBV_QPS_RTR;
   at.path_mtu = L.mtu;
   at.dest_qp_num = L.peer.qpn;
-  at.rq_psn = L.peer.psn;
+  at.rq_psn = rq_psn;
   at.max_dest_rd_atomic = 1;
   at.min_rnr_timer = 12;
   at.ah_attr.is_global = 1;
@@ -318,17 +333,59 @@ void connect_link(Link& L, const char* devname) {
                     IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
                         IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER))
     die("%s: qp rtr: %s", devname, strerror(errno));
-  memset(&at, 0, sizeof at);
+}
+
+void qp_rts(Link& L, const char* devname, uint32_t sq_psn, int ack_timeout) {
+  ibv_qp_attr at{};
   at.qp_state = IBV_QPS_RTS;
-  at.timeout = 14;
-  at.retry_cnt = 7;
+  at.timeout = (uint8_t)ack_timeout;
+  at.retry_cnt = kRetryCnt;
   at.rnr_retry = 7;
-  at.sq_psn = L.me.psn;
+  at.sq_psn = sq_psn;
   at.max_rd_atomic = 1;
   if (ibv_modify_qp(L.qp, &at,
                     IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
                         IBV_QP_MAX_QP_RD_ATOMIC))
     die("%s: qp rts: %s", devname, strerror(errno));
+}
+
+void connect_link(Link& L, const char* devname, int ack_timeout) {
+  qp_rtr(L, devname, L.peer.psn);
+  qp_rts(L, devname, L.me.psn, ack_timeout);
+}
+
+// Ring repair (comm/ring_repair.h): a queue pair to a state that needs only the state (ERR, RESET: allowed from any
+// state, ibv_modify_qp(3), rdmamojo "QP state machine").
+void qp_to(Link& L, const char* devname, ibv_qp_state st) {
+  ibv_qp_attr at{};
+  at.qp_state = st;
+  if (ibv_modify_qp(L.qp, &at, IBV_QP_STATE)) die("%s: qp to state %d: %s", devname, (int)st, strerror(errno));
+}
+
+// Drops every completion waiting in the link's queue (its queue pair is the only one on it).
+void drain_cq(Link& L) {
+  ibv_wc wc[16];
+  while (ibv_poll_cq(L.cq, 16, wc) > 0) {
+  }
+}
+
+// Ring repair: the link's port is ACTIVE and its device holds the fleet address (L.me.gid) as a RoCE v2 GID; the index
+// can move while an address is away and back, so it is looked up again. False: not back yet (nothing is changed).
+bool link_back(Link& L, int fleet_gid_index) {
+  ibv_port_attr pa{};
+  if (ibv_query_port(L.ctx, 1, &pa) || pa.state != IBV_PORT_ACTIVE) return false;
+  const int g = comm::pick_gid(fleet_gid_index, L.me.gid, pa.gid_tbl_len, [&](int i) {
+    comm::GidEntry e;
+    ibv_gid_entry x{};
+    if (ibv_query_gid_ex(L.ctx, 1, (uint32_t)i, &x, 0)) return e;
+    e.present = true;
+    e.roce_v2 = x.gid_type == IBV_GID_TYPE_ROCE_V2;
+    memcpy(e.raw, x.gid.raw, 16);
+    return e;
+  });
+  if (g < 0) return false;
+  L.gid_index = g;
+  return true;
 }
 
 void close_link(Link& L) {
@@ -415,6 +472,7 @@ struct Ring::Impl {
   bool direct = false;
   bool merge = false;  // direct mode: a small contribution goes to a neighbour as one write and one flag pair
   int rs_bal = 0;      // direct mode: how a reduce-scatter's neighbour quarters use the two domains (Options::rs_bal)
+  int ack_timeout = kAckTimeoutDefault;  // the queue pairs' acknowledgement timeout exponent (Options::ack_timeout)
   // statistics (Options::stats_s): proxy thread only
   int stats_s = 0;
   struct StatPend {
@@ -436,6 +494,36 @@ struct Ring::Impl {
   void stat_step();
   void stat_print();
   int sock_next = -1, sock_prev = -1, sock_listen = -1;
+  // Ring repair (Options::repair, comm/ring_repair.h), proxy thread only after the start. The repair ring is its own
+  // pair of sockets (never the step frames'), non-blocking; messages are fixed-size repair::Msg.
+  bool repair = false;
+  int repair_s = 90;
+  int repair_quiet_ms = 1000;
+  bool rto_capped = false;  // the repair ring's sockets took TCP_RTO_MAX_MS
+  int fleet_gid = -1;
+  int rsock_next = -1, rsock_prev = -1;
+  repair::Machine rep;
+  struct RepairHooks;
+  std::unique_ptr<repair::Hooks> rh;
+  std::string rout;                         // bytes not yet written to rsock_next
+  uint8_t rin[sizeof(repair::Msg)]{};       // a message being read from rsock_prev
+  size_t rin_n = 0;
+  bool qp_failed = false;                   // poll() saw an error a repair mends; proxy_loop hands it to rep
+  int replay_done = 0;                      // poll() saw resend completions
+  bool replaying = false;                   // post_chain inside a resend: each chain signalled and counted
+  int replay_wrs = 0;
+  unsigned repair_rounds = 0;
+  template <class F>
+  void each_link(F f) {
+    for (int d = 0; d < kDomains; d++) {
+      f(to_next[d], devname_of(true, d));
+      f(to_prev[d], devname_of(false, d));
+      if (direct) f(to_opp[d], devname_of(true, d));
+    }
+  }
+  const char* devname_of(bool next_side, int d) const { return (next_side ? F->next_dev[d] : F->prev_dev[d]).c_str(); }
+  void repair_flush();
+  void repair_step();
   DevChannel dev{};
   unsigned long long* d_seq = nullptr;
   unsigned int* d_counters = nullptr;
@@ -455,11 +543,123 @@ struct Ring::Impl {
   void proxy_loop();
   bool post_chain(Link& l, ibv_send_wr* wrs, int n);
   int poll(Link& l);
-  void post_direct(uint64_t seq, uint32_t n, uint32_t op);
+  enum : unsigned { kPeerNext = 1, kPeerPrev = 2, kPeerOpp = 4, kPeersAll = 7 };
+  void post_direct(uint64_t seq, uint32_t n, uint32_t op, unsigned peers = kPeersAll);
   void post_opp(uint64_t seq, uint32_t n, uint32_t op);
   void post_relay(bool to_prev, uint64_t seq, uint32_t n, uint32_t op);
   void loopback_loop();
 };
+
+// The ring's side of comm/ring_repair.h: verbs on this rank's queue pairs, and the repair ring's socket.
+struct Ring::Impl::RepairHooks final : repair::Hooks {
+  Ring::Impl& I;
+  explicit RepairHooks(Ring::Impl& i) : I(i) {}
+  void send(const repair::Msg& m) override {
+    I.rout.append((const char*)&m, sizeof m);
+    I.repair_flush();
+  }
+  // ERR flushes what was posted (with completions, unsignaled ones included) and drops incoming packets
+  void stop_qps() override {
+    I.each_link([](Link& L, const char* dev) {
+      qp_to(L, dev, IBV_QPS_ERR);
+      drain_cq(L);
+      L.unsignaled = 0;
+    });
+  }
+  bool ports_up() override {
+    bool back = true;
+    I.each_link([&](Link& L, const char*) { back = back && link_back(L, I.fleet_gid); });
+    return back;
+  }
+  // RESET clears the queue pair's work requests; the queue pair keeps its number, the memory region its keys
+  bool arm_qps(uint32_t psn) override {
+    bool back = true;
+    I.each_link([&](Link& L, const char*) { back = back && link_back(L, I.fleet_gid); });
+    if (!back) return false;
+    I.each_link([&](Link& L, const char* dev) {
+      qp_to(L, dev, IBV_QPS_RESET);
+      drain_cq(L);
+      qp_init(L, dev);
+      qp_rtr(L, dev, psn);
+    });
+    return true;
+  }
+  bool go_qps(uint32_t psn) override {
+    bool back = true;
+    I.each_link([&](Link& L, const char*) {
+      ibv_port_attr pa{};
+      back = back && !ibv_query_port(L.ctx, 1, &pa) && pa.state == IBV_PORT_ACTIVE;
+    });
+    if (!back) return false;
+    I.each_link([&](Link& L, const char* dev) {
+      qp_rts(L, dev, psn, I.ack_timeout);
+      L.unsignaled = 0;
+    });
+    return true;
+  }
+  int replay(int q, uint64_t seq, uint32_t nbytes, uint32_t op) override {
+    const unsigned peer = q == I.next ? Ring::Impl::kPeerNext : q == I.prev ? Ring::Impl::kPeerPrev : Ring::Impl::kPeerOpp;
+    I.replaying = true;
+    I.replay_wrs = 0;
+    I.post_direct(seq, nbytes, op, peer);
+    I.replaying = false;
+    return I.replay_wrs;
+  }
+  void die(const char* why) override { ::die("comm: rank %d ring repair: %s", I.rank, why); }
+  void log(const char* what) override { std::fprintf(stderr, "comm: rank %d ring repair: %s\n", I.rank, what); }
+};
+
+// Writes what the repair ring has queued, as far as the socket takes it now.
+void Ring::Impl::repair_flush() {
+  while (!rout.empty()) {
+    const ssize_t w = ::send(rsock_next, rout.data(), rout.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (w > 0) {
+      rout.erase(0, (size_t)w);
+    } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+      return;
+    } else {
+      ::die("comm: rank %d ring repair: the socket to rank %d: %s", rank, next, w ? strerror(errno) : "closed");
+    }
+  }
+}
+
+// The machine's inputs, on the proxy thread: what poll() saw, the repair ring's messages, the clock.
+void Ring::Impl::repair_step() {
+  const double now = now_ns() * 1e-9;
+  repair_flush();
+  if (qp_failed) {
+    qp_failed = false;
+    rep.on_error(now, *rh);
+  }
+  if (replay_done) {
+    const int k = replay_done;
+    replay_done = 0;
+    rep.on_replay_done(k, now, *rh);
+  }
+  for (;;) {
+    const ssize_t r = ::recv(rsock_prev, rin + rin_n, sizeof rin - rin_n, MSG_DONTWAIT);
+    if (r == 0) ::die("comm: rank %d ring repair: rank %d closed the repair ring", rank, prev);
+    if (r < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+      ::die("comm: rank %d ring repair: the socket from rank %d: %s", rank, prev, strerror(errno));
+    }
+    rin_n += (size_t)r;
+    if (rin_n == sizeof rin) {
+      repair::Msg m;
+      memcpy(&m, rin, sizeof m);
+      rin_n = 0;
+      rep.on_msg(m, now, *rh);
+    }
+  }
+  // nothing comes back on the socket to next: readable there means next closed it (or broke the protocol)
+  char c;
+  const ssize_t back = ::recv(rsock_next, &c, 1, MSG_DONTWAIT | MSG_PEEK);
+  if (back == 0) ::die("comm: rank %d ring repair: rank %d closed the repair ring", rank, next);
+  if (back > 0) ::die("comm: rank %d ring repair: rank %d sent on the repair ring's wrong direction", rank, next);
+  if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+    ::die("comm: rank %d ring repair: the socket to rank %d: %s", rank, next, strerror(errno));
+  rep.tick(now, *rh);
+}
 
 int rank_from_hostname(const std::string& fleet_file) {
   char h[256] = {0};
@@ -483,6 +683,28 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     I.rs_bal = o.rs_bal >= 0 ? o.rs_bal : (b ? atoi(b) : 0);
     const char* cs = std::getenv("DSGB10_COMM_STATS");
     I.stats_s = o.stats_s >= 0 ? o.stats_s : (cs ? atoi(cs) : 0);
+    const char* at = std::getenv("DSGB10_RING_ACK_TIMEOUT");
+    I.ack_timeout = resolve_ack_timeout(o.ack_timeout, at);
+    if (I.ack_timeout < 0) die("comm: the ack timeout exponent must be a whole number in %d..%d (DSGB10_RING_ACK_TIMEOUT=%s)", kAckTimeoutMin, kAckTimeoutMax, at ? at : "");
+    // each read whole: an unset or empty variable takes the default, anything but a whole number in range stops here
+    auto setting = [](int opt, const char* name, long def, long lo, long hi) -> int {
+      if (opt >= 0) {
+        if (opt < lo || opt > hi) die("comm: %s must be a whole number in %ld..%ld, not %d", name, lo, hi, opt);
+        return opt;
+      }
+      const char* e = std::getenv(name);
+      if (!e || !*e) return (int)def;
+      const long v = repair::parse_whole(e, lo, hi);
+      if (v < 0) die("comm: %s must be a whole number in %ld..%ld, not \"%s\"", name, lo, hi, e);
+      return (int)v;
+    };
+    I.repair = setting(o.repair, "DSGB10_RING_REPAIR", 0, 0, 1) != 0;
+    I.repair_s = setting(o.repair_s, "DSGB10_RING_REPAIR_S", 90, 1, 3600);
+    I.repair_quiet_ms = setting(o.repair_quiet_ms, "DSGB10_RING_REPAIR_QUIET_MS", 1000, 1, 60000);
+    if (I.repair && !I.direct) die("comm: DSGB10_RING_REPAIR=1 needs the direct ring (DSGB10_RING_DIRECT=1 or 2): relays are not resent");
+    if (I.repair && I.stats_s) die("comm: DSGB10_RING_REPAIR=1 needs DSGB10_COMM_STATS=0 (the statistics own the signalled requests)");
+    if (I.repair && I.repair_quiet_ms >= I.repair_s * 1000)
+      die("comm: DSGB10_RING_REPAIR_QUIET_MS (%d) must be under DSGB10_RING_REPAIR_S (%d s)", I.repair_quiet_ms, I.repair_s);
   }
   if (net || o.rank < 0) I.F = &fleet(o.fleet);
   if (o.rank >= kRanks) die("comm: rank %d, but the ring has %d", o.rank, kRanks);
@@ -515,11 +737,16 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
         open_link(I.to_opp[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
                   I.region.ptr, I.region.size, rd());
     }
+    I.fleet_gid = F.gid_index;
     I.bootstrap();
+    if (I.repair) {
+      I.rep.init(I.rank, I.repair_s, I.repair_quiet_ms * 1e-3);
+      I.rh.reset(new Impl::RepairHooks(I));
+    }
     for (int d = 0; d < kDomains; d++) {
-      connect_link(I.to_next[d], F.next_dev[d].c_str());
-      connect_link(I.to_prev[d], F.prev_dev[d].c_str());
-      if (I.direct) connect_link(I.to_opp[d], F.next_dev[d].c_str());
+      connect_link(I.to_next[d], F.next_dev[d].c_str(), I.ack_timeout);
+      connect_link(I.to_prev[d], F.prev_dev[d].c_str(), I.ack_timeout);
+      if (I.direct) connect_link(I.to_opp[d], F.next_dev[d].c_str(), I.ack_timeout);
     }
   }
   CUDA_CHECK(cudaMalloc(&I.d_seq, 2 * sizeof(unsigned long long)));
@@ -566,6 +793,17 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
                  I.F ? I.F->rank[I.rank].name.c_str() : "loop", I.region.size, I.L.cap,
                  128 << I.to_next[0].mtu,
                  I.direct ? (I.merge ? ", direct to the opposite rank (no relays), merged small writes" : ", direct to the opposite rank (no relays)") : "");
+  if (I.ack_timeout != kAckTimeoutDefault || I.repair)
+    std::fprintf(stderr, "comm: rank %d queue pairs: ack timeout %d (%.3f s a try): an error after %.1f to %.1f s without an "
+                 "acknowledgement (IBA C9-141/142: 7 tries at least, 8 expiries of up to 4x at most; the adapter may raise "
+                 "the exponent to its own minimum)\n",
+                 I.rank, I.ack_timeout, ack_timeout_s(I.ack_timeout), retry_budget_s(I.ack_timeout), retry_budget_max_s(I.ack_timeout));
+  if (I.repair)
+    std::fprintf(stderr, "comm: rank %d ring repair on: a failed queue pair is rebuilt in place (rank 0 coordinates over a second "
+                 "socket ring; queue pairs re-armed after their ports have been up %d ms; the last two posts resent where they "
+                 "may be missing); out of service past %d s the engine stops; repair ring TCP: user timeout %d s, %s\n",
+                 I.rank, I.repair_quiet_ms, I.repair_s, I.repair_s,
+                 I.rto_capped ? "resends at least every 1 s" : "TCP_RTO_MAX_MS refused (kernel before 6.15): resends back off to 120 s");
   if (I.rs_bal || I.stats_s)
     std::fprintf(stderr, "comm: rank %d reduce-scatter domain balance %d%s, stats every %d s\n", I.rank, I.rs_bal,
                  I.direct ? "" : " (ignored: not direct)", I.stats_s);
@@ -588,6 +826,8 @@ Ring::~Ring() {
   if (I.sock_next >= 0) close(I.sock_next);
   if (I.sock_prev >= 0) close(I.sock_prev);
   if (I.sock_listen >= 0) close(I.sock_listen);
+  if (I.rsock_next >= 0) close(I.rsock_next);
+  if (I.rsock_prev >= 0) close(I.rsock_prev);
 }
 
 int Ring::rank() const { return impl_->rank; }
@@ -606,7 +846,7 @@ void Ring::Impl::bootstrap() {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
-  int32_t hello[3] = {rank, (int32_t)L.cap, direct ? 1 : 0}, got_n[3], got_p[3];
+  int32_t hello[4] = {rank, (int32_t)L.cap, direct ? 1 : 0, repair ? 1 : 0}, got_n[4], got_p[4];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
   recv_all(sock_next, got_n, sizeof got_n);
@@ -614,6 +854,7 @@ void Ring::Impl::bootstrap() {
   if (got_n[0] != next || got_p[0] != prev) die("comm: ring order mismatch (%d, %d)", got_n[0], got_p[0]);
   if (got_n[1] != (int32_t)L.cap || got_p[1] != (int32_t)L.cap) die("comm: ranks disagree on cap");
   if (got_n[2] != hello[2] || got_p[2] != hello[2]) die("comm: ranks disagree on direct mode (DSGB10_RING_DIRECT)");
+  if (got_n[3] != hello[3] || got_p[3] != hello[3]) die("comm: ranks disagree on ring repair (DSGB10_RING_REPAIR)");
   send_all(sock_next, mine_next, sizeof mine_next);
   send_all(sock_prev, mine_prev, sizeof mine_prev);
   recv_all(sock_next, theirs_next, sizeof theirs_next);
@@ -632,6 +873,24 @@ void Ring::Impl::bootstrap() {
     send_all(sock_next, hop1, sizeof hop1);
     recv_all(sock_prev, hop2, sizeof hop2);
     for (int d = 0; d < kDomains; d++) to_opp[d].peer = hop2[d];
+  }
+  if (repair) {
+    // the repair ring: a second connection to next and from prev on the same addresses (only prev connects here)
+    rsock_next = tcp_connect(F->rank[next].prev_ip[0].c_str(), opt.port, opt.bootstrap_timeout_s);
+    rsock_prev = tcp_accept(sock_listen, opt.bootstrap_timeout_s);
+    // The ring runs on the link that may have failed. TCP_USER_TIMEOUT: the connection outlives an outage up to repair_s
+    // (it replaces tcp_retries2's limit, which with a 1 s RTO cap would close it after ~14 s) and fails at once after.
+    // TCP_RTO_MAX_MS (Linux 6.15): a resend at least every second, so a pass crosses a link soon after it is back
+    // instead of at the next backed-off resend (up to 120 s); refused by an older kernel, which the start line says.
+    const unsigned user_ms = (unsigned)repair_s * 1000u;
+    const int rto_max_ms = 1000;
+    rto_capped = true;
+    for (int fd : {rsock_next, rsock_prev}) {
+      if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)) die("comm: repair ring: O_NONBLOCK: %s", strerror(errno));
+      if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_ms, sizeof user_ms))
+        die("comm: repair ring: TCP_USER_TIMEOUT: %s", strerror(errno));
+      if (setsockopt(fd, IPPROTO_TCP, kTcpRtoMaxMs, &rto_max_ms, sizeof rto_max_ms)) rto_capped = false;
+    }
   }
 }
 
@@ -670,6 +929,9 @@ std::string Ring::describe() const {
                    I.rank, I.next_post, I.next_relay_prev, I.next_relay_next, I.done_relay_prev,
                    I.done_relay_next, I.st.posted, I.st.relayed[0], I.st.relayed[1], I.st.relay_waits,
                    I.st.post_retries);
+  if (I.repair && o < (int)sizeof b)
+    o += snprintf(b + o, sizeof b - o, "  repair: state %d epoch %u last post %lu\n", (int)I.rep.state(), I.rep.epoch(),
+                  (unsigned long)I.rep.last_posted());
   static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB", "opp0", "opp1", "post"};
   for (int p = 0; p < kSlots && o < (int)sizeof b; p++) {
     o += snprintf(b + o, sizeof b - o, "  slot %d:", p);
@@ -687,12 +949,22 @@ int Ring::Impl::poll(Link& l) {
   int n = ibv_poll_cq(l.cq, 16, wc);
   if (n < 0) die("comm: poll_cq failed");
   for (int i = 0; i < n; i++) {
+    // with repair on, a queue pair that ran out of resends, or one flushed into ERR, is rebuilt (proxy_loop -> rep)
+    if (repair && (wc[i].status == IBV_WC_RETRY_EXC_ERR || wc[i].status == IBV_WC_WR_FLUSH_ERR)) {
+      qp_failed = true;
+      continue;
+    }
+    if (wc[i].status == IBV_WC_RETRY_EXC_ERR)
+      die("comm: rank %d work completion error %s (wr_id %lx): no acknowledgement for %.1f to %.1f s (ack timeout %d, IBA "
+          "C9-141/142), a link down or a peer gone", rank, ibv_wc_status_str(wc[i].status), (unsigned long)wc[i].wr_id,
+          retry_budget_s(ack_timeout), retry_budget_max_s(ack_timeout), ack_timeout);
     if (wc[i].status != IBV_WC_SUCCESS)
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
     if (kind == kWrRelayToPrev) done_relay_prev = seq;
     if (kind == kWrRelayToNext) done_relay_next = seq;
+    if (kind == kWrReplay) replay_done++;
     if (kind == kWrStat) {
       StatPend& P = sp[seq % 16];
       if (++P.cqes == P.chains) P.sent_ns = now_ns();
@@ -706,6 +978,11 @@ int Ring::Impl::poll(Link& l) {
 bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
   for (int i = 0; i + 1 < n; i++) wrs[i].next = &wrs[i + 1];
   wrs[n - 1].next = nullptr;
+  if (replaying) {  // a resend: its completion tells the repair it has landed
+    wrs[n - 1].send_flags |= IBV_SEND_SIGNALED;
+    wrs[n - 1].wr_id = wr_id(kWrReplay, 0);
+    replay_wrs++;
+  }
   l.unsignaled += n;
   if (wrs[n - 1].send_flags & IBV_SEND_SIGNALED) {
     l.unsignaled = 0;
@@ -725,6 +1002,7 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
     if (e != ENOMEM) die("comm: post_send: %s", strerror(e));
     st.post_retries++;
     poll(l);
+    if (qp_failed && !replaying) return false;  // the repair resends this post whole
     wrs = bad;  // resume from the first request that was not taken
   }
 }
@@ -798,7 +1076,7 @@ struct Chain {
 // This rank's contribution to collective seq goes to both neighbours (direct_segs). Each neighbour
 // relays part A onward to the opposite rank, so A is sent first, with its own flag. Large
 // contributions send A on domain 0 and B on domain 1 at the same time; consumers wait for both.
-void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
+void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op, unsigned peers) {
   const int p = seq % kSlots;
   const uint8_t* mine = base + L.send[p];
   const bool split = n >= opt.split_domains_from;
@@ -812,6 +1090,7 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
       {{&to_prev[0], &to_prev[split ? 1 : 0]}, L.from_next[p], L.flag(p, kFromNextA), L.flag(p, kFromNextB), false},
   };
   for (Side& sd : sides) {
+    if (!(peers & (sd.to_next ? kPeerNext : kPeerPrev))) continue;
     Seg a, b;
     direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
     // Direct mode: nobody relays. An all-exchange still sends each neighbour all of it (A and B); a
@@ -857,8 +1136,8 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
       post_chain(*sd.l[1], cb.wr, cb.n);
     }
   }
-  if (direct) post_opp(seq, n, op);
-  st.posted++;
+  if (direct && (peers & kPeerOpp)) post_opp(seq, n, op);
+  if (!replaying) st.posted++;
 }
 
 // Direct mode: this rank's contribution (reduce-scatter: the opposite rank's quarter) straight into the
@@ -1027,7 +1306,7 @@ void Ring::Impl::proxy_loop() {
   unsigned rounds = 0;
   bool worked = false;
   while (!stop.load(std::memory_order_relaxed)) {
-    {
+    if (!repair || rep.running()) {
       Flag* f = flag(next_post % kSlots, kPost);
       if (load_acquire(&f->seq) == next_post) {
         io_fence();
@@ -1037,6 +1316,7 @@ void Ring::Impl::proxy_loop() {
           P.post_ns = now_ns(), P.sent_ns = 0, P.chains = P.cqes = 0;
           P.nbytes = load_relaxed(&f->nbytes), P.op = load_relaxed(&f->op);
         }
+        if (repair) rep.record_post(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op), *rh);
         post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));
         next_post++;
         worked = true;
@@ -1076,6 +1356,11 @@ void Ring::Impl::proxy_loop() {
       if (poll(to_next[d])) worked = true;
       if (poll(to_prev[d])) worked = true;
       if (direct && poll(to_opp[d])) worked = true;
+    }
+    // the repair ring is read every 1024 rounds while the ring runs, every round otherwise
+    if (repair && (qp_failed || replay_done || !rep.running() || ++repair_rounds >= 1024)) {
+      repair_rounds = 0;
+      repair_step();
     }
     if (backoff_ns && ++rounds == 1024) {
       rounds = 0;

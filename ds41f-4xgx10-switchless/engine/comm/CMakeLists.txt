@@ -26,3 +26,14 @@ target_link_libraries(host_gather_test PRIVATE pthread)
 # (the fleet's GID_INDEX or nothing, any type), must fail
 add_executable(gid_pick_test tests/gid_pick_test.cpp)
 target_include_directories(gid_pick_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# comm/qp_retry.h (host only): how long the queue pairs outlast a link that is down; its control, the default exponent,
+# must not cover the shortest recorded outage
+add_executable(qp_retry_test tests/qp_retry_test.cpp)
+target_include_directories(qp_retry_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# comm/ring_repair.h (host only): the repair of a failed queue pair, on four simulated ranks (GPU flow control, RC queue
+# pairs, links, the repair ring); six scenarios hold and six broken variants (the design's first resend rule among
+# them) must each fail one
+add_executable(ring_repair_test tests/ring_repair_test.cpp)
+target_include_directories(ring_repair_test PRIVATE ${CMAKE_SOURCE_DIR})

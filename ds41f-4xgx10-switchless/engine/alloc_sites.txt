@@ -3,7 +3,7 @@
 # identical calls in it, the call's text. Classes: Fixed (before the sizing read), Side (a rank's own capped line taken after
 # it), Store numbers, Store regions (whole groups lent). To accept a change: tools/alloc_audit.py --accept, then set the class
 # and line of every `unclassified` entry it adds.
-Fixed	ring buffers (registered)	comm/ring.cpp	gid_text	1	ibv_reg_mr(L.pd, region, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE)
+Fixed	ring buffers (registered)	comm/ring.cpp	qp_init	1	ibv_reg_mr(L.pd, region, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE)
 Fixed	ring buffers (registered)	comm/ring.cpp	alloc_region	1	cuMemCreate(&R.handle, R.size, &prop, 0)
 Fixed	ring buffers (registered)	comm/ring.cpp	alloc_region	1	cuMemAddressReserve(&va, R.size, gran, 0, 0)
 Fixed	ring buffers (registered)	comm/ring.cpp	Ring::Ring	1	cudaMalloc(&I.d_seq, 2 * sizeof(unsigned long long))
