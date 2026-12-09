@@ -79,6 +79,39 @@ __global__ void __launch_bounds__(256) accept_prep_kernel(const uint16_t* mh, co
   if ((threadIdx.x & 31) == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
 }
 
+// accept_all (DSGB10_ACCEPT_ALL), kernel 1: accept_prep_kernel for n entries at once. Row r = kMaxAcc q + j is row j of
+// entry k = ent[q]: its act_quant exactly as accept_prep_kernel makes row j of k's accept (main_hidden's row *row0 + j while
+// j < count, else zeros), its window position (pos0 + j, or -1: none) and slot (k's slot table, j), and per entry its anchor.
+// An entry off (on[k] == 0) is as if count were 0, and keeps its anchor. *rows_n = chunk: the count kv_write_sets compares
+// its warps with (a call of at most chunk rows; each row says itself whether it is written, by its position).
+// PICO_ACCALL_V1 (tests: the RED build): a row is read at its place in the step's rows, not at its entry's row0.
+__global__ void __launch_bounds__(256) accept_all_prep_kernel(const uint16_t* mh, const int* ent, const int* count,
+                                                              const int* pos0, int stride, const int* row0,
+                                                              const int* slot, const int* on, uint8_t* hq, uint8_t* hs,
+                                                              int* start, int* apos, int* aslot, int* rows_n, int chunk) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
+  const int q = r / kMaxAcc, j = r - q * kMaxAcc, k = ent[q];
+  const bool live = !on || on[k] != 0;
+  const int n = live ? count[(size_t)k * stride] : 0, p0 = pos0[(size_t)k * stride];
+#ifdef PICO_ACCALL_V1
+  const int off = q * kMaxAcc;
+#else
+  const int off = row0 ? row0[k] : 0;
+#endif
+  const float v = j < n ? bf2f(mh[(size_t)(j + off) * kMainK + c]) : 0.f;
+  const float sc = attn::fp8_block_scale(attn::warp_max(fabsf(v)));
+  hq[(size_t)r * kMainK + c] = attn::fp8_code(v, sc);
+  if ((threadIdx.x & 31) == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
+  if (c == 0) {
+    apos[r] = j < n ? p0 + j : -1;
+    aslot[r] = slot ? slot[k * kMaxAcc + j] : 0;
+    if (j == 0 && live) start[k] = p0 + n - 1;
+    if (r == 0) *rows_n = chunk;
+  }
+}
+
 // The embedding exchange of a pass (rows by vocabulary, common/embed_shard.h): this rank's part of the slot rows
 // [n token rows][the noise token's row][n Markov rows of the tokens], n = gridDim.x / 2: block b < n the embedding of
 // entry b's token (tok[ent[b] * tok_stride], ent null: entry 0), block n the noise token's, block n + 1 + q the Markov
@@ -1138,6 +1171,77 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   tap(taps.main_x, b.main_x, (size_t)kMaxAcc * kDim * 2, s);
   comm_->all_gather(gk, kBlocks, s);  // COLLECTIVE: all-gather of the 3 blocks' wkv(main_x)
   attn::kv_write_sets(sets, kMaxAcc, count, pos0, table_, true, s);
+}
+
+// DSGB10_ACCEPT_ALL (dspark.h AcceptAll): accept() for n entries, rows kMaxAcc q .. kMaxAcc q + 7 entry ent[q]'s. Why each row
+// gets accept()'s bits:
+//   act_quant      accept_all_prep_kernel: accept_prep_kernel's code for the row (the same 32-column scale blocks).
+//   main_proj      gemv_fp8_rows with accept()'s config c8 (wn 1, wk 16, tiled): up to 16 rows the same kernel family as
+//                  accept()'s 8-row call (rows 8..15 in the MMAs' upper half), from 17 rows the row-group kernel; every row
+//                  keeps its warp's k slice (wk 16), the MMAs in step order and the slices' fixed-order sum (dsk.h).
+//   main_norm+wkv  gemv_fp8_norm with accept()'s config c8k (wn 1, wk 8: 256 threads), 16 rows a call (8 for an odd last
+//                  entry): rmsnorm_rows gives every row its sums by the thread's chunks of the row, the same for 8 or 16
+//                  rows at the same block size (kernels/common.cuh), then the MMAs and the sum as above.
+//                  With DSK_PERSIST >= 8 accept()'s 8-row call takes the persistent kernel (k_gemv_fp8p) and the 16-row
+//                  calls here do not: k_gemv_fp8p's outputs are k_gemv_fp8's with the same wk, bit for bit (gemv_fp8.cu),
+//                  and dspark_tests A1 compares the two under whatever DSK_PERSIST it runs with.
+//   gathers        the same bytes in rank order (rows of every rank side by side), more rows a collective.
+//   window writes  kv_write_sets_kernel itself, each row with its own position (-1: none) and slot: kv_write_warp of the
+//                  row's wkv output, as accept()'s call runs it for that row.
+void Draft::accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s) {
+  Buf& b = *b_;
+  if (!b.batch_arena) die("dspark::Draft: accept_all() before enable_batch()");
+  if (a.n < 1 || a.n > kMaxEnts || !a.ent || !a.count || !a.pos0 || !a.row0 || !a.slot || a.stride < 0)
+    die("dspark::Draft: accept_all() of %d entries", a.n);
+  constexpr int kKvChunk = 32;  // kv_write_sets' rows a call at most
+  constexpr size_t A = kAccAllRows, kStreamB = (size_t)kWideRows * kHc * kDim * 2;  // bxa, bxb: kStreamB bytes each
+  static_assert(A * kMainK + A * (kMainK / 32) + A * 1280 * 2 <= kStreamB, "accept_all's hq, hs, mp_r fit bxa");
+  static_assert(A * kDim * 2 + (size_t)kBlocks * A * (128 + 512) * 2 + (2 * A + 4) * 4 <= kStreamB,
+                "accept_all's mp, mkv_r, mkv and the rows' positions and slots fit bxb");
+  static_assert(kAccGatherRows % kMaxAcc == 0 && kAccKvGatherRows % kKvChunk == 0 && dsk::kMidWideRows % 16 == 0, "chunks");
+  uint8_t* const hq = reinterpret_cast<uint8_t*>(b.bxa);
+  uint8_t* const hs = hq + A * kMainK;
+  uint16_t* const mp_r = reinterpret_cast<uint16_t*>(hs + A * (kMainK / 32));
+  uint16_t* const mp = b.bxb;
+  uint16_t* const mkv_r = mp + A * kDim;            // [kBlocks][A][128]
+  uint16_t* const mkv = mkv_r + kBlocks * A * 128;  // [kBlocks][A][512]
+  int* const apos = reinterpret_cast<int*>(mkv + kBlocks * A * 512);
+  int* const aslot = apos + A;
+  int* const rows_n = aslot + A;
+  const int M = kMaxAcc * a.n;
+  dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
+  c8.tiled = c8k.tiled = true;
+  launch(accept_all_prep_kernel, dim3(kMainK / 256, M), dim3(256), 0, s, true, mh, a.ent, a.count, a.pos0, a.stride,
+         a.row0, a.slot, a.on, hq, hs, b.bstart, apos, aslot, rows_n, kKvChunk);
+  for (int r0 = 0; r0 < M; r0 += dsk::kMidWideRows) {  // main_proj read once for up to kMidWideRows rows
+    const dsk::Fp8Seg seg{w_.main_proj, w_.main_proj_s, bf(mp_r + (size_t)r0 * 1280), kDim / kRanks};
+    dsk::gemv_fp8_rows(hq + (size_t)r0 * kMainK, hs + (size_t)r0 * (kMainK / 32), std::min(dsk::kMidWideRows, M - r0),
+                       &seg, 1, kMainK, c8, s);
+  }
+  for (int r0 = 0; r0 < M; r0 += kAccGatherRows) {
+    const GatherSeg g{mp_r + (size_t)r0 * 1280, 1280 * 2, mp + (size_t)r0 * kDim, kDim * 2, 1280 * 2,
+                      std::min(kAccGatherRows, M - r0)};
+    comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of main_proj's outputs
+  }
+  for (int r0 = 0; r0 < M; r0 += 16) {
+    dsk::Fp8Seg seg[kBlocks];
+    for (int i = 0; i < kBlocks; ++i)
+      seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(mkv_r + ((size_t)i * A + r0) * 128), 128};
+    dsk::gemv_fp8_norm(bf(mp + (size_t)r0 * kDim), bf(w_.main_norm), kEps, std::min(16, M - r0), seg, kBlocks, kDim, c8k, s);
+  }
+  for (int r0 = 0; r0 < M; r0 += kAccKvGatherRows) {
+    GatherSeg gk[kBlocks];
+    for (int i = 0; i < kBlocks; ++i)
+      gk[i] = {mkv_r + ((size_t)i * A + r0) * 128, 128 * 2, mkv + ((size_t)i * A + r0) * 512, 512 * 2, 128 * 2,
+               std::min(kAccKvGatherRows, M - r0)};
+    comm_->all_gather(gk, kBlocks, s);  // COLLECTIVE: all-gather of the 3 blocks' wkv(main_x)
+  }
+  for (int r0 = 0; r0 < M; r0 += kKvChunk) {
+    attn::KvSets sets;
+    sets.n = kBlocks;
+    for (int i = 0; i < kBlocks; ++i) sets.s[i] = {mkv + ((size_t)i * A + r0) * 512, w_.b[i].kv_norm, win(i, aslot + r0)};
+    attn::kv_write_sets(sets, std::min(kKvChunk, M - r0), rows_n, nullptr, table_, true, s, apos + r0);
+  }
 }
 
 // mHC before a sublayer: this rank's projection chunks, gathered (or, with the whole projection, all 40 here),

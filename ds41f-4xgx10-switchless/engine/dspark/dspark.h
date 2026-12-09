@@ -265,6 +265,29 @@ class Draft {
   // draft()'s (a batch step's entry k: batch_start() + k, which draft_batch() reads).
   void accept(const uint16_t* mh, const int* count, const int* pos0, cudaStream_t s, const int* slot = nullptr,
               const int* row0 = nullptr, int* start_out = nullptr);
+  // DSGB10_ACCEPT_ALL (model/spec.cu; idea from ajclark/pico-dgx-ds4, Draft::accept_wide): a batch step's accepts in one
+  // go, kMaxAcc rows an entry side by side, main_proj read once for up to dsk::kMidWideRows rows, a few gathers in place of
+  // two an entry. Entry k = ent[q] (q < n) gets, byte for byte, what
+  //   accept(mh, count + k * stride, pos0 + k * stride, s, slot + k * kMaxAcc, row0 + k, batch_start() + k)
+  // gives it: its rows' window entries and its anchor. Each row's arithmetic is that call's: the same act_quant, the main_proj
+  // GEMV at the same split (gemv_fp8_rows: an 8-row call's bits), the normed wkv GEMV at the same launch shape (8 or 16 rows a
+  // call, each row normed by its own sums), the same window writes (kv_write_sets with each row's position). An entry with
+  // on[k] == 0 gets nothing (an if node that does not run). Needs enable_batch(): the scratch is the batch pass's stream
+  // buffers, which the pass after the accepts fills anew.
+  struct AcceptAll {
+    const int* ent;    // device [n]: the entries, compact (model's bent)
+    int n;             // 1..kMaxEnts
+    const int* count;  // device: entry k's count at count[k * stride]
+    const int* pos0;   // device: entry k's first position at pos0[k * stride]
+    int stride;        // in ints
+    const int* row0;   // device [kMaxEnts]: entry k's first row of mh
+    const int* slot;   // device [kMaxEnts][kMaxAcc]: entry k's slot table
+    const int* on;     // device [kMaxEnts] or null: entry k takes part (0: skipped)
+  };
+  static constexpr int kAccAllRows = kMaxAcc * kMaxEnts;  // rows of an accept_all at most
+  static constexpr int kAccGatherRows = 48;         // main_proj outputs a gather carries: 48 x 2,560 B
+  static constexpr int kAccKvGatherRows = 192;      // wkv outputs a gather carries: 192 x 3 x 256 B
+  void accept_all(const uint16_t* mh, const AcceptAll& a, cudaStream_t s);
   // The draft after the anchor p: *token (the token at p + 1) and four noise tokens at positions p + 1 .. p + 5
   // through the blocks and the head; then tokens() holds d1..d5, greedy drafts for positions p + 2 .. p + 6.
   // `slot` as accept()'s (kDraft entries, all the anchor's session's). ent: the entry whose sampling the coupled pick reads

@@ -25,8 +25,17 @@
 //       same pass with every entry off it, byte for byte, and every entry's ids and confidence equal its own draft(.., entry)
 //       (the pass computes what draft() computes for each row). The one-pass drafter (6 or more entries, draft_batch_wide)
 //       needs the whole router (Weights::gate_all), which this test's weights do not carry: it is covered on the engine (G1).
+//   A1  (--accept-all 1 alone: the weights only, no reference data; with --synthetic SEED not even those: the tensors the accepts
+//       read, main_proj and its scales, main_norm, the 3 blocks' wkv, scales and kv_norm, at their shapes and dtypes, from a
+//       seeded generator, e4m3 codes with no NaN under ue8m0 scales of 2^-10 .. 2^-6, norms 0.5 .. 1.5) Draft::accept_all (DSGB10_ACCEPT_ALL) over n = 1..16 and 32
+//       entries on, among entries off, against the accepts one an entry (accept() with the entry's count, pos0, slot table, row0
+//       and batch_start() + k): every byte of every slot's windows on every rank and the anchors equal. Each entry's rows sit
+//       at its own row0 (gaps between entries), 1 to 8 rows, in a slot that is not its index, at positions that wrap the ring;
+//       the entries off carry counts and positions that would write. RED: the engine built with -DPICO_ACCALL_V1 (a row read
+//       at its place in the step, not at its entry's row0) must fail A1.
 // Command (one GB10, the engine stopped; the paths as the defaults above):
 //   dspark_tests --couple 1 [--steps 40]
+//   dspark_tests --accept-all 1 [--synthetic SEED]
 // Pass: the last line PASSED, and the D lines below it all equal / compared.
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -268,6 +277,7 @@ class EmuComm final : public dspark::Comm {
 
 constexpr int kStream = kDraft * kHc * kDim;
 constexpr int kCoupleSlots = 6;  // --couple: the sessions' windows D4's entries use
+constexpr int kAccSlots = 37;    // --accept-all: the sessions' windows A1's entries use (a prime: entry k's slot (5 k + 3) % 37)
 
 struct RankTaps {  // device copies a rank's Draft writes during a pass
   Dev<uint16_t> main_hidden{(size_t)kMaxAcc * kMainK}, main_x{(size_t)kMaxAcc * kDim};
@@ -302,6 +312,8 @@ struct Args {
   std::string rank0 = "/data/dsgb10/weights/rank0.dsw", wdir = "/data/dsgb10/dspark/w";
   int steps = 0;
   int couple = 0;
+  int accept_all = 0;
+  long synthetic = -1;  // --synthetic SEED (A1 only): generated weights, no files
 };
 
 struct Test {
@@ -384,7 +396,7 @@ struct Test {
       }
       CUDA_CHECK(cudaStreamCreate(&st[r]));
       comms.push_back(std::make_unique<EmuComm>(r, shared.get()));
-      drafts.push_back(std::make_unique<dspark::Draft>(w, r, comms[r].get(), table.p, a.couple ? kCoupleSlots : 1));
+      drafts.push_back(std::make_unique<dspark::Draft>(w, r, comms[r].get(), table.p, a.accept_all ? kAccSlots : a.couple ? kCoupleSlots : 1));
       taps.push_back(std::make_unique<RankTaps>());
       taps[r]->attach(drafts[r]->taps);
     }
@@ -856,6 +868,156 @@ struct Test {
                   flagged_changed);
     }
   }
+
+  // --synthetic SEED: the tensors accept() and accept_all() read, generated (the header's A1); every other pointer null (the
+  // Draft's constructor and enable_batch read no weights). Rank r draws from SEED + r. Layouts as weights_from gives them:
+  // main_proj e4m3 [1280][15360] (tiled: a byte permutation, any bytes do), scales ue8m0 [40][480]; wkv e4m3 [128][5120],
+  // scales [4][160]; main_norm bf16 [5120], kv_norm bf16 [512].
+  std::vector<std::unique_ptr<Dev<uint8_t>>> syn8;
+  std::vector<std::unique_ptr<Dev<uint16_t>>> syn16;
+  void synthetic_weights(long seed) {
+    shared = std::make_unique<Shared>();
+    CUDA_CHECK(cudaStreamCreate(&s0));
+    attn::rope_table_build(table.p, 256, false, s0);
+    CUDA_CHECK(cudaStreamSynchronize(s0));
+    for (int r = 0; r < kRanks; ++r) {
+      uint64_t x = 0x9e3779b97f4a7c15ull ^ (uint64_t)(seed + r) * 0xbf58476d1ce4e5b9ull;
+      auto next = [&] {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        return x;
+      };
+      auto fp8 = [&](size_t n) {  // e4m3 codes, exponent field 4..11 (2^-3 .. 2^4 before the scale), never NaN (0x7f / 0xff)
+        std::vector<uint8_t> h(n);
+        for (auto& b : h) {
+          const uint64_t v = next();
+          b = (uint8_t)((v & 0x80) | (4 + (v >> 8) % 8) << 3 | ((v >> 16) & 7));
+        }
+        syn8.push_back(std::make_unique<Dev<uint8_t>>(n));
+        syn8.back()->up(h.data(), n);
+        return static_cast<const uint8_t*>(syn8.back()->p);
+      };
+      auto ue8 = [&](size_t n) {  // ue8m0 scales 2^-10 .. 2^-6
+        std::vector<uint8_t> h(n);
+        for (auto& b : h) b = (uint8_t)(117 + next() % 5);
+        syn8.push_back(std::make_unique<Dev<uint8_t>>(n));
+        syn8.back()->up(h.data(), n);
+        return static_cast<const uint8_t*>(syn8.back()->p);
+      };
+      auto norm = [&](size_t n) {  // bf16 0.5 .. 1.5
+        std::vector<uint16_t> h(n);
+        for (auto& b : h) b = bf16_of(0.5f + (float)(next() % 1000003) / 1000003.f);
+        syn16.push_back(std::make_unique<Dev<uint16_t>>(n));
+        syn16.back()->up(h.data(), n);
+        return static_cast<const uint16_t*>(syn16.back()->p);
+      };
+      dspark::Weights w{};
+      w.main_proj = fp8((size_t)(kDim / kRanks) * kMainK), w.main_proj_s = ue8((size_t)(kDim / kRanks / 32) * (kMainK / 32));
+      w.main_norm = norm(kDim);
+      for (int b = 0; b < kBlocks; ++b) {
+        w.b[b].wkv = fp8((size_t)128 * kDim), w.b[b].wkv_s = ue8((size_t)(128 / 32) * (kDim / 32));
+        w.b[b].kv_norm = norm(512);
+      }
+      CUDA_CHECK(cudaStreamCreate(&st[r]));
+      comms.push_back(std::make_unique<EmuComm>(r, shared.get()));
+      drafts.push_back(std::make_unique<dspark::Draft>(w, r, comms[r].get(), table.p, kAccSlots));
+    }
+    std::printf("weights: synthetic, seed %ld (the accepts' tensors only)\n", seed);
+  }
+  // A1 (--accept-all 1): Draft::accept_all against the accepts one an entry, byte for byte (the header's A1)
+  std::vector<uint8_t> acc_state() {  // every rank's windows (every slot, kv and scales) and anchors
+    std::vector<uint8_t> v;
+    for (int r = 0; r < kRanks; ++r) {
+      drafts[r]->use_slot(0);
+      for (int b = 0; b < kBlocks; ++b) {
+        const attn::Window w = drafts[r]->window(b);
+        const size_t kv = (size_t)kAccSlots * attn::kRing * 512, sc = (size_t)kAccSlots * attn::kRing * 16, o = v.size();
+        v.resize(o + kv + sc);
+        CUDA_CHECK(cudaMemcpy(v.data() + o, w.kv, kv, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(v.data() + o + kv, w.sc, sc, cudaMemcpyDeviceToHost));
+      }
+      const size_t o = v.size();
+      v.resize(o + dspark::kMaxEnts * 4);
+      CUDA_CHECK(cudaMemcpy(v.data() + o, drafts[r]->batch_start(), dspark::kMaxEnts * 4, cudaMemcpyDeviceToHost));
+    }
+    return v;
+  }
+  void acc_clear() {  // windows zero, anchors 0x5a5a5a5a
+    for (int r = 0; r < kRanks; ++r) {
+      drafts[r]->use_slot(0);
+      for (int b = 0; b < kBlocks; ++b) {
+        const attn::Window w = drafts[r]->window(b);
+        CUDA_CHECK(cudaMemset(w.kv, 0, (size_t)kAccSlots * attn::kRing * 512));
+        CUDA_CHECK(cudaMemset(w.sc, 0, (size_t)kAccSlots * attn::kRing * 16));
+      }
+      CUDA_CHECK(cudaMemset(drafts[r]->batch_start(), 0x5a, dspark::kMaxEnts * 4));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+  void accept_all_test() {
+    constexpr int kStride = 3;  // entry k's count at [3 k], pos0 at [3 k + 1] (a SpecState-like stride)
+    constexpr int kRows = 2 * dspark::Draft::kAccAllRows;
+    for (int r = 0; r < kRanks; ++r) drafts[r]->enable_batch();
+    Dev<uint16_t> amh((size_t)kRows * kMainK);
+    {  // main_hidden rows: pseudo-random bf16, each row its own scale (2^-6 .. 2^6), some values 0
+      std::vector<uint16_t> h((size_t)kRows * kMainK);
+      uint64_t x = 0x9e3779b97f4a7c15ull;
+      for (int row = 0; row < kRows; ++row) {
+        const float scale = std::ldexp(1.f, (row * 5) % 13 - 6);
+        for (int c = 0; c < kMainK; ++c) {
+          x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+          const float u = (float)((x >> 40) & 0xffffff) / 16777216.f - 0.5f;
+          h[(size_t)row * kMainK + c] = (x & 0x3f) == 0 ? 0 : bf16_of(u * 4.f * scale);
+        }
+      }
+      amh.up(h.data(), h.size());
+    }
+    Dev<int> sst(dspark::kMaxEnts * kStride), row0(dspark::kMaxEnts), stab(dspark::kMaxEnts * kMaxAcc), on(dspark::kMaxEnts),
+        ent(dspark::kMaxEnts);
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32}) {
+      // K entries, n of them on: entries 1 and K - 2 off when there is room (they carry counts and positions that would write)
+      const int K = std::min(dspark::kMaxEnts, n + (n >= 2 ? 2 : 0));
+      std::vector<int> hs(dspark::kMaxEnts * kStride, 0), hr(dspark::kMaxEnts, 0), ht(dspark::kMaxEnts * kMaxAcc, 0),
+          ho(dspark::kMaxEnts, 0), he(dspark::kMaxEnts, 0);
+      int R = 0, q = 0;
+      for (int k = 0; k < K; ++k) {
+        const bool off = K > n && (k == 1 || k == K - 2);
+        const int cnt = k == 2 ? kMaxAcc : 1 + (5 * k + n) % kMaxAcc;
+        hs[kStride * k] = cnt, hs[kStride * k + 1] = 200 + (37 * k + 11 * n) % 300;  // rows past 255 wrap the ring
+        hs[kStride * k + 2] = -1;
+        hr[k] = R;
+        R += cnt + (k & 1);  // a row's gap after odd entries
+        for (int j = 0; j < kMaxAcc; ++j) ht[k * kMaxAcc + j] = (5 * k + 3) % kAccSlots;
+        ho[k] = !off;
+        if (!off) he[q++] = k;
+      }
+      if (q != n || R > kRows) die("A1: %d entries on of %d, %d rows", q, n, R);
+      sst.up(hs.data(), hs.size()), row0.up(hr.data(), hr.size()), stab.up(ht.data(), ht.size()), on.up(ho.data(), ho.size());
+      ent.up(he.data(), he.size());
+      // the accepts one an entry
+      acc_clear();
+      on_ranks([&](int r) {
+        for (int k = 0; k < K; ++k)
+          if (ho[k])
+            drafts[r]->accept(amh.p, sst.p + kStride * k, sst.p + kStride * k + 1, st[r], stab.p + k * kMaxAcc, row0.p + k,
+                              drafts[r]->batch_start() + k);
+      });
+      const std::vector<uint8_t> A = acc_state();
+      // accept_all
+      acc_clear();
+      on_ranks([&](int r) {
+        dspark::Draft::AcceptAll aa{ent.p, n, sst.p, sst.p + 1, kStride, row0.p, stab.p, on.p};
+        drafts[r]->accept_all(amh.p, aa, st[r]);
+      });
+      const std::vector<uint8_t> B = acc_state();
+      size_t differ = 0, written = 0;
+      for (size_t i = 0; i < A.size(); ++i) differ += A[i] != B[i], written += A[i] != 0 && A[i] != 0x5a;
+      std::printf("  A1 n=%d (%d entries, %d rows of main_hidden): %zu of %zu bytes differ, %zu bytes written by the accepts\n", n, K,
+                  R, differ, A.size(), written);
+      stat("A1 n=" + std::to_string(n) + ": windows and anchors equal the accepts one an entry", kExact)
+          .add(differ == 0 ? 1 : 0, 1);
+      stat("A1 n=" + std::to_string(n) + ": the accepts wrote (the check sees the windows)", kExact).add(written > 0 ? 1 : 0, 1);
+    }
+  }
 };
 
 }  // namespace
@@ -870,16 +1032,24 @@ int main(int argc, char** argv) {
     else if (k == "--wdir") t.a.wdir = v;
     else if (k == "--steps") t.a.steps = std::stoi(v);
     else if (k == "--couple") t.a.couple = std::stoi(v);
+    else if (k == "--accept-all") t.a.accept_all = std::stoi(v);
+    else if (k == "--synthetic") t.a.synthetic = std::stol(v);
     else die("unknown argument %s", k.c_str());
   }
-  t.load_ref();
-  t.load_weights();
-  t.seed();
-  t.run(true);
-  t.run(false);
-  if (t.a.couple) {
-    t.couple_drafts();
-    t.couple_batch();
+  if (t.a.accept_all) {  // A1 alone: the weights (or generated ones), no reference data
+    if (t.a.synthetic >= 0) t.synthetic_weights(t.a.synthetic);
+    else t.load_weights();
+    t.accept_all_test();
+  } else {
+    t.load_ref();
+    t.load_weights();
+    t.seed();
+    t.run(true);
+    t.run(false);
+    if (t.a.couple) {
+      t.couple_drafts();
+      t.couple_batch();
+    }
   }
   int bad = 0;
   std::printf("%-48s %20s %10s %10s %9s\n", "value", "equal / compared", "max |diff|", "max |ref|", "rel RMS");

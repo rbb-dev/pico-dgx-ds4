@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <ctime>
 
 #include "model/copy_dev.h"
@@ -98,6 +99,19 @@ int draft1_min() {
 }
 
 namespace {
+
+// DSGB10_ACCEPT_ALL=1: a batch step's accepts as one Draft::accept_all over the entries on, at the start of each body of the draft
+// passes' switch (body S - 1: S entries), in place of an accept an entry under its own if node; the drafts, windows and anchors are
+// the same bytes (dspark.h AcceptAll). Unset or any other value: an accept an entry (the graph of before). Read once.
+// With it, --bgraph-noif has no accepts an entry to run without if nodes (accept_all is inside the passes' bodies either way);
+// --bgraph-check is unchanged (its accepts an entry after the pass write the same bytes again).
+bool accept_all_on() {
+  static const bool on = [] {
+    const char* e = getenv("DSGB10_ACCEPT_ALL");
+    return e && std::strcmp(e, "1") == 0;
+  }();
+  return on;
+}
 
 constexpr int kSegs = dspark::kMaxGatherSegs;
 struct GatherArgs {
@@ -861,6 +875,9 @@ class RingComm final : public dspark::Comm {
   static constexpr uint32_t kBlock = ((uint32_t)dspark::kWideRows * kRowBytes + 255) / 256 * 256;
   static_assert(kBlock >= (uint32_t)dspark::kWideRows * kRowBytes, "the gather block holds the hc chunks of a pass of kWideRows rows");
   static_assert(kBlock >= (uint32_t)dspark::kWideRows * (320 + 128) * 2, "the gather block holds wq_a + wkv of a pass of kWideRows rows");
+  static_assert(kBlock >= (uint32_t)dspark::Draft::kAccGatherRows * 1280 * 2 &&
+                    kBlock >= (uint32_t)dspark::Draft::kAccKvGatherRows * dspark::kBlocks * 128 * 2,
+                "the gather block holds accept_all's gathers (DSGB10_ACCEPT_ALL)");
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -1407,8 +1424,11 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   const int nwide = wide > kDecodeRows ? ops::spec_body(wide) - kDecodeRows + 1 : 0;
   const int bodies = opt.bgraph_bodies > 0 ? std::min(kDecodeRows, opt.bgraph_bodies) : kDecodeRows + nwide;
   const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
+  const bool acc_all = accept_all_on();  // DSGB10_ACCEPT_ALL: no accept an entry; the passes' bodies accept their entries
+  if (acc_all && rank == 0 && sp.bgraphs.empty())
+    std::printf("batch steps: DSGB10_ACCEPT_ALL=1: one accept for the entries on (Draft::accept_all), not one an entry\n");
   IfHandles hif{}, hchk{};
-  hif.n = noif ? 0 : sp.bents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
+  hif.n = noif || acc_all ? 0 : sp.bents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
   for (int k = 0; k < hif.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hif.h[k], g, 0, 0));
   hchk.n = check ? sp.bents : 0;
   for (int k = 0; k < hchk.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hchk.h[k], g, 0, 0));
@@ -1455,7 +1475,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   // the entries' accepts, each under its if: entry k's final rows from its row0 into its slot's windows,
   // its anchor into the draft module's batch_start()[k] (what the pass reads)
   std::vector<cudaGraph_t> ifbody;
-  for (int k = 0; k < sp.bents; ++k) {
+  for (int k = 0; k < (acc_all ? 0 : sp.bents); ++k) {
     cudaGraph_t body = nullptr;
     cudaGraphNode_t node = nullptr;
     if (!noif) {
@@ -1501,6 +1521,15 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
       const int S = pb + 1;  // the entries this body runs: a body for every count, no padding (spec_batch.h)
       cudaGraph_t body = pp.conditional.phGraph_out[pb];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
+      if (acc_all) {  // the S entries on (bent) accept their final rows first: what their accepts an entry each wrote, byte for byte
+        dspark::Draft::AcceptAll aa{};
+        aa.ent = sp.bent, aa.n = S;
+        aa.count = &sp.ss[0].count, aa.pos0 = &sp.ss[0].pos0;
+        aa.stride = (int)(sizeof(ops::SpecState) / sizeof(int32_t));
+        aa.row0 = sp.row0, aa.slot = sp.stab, aa.on = in_d->sess_on;
+        sp.draft->use_factor(sf);
+        sp.draft->accept_all(sp.mh, aa, st);
+      }
       // wide64: DSGB10_DRAFT1=T: T or more entries draft in one pass (Draft::draft_batch_wide), not passes of 3
       const int per = draft1_min() > 0 && S >= draft1_min() ? S : dspark::kBatchEnts;
       for (int c0 = 0; c0 < S; c0 += per) {
