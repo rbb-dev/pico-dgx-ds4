@@ -1676,10 +1676,186 @@ static int bench_ws(bool down) {
   return fails ? 1 : 0;
 }
 
+// ---- downg (bench_downg): DSGB10_PF_DOWN_CS's bit test and kernel time. k_moe_down_g reading w2's scales raw (the
+// served kernel, switch off) against k_moe_down_g_cs reading them from their 1-bit code (switch on), both against
+// k_moe_down_p on the raw scales, the whole MoE's y bit for bit: uniform and skewed routes, each PF_M (default
+// "200 2000 4096 8192"), down rings 3 and 9 (PrefillTuning::dring), the down kernel chosen as served (down_m 4096:
+// by column groups from 4,096 rows) and by column groups at every size (dgrp 10, so the fused instances run too).
+// Inputs as bench_ws's (signed weights and activations, synth_scales: tiles with none to all of their groups raw).
+// Only w2 carries the code (c1, c3 null), so the up kernel is the same in every arm. Controls, each must DIFFER:
+// PF_RED=1 flips one bit of each compared y (the comparison sees one element); always, the switch-on arm with the
+// code's base shifted by one (proves the on arm ran k_moe_down_g_cs and read the code). Needs DSGB10_PF_DOWN_CS=1
+// (read once by the engine's library). Exit status 1 when on != off, off != k_moe_down_p, or a control fails.
+static int bench_downg() {
+  const char* sw = getenv("DSGB10_PF_DOWN_CS");
+  if (!sw || strcmp(sw, "1")) die("downg: run with DSGB10_PF_DOWN_CS=1 (the switch is read once by the engine's library)");
+  std::vector<int> Ms = env_ints("PF_M");
+  if (Ms.empty()) Ms = {200, 2000, 4096, 8192};
+  const int rounds = getenv("PF_ROUNDS") ? atoi(getenv("PF_ROUNDS")) : 11;
+  const bool red = getenv("PF_RED") && atoi(getenv("PF_RED"));
+  const int kD = 5120, kI = 576, E = 384, Mmax = *std::max_element(Ms.begin(), Ms.end());
+  const size_t w13 = (size_t)kI * kD / 2, s13 = (size_t)kI * kD / 32, w2b = (size_t)kD * kI / 2, s2b = (size_t)kD * kI / 32;
+  dsk::MoeWeights mw{};
+  mw.w1 = dev_fill(E * w13, 1), mw.w3 = dev_fill(E * w13, 3), mw.w2 = dev_fill(E * w2b, 5);
+  k_sign<<<512, 256>>>((uint8_t*)mw.w1, E * w13, 31, 0x88);
+  k_sign<<<512, 256>>>((uint8_t*)mw.w3, E * w13, 33, 0x88);
+  k_sign<<<512, 256>>>((uint8_t*)mw.w2, E * w2b, 35, 0x88);
+  {
+    uint8_t* z[3];
+    const size_t zn[3] = {(size_t)kI * kD, (size_t)kI * kD, (size_t)kD * kI};
+    for (int i = 0; i < 3; ++i) {
+      CUDA_CHECK(cudaMalloc(&z[i], zn[i]));
+      CUDA_CHECK(cudaMemset(z[i], 0, zn[i]));
+    }
+    mw.sh_w1 = z[0], mw.sh_w3 = z[1], mw.sh_w2 = z[2];
+  }
+  mw.sh_s1 = dev_fill((size_t)kI / 32 * (kD / 32), 8, 120, 2), mw.sh_s3 = dev_fill((size_t)kI / 32 * (kD / 32), 10, 120, 2);
+  mw.sh_s2 = dev_fill((size_t)kD / 32 * (kI / 32), 12, 120, 2);
+  std::vector<uint8_t> hsc[3] = {std::vector<uint8_t>(E * s13), std::vector<uint8_t>(E * s13), std::vector<uint8_t>(E * s2b)};
+  uint8_t* ds[3];
+  for (int i = 0; i < 3; ++i) {
+    synth_scales(hsc[i], E, 21 + i);
+    CUDA_CHECK(cudaMalloc(&ds[i], hsc[i].size()));
+    CUDA_CHECK(cudaMemcpy(ds[i], hsc[i].data(), hsc[i].size(), cudaMemcpyHostToDevice));
+  }
+  mw.s1 = ds[0], mw.s3 = ds[1], mw.s2 = ds[2];
+  dsk::MoeWeights mwc = mw, mwb = mw;  // w2's code (mwc); the same with the code's base shifted by one (mwb, the control)
+  {
+    const size_t nc2 = dsk::scale_code_words(E, kD, kI / 32);
+    uint32_t* dc;
+    CUDA_CHECK(cudaMalloc(&dc, nc2 * 4));
+    int b2;
+    const double f2 = dsk::scale_code(mw.s2, E, kD, kI / 32, dc, &b2, 0);
+    mwc.c2 = {dc, (uint32_t)b2 * 0x01010101u};
+    mwb.c2 = {dc, (uint32_t)(b2 + 1) * 0x01010101u};
+    std::vector<uint32_t> hc(nc2);
+    std::vector<int> raw;
+    CUDA_CHECK(cudaMemcpy(hc.data(), dc, nc2 * 4, cudaMemcpyDeviceToHost));
+    const size_t bad = check_code(hsc[2], hc, E, kD, kI / 32, b2, raw);
+    size_t nraw = 0;
+    for (int v : raw) nraw += v;
+    printf("downg: w2's scales coded %.2f %% (%zu groups raw); the code decodes %s\n", 100 * f2, nraw, bad ? "WRONG" : "exact");
+    if (bad) return 1;
+  }
+  uint8_t* xq = dev_fill((size_t)Mmax * kD, 13);
+  k_sign<<<512, 256>>>(xq, (size_t)Mmax * kD, 37, 0x80);
+  uint8_t* xs = dev_fill((size_t)Mmax * kD / 32, 14, 119, 4);
+  int *idx_u, *idx_s;
+  float *wts, *yf;
+  CUDA_CHECK(cudaMalloc(&idx_u, (size_t)Mmax * 24));
+  CUDA_CHECK(cudaMalloc(&idx_s, (size_t)Mmax * 24));
+  CUDA_CHECK(cudaMalloc(&wts, (size_t)Mmax * 24));
+  CUDA_CHECK(cudaMalloc(&yf, (size_t)Mmax * kD * 4));
+  {
+    auto hu = make_routing(Mmax, E, false, 1), hsk = make_routing(Mmax, E, true, 2);
+    std::vector<float> hw((size_t)Mmax * 6);
+    for (size_t i = 0; i < hw.size(); ++i) hw[i] = 0.05f + 0.0007f * (float)(((uint32_t)i * 2654435761u >> 7) % 1031);
+    CUDA_CHECK(cudaMemcpy(idx_u, hu.data(), hu.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(idx_s, hsk.data(), hsk.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(wts, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+  }
+  void* ws;
+  CUDA_CHECK(cudaMalloc(&ws, dsk::moe_prefill_workspace_bytes(Mmax, E)));
+  cudaStream_t st;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  struct Sel {
+    const char* name;
+    int dgrp, down_m;
+  };
+  const Sel sels[2] = {{"served (down 4096)", -1, 4096}, {"dgrp 10", 10, 0}};
+  int fails = 0;
+  auto run = [&](const dsk::PrefillTuning& t, const dsk::MoeWeights& w, int M, const int* idx, std::vector<float>& out) {
+    dsk::prefill_tuning(t);
+    CUDA_CHECK(cudaMemsetAsync(yf, 0xFF, (size_t)M * kD * 4, st));
+    dsk::moe_prefill(xq, xs, M, idx, wts, E, w, ws, yf, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    out.resize((size_t)M * kD);
+    CUDA_CHECK(cudaMemcpy(out.data(), yf, out.size() * 4, cudaMemcpyDeviceToHost));
+  };
+  auto differ = [&](const std::vector<float>& a, std::vector<float> b, int salt) {
+    if (red) {
+      uint32_t bits;
+      memcpy(&bits, &b[b.size() / 2 + (size_t)salt * 7], 4);
+      bits ^= 1u;
+      memcpy(&b[b.size() / 2 + (size_t)salt * 7], &bits, 4);
+    }
+    size_t d = 0;
+    for (size_t i = 0; i < a.size(); ++i) d += memcmp(&a[i], &b[i], 4) != 0;
+    return d;
+  };
+  for (const int M : Ms) {
+    printf("\nM=%d (%s combine at this size): the whole MoE's y, bit for bit\n", M, dsk::moe_prefill_fuses(M) ? "fused" : "separate");
+    for (int sk = 0; sk < 2; ++sk) {
+      const int* idx = sk ? idx_s : idx_u;
+      std::vector<float> ref, off, on, ctl;
+      bool first = true;
+      for (const Sel& sel : sels) {
+        // the reference: k_moe_down_p on the raw scales, with the selection's tile order (down_m's rule)
+        dsk::PrefillTuning tr;
+        tr.down_m = sel.down_m, tr.dgrp = 0, tr.dwk = 0;
+        run(tr, mw, M, idx, ref);
+        if (first) {  // the test sees the kernels only if y varies and is finite
+          size_t bad = 0;
+          std::vector<float> s;
+          for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(ref[i])) ++bad;
+            if (i % 997 == 0) s.push_back(ref[i]);
+          }
+          std::sort(s.begin(), s.end());
+          const size_t distinct = std::unique(s.begin(), s.end()) - s.begin();
+          printf("  %-8s [y: %zu not finite, %zu distinct of %zu sampled]%s\n", sk ? "skewed" : "uniform", bad, distinct, s.size(),
+                 bad || distinct * 2 < s.size() ? " BLIND" : "");
+          if (bad || distinct * 2 < s.size()) ++fails;
+          first = false;
+        }
+        for (int dr : {3, 9}) {
+          dsk::PrefillTuning t;
+          t.dgrp = sel.dgrp, t.down_m = sel.down_m, t.dring = dr;
+          run(t, mw, M, idx, off);   // switch off: k_moe_down_g (raw), or k_moe_down_p where the selection gives it
+          run(t, mwc, M, idx, on);   // switch on: k_moe_down_g_cs where k_moe_down_g runs
+          run(t, mwb, M, idx, ctl);  // control: the code's base shifted
+          const bool g = sel.dgrp > 0 || (sel.down_m > 0 && M >= sel.down_m && !dsk::moe_prefill_fuses(M));
+          const size_t d_off = differ(ref, off, 1), d_on = differ(ref, on, 2), d_oo = differ(off, on, 3), d_ctl = differ(on, ctl, 0);
+          printf("    %-20s ring %d (%s): off vs down_p %s, on vs down_p %s, on vs off %s; control %s", sel.name, dr,
+                 g ? "k_moe_down_g" : "k_moe_down_p", d_off ? "DIFFERS" : "same", d_on ? "DIFFERS" : "same",
+                 d_oo ? "DIFFERS" : "same", d_ctl ? "differs (good)" : "SAME (BLIND)");
+          if (d_oo) printf(" [%zu of %zu]", d_oo, on.size());
+          printf("\n");
+          fails += d_off != 0 || d_on != 0 || d_oo != 0 || d_ctl == 0;
+        }
+      }
+    }
+    // the down kernel alone, switch off against on (served selection, ring 3), interleaved
+    if (M >= 4096 && !dsk::moe_prefill_fuses(M)) {
+      dsk::PrefillTuning t;
+      t.down_m = 4096;
+      dsk::prefill_tuning(t);
+      dsk::MoePCfg b1;
+      b1.phases = 5;  // bucketing and the up kernel's h rows once: the down kernels below read them
+      dsk::moe_prefill(xq, xs, M, idx_u, wts, E, mw, ws, yf, st, b1);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      std::vector<std::function<void(cudaStream_t)>> fns;
+      for (int v = 0; v < 2; ++v)
+        fns.push_back([&, M, v](cudaStream_t s) {
+          dsk::MoePCfg c8;
+          c8.phases = 8;
+          dsk::moe_prefill(xq, xs, M, idx_u, wts, E, v ? mwc : mw, ws, yf, s, c8);
+        });
+      const auto ts = time_interleaved(fns, rounds);
+      const double a0 = ts[0][ts[0].size() / 2], a1 = ts[1][ts[1].size() / 2];
+      printf("  down kernel alone (uniform, ring 3), median of %d interleaved rounds: off %.1f us (min %.1f), on %.1f us (min %.1f): %+.2f %%\n",
+             rounds, a0, ts[0][0], a1, ts[1][0], 100 * (a1 / a0 - 1));
+    }
+  }
+  printf("\ndowng: %s\n", fails ? "FAILED (see DIFFERS / BLIND above)" : "switch on and off give the same bits as k_moe_down_p everywhere; every control differs");
+  return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   std::string filter = argc > 1 ? argv[1] : "";
   if (filter == "upws") return bench_ws(false);  // PF_UPK="1 2 3", PF_M, PF_ROUNDS
   if (filter == "downws") return bench_ws(true);  // PF_DWK="1 2 3", PF_M, PF_ROUNDS
+  if (filter == "downg") return bench_downg();  // DSGB10_PF_DOWN_CS=1 required; PF_M, PF_ROUNDS, PF_RED
   bool sweep = getenv("SWEEP") != nullptr;
   const Shape fp8_shapes[] = {
       {"wq_a", 320, 5120}, {"wkv", 128, 5120},   {"wq_b", 8192, 1280}, {"wo_b", 5120, 2048},

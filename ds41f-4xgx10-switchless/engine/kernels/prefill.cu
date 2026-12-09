@@ -1768,6 +1768,170 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
   }
 }
 
+// k_moe_down_g with w2's scales from their 1-bit code (a.w.c2), as k_moe_down_p<.., true> reads them: a step's
+// scale word is its code word, rebuilt as ((word >> g) & 0x01010101) + base4, or, flagged raw, the raw word. The
+// rebuilt word is the raw word byte for byte (k_scale_code, moe.cu, codes a step only when all its 32 scales are b or
+// b + 1), so every MMA takes the same operands in the same order as k_moe_down_g's. A separate kernel, launched only
+// with DSGB10_PF_DOWN_CS=1 and weights that carry the code (launch_down_g); k_moe_down_g itself is unchanged.
+template <int D, bool FUSED, bool H>
+__global__ void __launch_bounds__(128) k_moe_down_g_cs(MoePArgs a) {
+  constexpr int LDA = kInterP, LDO = 128 + 8, NS = kP2P;  // 9 steps of 64 k per column block
+  static_assert(NS % D == 0, "the ring holds whole steps of a column block");
+  extern __shared__ __align__(16) uint8_t dsm[];
+  uint8_t* sA = dsm;                                                                          // [64][576] h
+  uint8_t* sS = dsm + kTileRows * LDA;                                                        // [64][18]
+  __nv_bfloat16* sO = reinterpret_cast<__nv_bfloat16*>(dsm + kTileRows * LDA + kTileRows * kKB2P);  // [32][LDO]
+  __shared__ int sgrp[kTileRows], nsgrp;  // FUSED: the row groups a block completed
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int tile = FUSED ? blockIdx.x : blockIdx.y;
+  const int4 te = a.tiles[tile];
+  if (tile >= *a.ntiles) return;
+  const int cb1 = a.cb0 + (FUSED ? blockIdx.y : blockIdx.x) * a.gcb, nb = min(a.gcb, a.cb0 + a.ncb - cb1);
+  const int e = te.x, base = te.y, rows = te.z;
+  const int mt = (rows + 15) / 16;
+  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= kTileRows), pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint64_t pol_o = l2_policy(FUSED ? (a.l2 & 4 ? 2 : 0) : (a.l2 & 2 ? 1 : 0));
+  const uint32_t sA0 = smem_addr(sA);
+  for (int i = tid; i < kTileRows * (LDA / 16); i += 128) {
+    const int r = i / (LDA / 16), c16 = i % (LDA / 16);
+    cp_async16<H>(sA0 + r * LDA + 32 * ((c16 >> 1) ^ ((r >> 1) & 1)) + 16 * (c16 & 1),
+                  a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_h);
+  }
+  cp_async_commit();
+  for (int i = tid; i < kTileRows * kKB2P; i += 128) {
+    const int r = i / kKB2P;
+    sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + i % kKB2P] : 127;
+  }
+  // FUSED: this thread's row (tid < rows), its 64-row group and the picks that complete the group
+  const int ngroups = (a.M + kGroupRows - 1) / kGroupRows;
+  int grp = 0, target = 0;
+  if (FUSED && tid < rows) {
+    grp = a.perm_tok[base + tid] / kGroupRows;
+    target = kTopK * (min(a.M, (grp + 1) * kGroupRows) - grp * kGroupRows);
+  }
+  // this warp's first n16 group of the CTA's first column block; group i of block b is 8 b + i past it
+  const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16;
+  const uint8_t* s0 = a.w.s2 + (size_t)e * kS2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 8 + g) * 4;
+  // the code blocks of the same groups (k_moe_down_p's cp: tile ng * 8 + 2 * warp + i), and the raw flags (bit p: step p)
+  // of the column block being computed (fc) and of the next (fn): a load runs at most D <= kP2P steps ahead, so it
+  // reaches the next block, never the one after
+  const uint32_t* c0 = a.w.c2.code + ((size_t)e * kT2P + cb1 * 8 + 2 * warp) * kB2P;
+  uint32_t fc[2], fn[2] = {0u, 0u};
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    fc[i] = __ldg(c0 + (size_t)i * kB2P + kP2P);
+    if (nb > 1) fn[i] = __ldg(c0 + (size_t)(8 + i) * kB2P + kP2P);
+  }
+  uint4 w[D][2];
+  uint32_t s[D][2];  // a step's scale word: raw (flagged) or its code word
+  auto load = [&](int j, int b, int p, bool next) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const size_t st = (size_t)(8 * b + i) * kP2P + p;
+      w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+      s[j][i] = ldg32_sel<H>(next ? fn[i] : fc[i], 1u << p, s0 + st * 32, c0 + (size_t)(8 * b + i) * kB2P + p, pol_w);
+    }
+  };
+#pragma unroll
+  for (int j = 0; j < D; ++j) load(j, 0, j, false);
+  cp_async_wait<0>();
+  __syncthreads();
+  float acc[4][4][4];  // [m16 tile][group 0 lo, hi, group 1 lo, hi][c]
+  for (int b = 0; b < nb; ++b) {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
+#pragma unroll
+    for (int p = 0; p < NS; ++p) {
+      constexpr int kD = D;
+      const int j = p % kD;
+      uint32_t sw[2];  // the scale words (rebuilt from the code unless flagged raw), as k_moe_down_p's CS build
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        sw[i] = s[j][i];
+        if (!(fc[i] >> p & 1u)) sw[i] = ((sw[i] >> g) & 0x01010101u) + a.w.c2.base4;
+      }
+#pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        const int unit = 2 * p + blk;
+        // acc[mi][j] receives one MMA per (step, blk) in the loop's order. The weight operands of the four
+        // (group, h) pairs are expanded once; then each m16 tile loads its activation quad once and issues its
+        // four MMAs. `mt` is uniform per CTA.
+        uint32_t b0[4], b1[4], sfb[4];  // [2 * i + h]
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const uint32_t word = (&w[j][i].x)[2 * h + blk];
+            e2m1x8_split(word, b0[2 * i + h], b1[2 * i + h]);  // the word expanded at once (common.cuh)
+            sfb[2 * i + h] = (sw[i] >> (8 * (2 * h + blk))) & 0xFFu;
+          }
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          if (mi >= mt) break;
+          const int r = mi * 16 + g;
+          const int off = 32 * (unit ^ ((r >> 1) & 1)) + 8 * t;  // rows r and r + 8 share the swizzle
+          const uint8_t* pa = sA + r * LDA + off;
+          const uint32_t a0 = *reinterpret_cast<const uint32_t*>(pa);
+          const uint32_t a1 = *reinterpret_cast<const uint32_t*>(pa + 8 * LDA);
+          const uint32_t a2 = *reinterpret_cast<const uint32_t*>(pa + 4);
+          const uint32_t a3 = *reinterpret_cast<const uint32_t*>(pa + 8 * LDA + 4);
+          const uint32_t sfa = sS[(mi * 16 + g + 8 * (lane & 1)) * kKB2P + unit];
+#pragma unroll
+          for (int n = 0; n < 4; ++n) mma_e4m3_e2m1(acc[mi][n], a0, a1, a2, a3, b0[n], b1[n], sfa, sfb[n]);
+        }
+      }
+      // the slot's next step: D past this one, in this block or the next
+      if (b + (p + D) / NS < nb) load(j, b + (p + D) / NS, (p + D) % NS, (p + D) / NS != 0);
+    }
+    // the next block's flags become the current; the one after it is fetched (first read by a load of the next block)
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      fc[i] = fn[i];
+      if (b + 2 < nb) fn[i] = __ldg(c0 + (size_t)(8 * (b + 2) + i) * kB2P + kP2P);
+    }
+    const int ng = cb1 + b;
+    // bf16 outputs through shared memory, 32 rows at a time, then 16-byte stores of whole 256-byte
+    // row pieces
+#pragma unroll
+    for (int hf = 0; hf < 2; ++hf) {
+      if (32 * hf >= rows) break;
+      __syncthreads();  // sO is free, and the previous block's combines have read nsgrp
+#pragma unroll
+      for (int mi = 2 * hf; mi < 2 * hf + 2; ++mi)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int r = mi * 16 - 32 * hf + g, c = 32 * warp + 8 * j + 2 * t;
+          *reinterpret_cast<uint32_t*>(&sO[r * LDO + c]) = pack_bf16x2(acc[mi][j][0], acc[mi][j][1]);
+          *reinterpret_cast<uint32_t*>(&sO[(r + 8) * LDO + c]) = pack_bf16x2(acc[mi][j][2], acc[mi][j][3]);
+        }
+      __syncthreads();
+      const int n = min(32, rows - 32 * hf);
+      for (int i = tid; i < n * 16; i += 128) {
+        const int r = i >> 4, c8 = i & 15;
+        stg128<H>(a.dout + (size_t)(base + 32 * hf + r) * kDimP + ng * 128 + 8 * c8,
+                  *reinterpret_cast<const uint4*>(&sO[r * LDO + 8 * c8]), pol_o);
+      }
+    }
+    if constexpr (FUSED) {
+      if (tid == 0) nsgrp = 0;
+      __syncthreads();  // every thread's stores precede the releases below
+      if (tid < rows) {
+        __threadfence();
+        if (atomicAdd(&a.done[ng * ngroups + grp], 1) == target - 1) {
+          __threadfence();
+          sgrp[atomicAdd(&nsgrp, 1)] = grp;
+        }
+      }
+      __syncthreads();
+      for (int i = 0; i < nsgrp; ++i) combine_group<H>(a, ng, sgrp[i]);
+    }
+  }
+}
+
 template <bool H>
 __global__ void __launch_bounds__(128) k_moe_combine(MoePArgs a) {
   pdl_launch_dependents();
@@ -1933,17 +2097,33 @@ int down_ws_rows() {
   return rows;
 }
 
-// k_moe_down_g by column groups of G blocks, with g_tune.dring (3 or 9) weight steps in flight
-void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, cudaStream_t st) {
+// DSGB10_PF_DOWN_CS=1: k_moe_down_g reads w2's scales from their 1-bit code when the weights carry it (k_moe_down_g_cs:
+// the same bits, fewer scale bytes); unset or anything else, the raw scales (k_moe_down_g). Read once.
+bool pf_down_cs() {
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_PF_DOWN_CS");
+    const bool v = e && e[0] == '1' && e[1] == 0;
+    if (v) std::fprintf(stderr, "pf: k_moe_down_g reads w2's scales from their code (DSGB10_PF_DOWN_CS=1)\n");
+    return v;
+  }();
+  return on;
+}
+
+// k_moe_down_g by column groups of G blocks, with g_tune.dring (3 or 9) weight steps in flight; cs: k_moe_down_g_cs
+void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, cudaStream_t st, bool cs = false) {
   using K = void (*)(MoePArgs);
   static const K ks[2][2][2] = {{{k_moe_down_g<3, false, false>, k_moe_down_g<3, false, true>},
                                  {k_moe_down_g<3, true, false>, k_moe_down_g<3, true, true>}},
                                 {{k_moe_down_g<9, false, false>, k_moe_down_g<9, false, true>},
                                  {k_moe_down_g<9, true, false>, k_moe_down_g<9, true, true>}}};
+  static const K kc[2][2][2] = {{{k_moe_down_g_cs<3, false, false>, k_moe_down_g_cs<3, false, true>},
+                                 {k_moe_down_g_cs<3, true, false>, k_moe_down_g_cs<3, true, true>}},
+                                {{k_moe_down_g_cs<9, false, false>, k_moe_down_g_cs<9, false, true>},
+                                 {k_moe_down_g_cs<9, true, false>, k_moe_down_g_cs<9, true, true>}}};
   a.gcb = G;
   const int ncg = (a.ncb + G - 1) / G;
-  launch_pdl(ks[g_tune.dring == 9][fused][h], fused ? dim3(maxt, ncg) : dim3(ncg, maxt), dim3(128), kDownGSmem, st,
-             true, a);
+  launch_pdl((cs ? kc : ks)[g_tune.dring == 9][fused][h], fused ? dim3(maxt, ncg) : dim3(ncg, maxt), dim3(128), kDownGSmem,
+             st, true, a);
 }
 
 // k_moe_up_ws's shapes (PrefillTuning::upk 1..): consumer warps C, 64-k steps a stage KU, stages S.
@@ -2285,7 +2465,8 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
       launch_pdl(k_moe_sortpos, dim3((M + 255) / 256), dim3(256), 0, st, true, idx, (const int*)b.pos_of, M, b.pos_srt);
   }
   const bool h = l2 != 0;
-  // the routed scales from their code when the weights carry it (k_moe_down_g, a tuning, reads them raw)
+  // the routed scales from their code when the weights carry it (k_moe_down_g, a tuning, reads them raw unless
+  // DSGB10_PF_DOWN_CS=1)
   const bool cs13 = w.c1.code && w.c3.code, cs2 = w.c2.code != nullptr;
   const int upk = g_tune.upk >= 0 ? g_tune.upk : kUpKernel;
   if ((cfg.phases & 4) && upk > 0) {
@@ -2300,7 +2481,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
     const int G = g_tune.dgrp >= 0 ? g_tune.dgrp : fused ? kDownGroupF : g_tune.down_m > 0 && M >= g_tune.down_m ? 10 : kDownGroup;
     const int dwk = g_tune.dwk >= 0 ? g_tune.dwk : M >= down_ws_rows() ? kDownKernel : 0;
     if (G > 0)
-      launch_down_g(a, G, maxt, fused, h, st);
+      launch_down_g(a, G, maxt, fused, h, st, cs2 && pf_down_cs());
     else if (!fused && dwk > 0)
       launch_down_ws(a, dwk, maxt, h, cs2, st);
     else if (fused)
