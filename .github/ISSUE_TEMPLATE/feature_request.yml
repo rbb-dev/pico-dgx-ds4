@@ -1,0 +1,21 @@
+name: Feature request
+description: Something the engine or the front-end should do. For open-ended ideas, start a discussion first.
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The problem or use, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: How it could work, and whether it would change any reply's tokens (this repository keeps replies exact).
+  - type: textarea
+    id: elsewhere
+    attributes:
+      label: Done elsewhere?
+      description: Pico's pico-dgx-ds4, dsgx10, vLLM, SGLang or another engine that already has it (links help).

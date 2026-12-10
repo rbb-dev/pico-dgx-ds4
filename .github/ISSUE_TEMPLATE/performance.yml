@@ -1,0 +1,45 @@
+name: Performance report
+description: Slower than the README's numbers, a regression between two commits, or a stall.
+labels: ["performance", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A speed report needs a comparison: two commits, two settings, or your run against a README row measured the same way.
+        Numbers from different bench tools are not comparable.
+  - type: input
+    id: commits
+    attributes:
+      label: Commit(s)
+      description: The commit measured, and the one it is compared with.
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: What was measured
+      description: |
+        The tool and its exact command (e.g. `tools/bench/bench.py` with `BENCH_SEED`), the numbers of each run, and how many runs.
+        Say whether each run started from a clean boot and whether the first run was a warm-up.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Compared with
+      description: The README row, or the other commit's or setting's numbers, measured the same way.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Hardware, clocks and settings
+      description: Systems, switch, GPU clock (locked or not), driver, and the settings that differ from the served ones.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Engine lines
+      description: "Relevant `serve:` lines from `journalctl --user -u pico-engine` (they carry each request's prefill and decode rates)."
+      render: text

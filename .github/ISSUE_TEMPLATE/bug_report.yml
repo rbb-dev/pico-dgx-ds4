@@ -1,0 +1,68 @@
+name: Bug report
+description: Something does not work as the README or docs describe.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please check that it is not a setup question (Discussions, Q&A) and that it is not already reported.
+        Never paste an API key, a token or a private address.
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: "`git rev-parse --short HEAD` of the tree the engine was built from (and the binary's `md5sum` if you have it)."
+      placeholder: 5fabe7d
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Engine (decode, prefill, kernels, memory store)
+        - Front-end (dsfront, /v1/chat/completions, /v1/messages, /v1/responses)
+        - Images or clips (media worker, vision)
+        - Long context (past 1M, the 2M and 4M windows)
+        - SSD tier, split cache or crash checkpoints
+        - Dashboard, fans or GPU clock
+        - Setup (deploy/setup.sh, network, rails)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The request (or a smaller one that shows the same thing), the settings it needs, and how often it happens.
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and software
+      description: Systems (GB10 model, memory), switch, DGX OS or Ubuntu version, kernel, NVIDIA driver, CUDA.
+      placeholder: 4x Dell Pro Max GB10, CRS812, DGX OS 7.6, kernel 7.0, driver 580.178.04, CUDA 13.0
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: "The engine's and the front-end's arguments (pico.env's ENGINE_ARGS and FRONT_ARGS, keys removed), or `served` if unchanged."
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Around the time it happened: `journalctl --user -u pico-engine` (rank 0), `journalctl --user -u pico-front`,
+        and `~/dsgb10/logs/rank.<r>.log` on a worker if a rank stopped. Remove keys and private addresses.
+      render: text
