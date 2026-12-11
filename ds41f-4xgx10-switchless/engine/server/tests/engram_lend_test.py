@@ -43,7 +43,7 @@ instrument independent of the engine's own counters.
   timing   decode and prefill at each size for the timing arm: --sizes 4096,2032,6912; one decode arm (1 and 3 streams) and one
            128K prefill per size, rates printed; compare with the S1 build's record of the same arm (the 4-5 % floor)
              engram_lend_test.py timing --socket S --tokens T.npy --sizes 4096,2032,6912
-  move     (D417, mgllm/ds41/design/d417-relocate/DESIGN.md section 6.2, starts 1 and 2: P0 and G1 and, with --null, G1-null.)
+  move     (on the relocation fault build: P0 and G1; with --null, G1-null on the null control.)
            A change lands while sessions decode and the numbers it needs are in use: the pool moves them. PROVES, with --save REF.json,
            the reference: sessions A1..A8 (4,096-token prompts, 1,500 tokens, raw log-probability bits), B1 (an 8,192-token prompt, 64
            tokens) stored, one-token sessions until B1 has left its line, B1's next turn (its history + 256 tokens, 64 new: ids, bits,
@@ -496,7 +496,7 @@ def cmd_timing(a):
     return 0
 
 
-# ---- D417: a change lands while the numbers it needs are in use (the pool moves them) --------------------------------------------------
+# ---- relocation: a change lands while the numbers it needs are in use (the pool moves them) --------------------------------------------------
 
 def _need_logs(a):
     from move_lib import line_count

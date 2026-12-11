@@ -195,7 +195,7 @@ def settle(e, seconds=60):
 
 
 def run_flush(a):
-    """ARM flush: the disk victim that keeps its pieces (`disk-victim-any`, STORE-DESIGN 5.13 item 11), on today's engine.
+    """ARM flush: the disk victim that keeps its pieces (`disk-victim-any`), on today's engine.
     A pool that KEEPS every conversation (nothing is evicted from it) and the smallest disk tier. Each conversation is made and left
     idle; the imager writes its pieces and bookmarks to the file in the background, each Spark its own quarter (server/main.cpp
     mo.imager: on whenever --disk-gib > 0; --ssd-flush-s does nothing under it: serve.cpp sends kStFlush only without the imager).

@@ -1084,7 +1084,7 @@ def ext_run(e, T, k, hist, tail, new, n_top=1, session=None):
 
 
 def cmd_ext(a, e, T, log):
-    """Row ext (D424: a standstill parks one request on the SSD and continues it; nothing is ended). Start `--slots 4 --big-slots 0 --pool-tokens 2883584 --disk-gib 256
+    """Row ext (a standstill parks one request on the SSD and continues it; nothing is ended). Start `--slots 4 --big-slots 0 --pool-tokens 2883584 --disk-gib 256
     --kv-split off --grow-ahead 256 --max-ctx 1048576` (880 numbers, of which the Engram cache takes 1 group and the vision work area 2 at the
     start, leaving the row's 688 for conversations; the pool is never smaller than one whole conversation of --max-ctx) with
     DSGB10_LOG_DETAIL=1 (the premise reads `serve: req N pool:`, a detail-log line). ON THE ENGINE'S SOCKET, dsfront stopped: the row needs the exact token ids and the log-probability bits of every

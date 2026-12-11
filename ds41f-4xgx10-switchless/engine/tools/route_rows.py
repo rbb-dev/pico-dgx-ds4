@@ -4,8 +4,7 @@
 MR is the build's model::kMaxRows, 64, 96 or 128 (DSK_WIDE_ROWS), so the record's size is 8 + 488 MR bytes: 31,240 for a 64 build,
 46,856 for a 96 build, 62,472 for a 128 build. The file holds no header, so MR is told by the file's size: the one of the three whose
 record size divides it and whose first record has 0 < R <= MR. A file two sizes divide is refused: pass --rows.
-Readers that took 64 rows as fixed
-(mgllm/pico/routes_read.py, routes_rows.py, routes_check.py) import `read_records` from here.
+Readers that took 64 rows as fixed import `read_records` from here.
 
   usage: route_rows.py FILE [--rows 64|96|128]  prints the row capacity, the records and the steps by row count
          route_rows.py --selftest

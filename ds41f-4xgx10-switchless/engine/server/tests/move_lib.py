@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""What the D417 GPU rows share (engram_lend_test.py `move`, `window`, `landing`; image_store_test.py `move`; prefill_loan_test.py `top`):
+"""What the relocation GPU rows share (engram_lend_test.py `move`, `window`, `landing`; image_store_test.py `move`; prefill_loan_test.py `top`):
 a STATS read by field name, the CONFIG frame (the Engram size and the fault build's loan gate), the rank logs' lines of a take that moved
 numbers ("store: <tenant>: N numbers moved below the cut (L on lines, S stored, B of bookmarks, R image rows; G targets were ghosts), E pieces
 evicted for room; room X ms, wait Q ms, copy Y ms, check C ms, rows W ms, cut Z ms") and of the move check ("rank R: move check: N numbers, D
 differ"), and a reply's bits (ids and raw log-probabilities) for the equality checks. Nothing here runs the engine: it is imported by the modes.
 
-Every mode that uses it needs the engine started by the caller (rank 0's socket, dsfront stopped) in the build and with the settings the
-design's section 6.2 names for that start (mgllm/ds41/design/d417-relocate/DESIGN.md).
+Every mode that uses it needs the engine started by the caller (rank 0's socket, dsfront stopped) in the build and with the settings each
+mode's usage names.
 """
 import re
 import struct

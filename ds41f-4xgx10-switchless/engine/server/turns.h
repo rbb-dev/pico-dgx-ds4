@@ -244,8 +244,8 @@ inline size_t run_cap(size_t slots, int compiled_entries, int control_limit) {
 }
 
 // The measured cost of a full step by the sessions in it, for one row limit: tokens a ms (the step's tokens over its GPU ms) at a few
-// session counts, a line between them and the ends held. ESTIMATED from the sessions' union and the rows-to-tokens curve (WIDE-DESIGN
-// 14.7) except the 16 sessions at 64 rows, which is measured (60.9 tokens in 143.2 ms) and the 12 sessions' 0.419 (the most measured for 12
+// session counts, a line between them and the ends held. ESTIMATED from the sessions' union and the rows-to-tokens curve,
+// except the 16 sessions at 64 rows, which is measured (60.9 tokens in 143.2 ms) and the 12 sessions' 0.419 (the most measured for 12
 // sessions, their full 64-row steps); the engine's batch lines at 24 and 32 users replace the other points. At 32 decoders the two sides
 // are 3 % apart on an estimate against a margin of 3 %: the arms DSGB10_STEP_GROUPS=1 and =2 decide that point. `first` is the fewest sessions the table speaks for: below it no choice is made.
 struct StepPoint {

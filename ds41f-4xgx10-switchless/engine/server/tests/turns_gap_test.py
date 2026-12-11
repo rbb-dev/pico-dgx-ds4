@@ -15,7 +15,7 @@ when written: it needs the four Sparks, the engine stopped for the front-end (ds
      before this change: `--write-control FILE`) it must equal that control within one step (--step-ms, default 200).
   3. burst beside decoders: 8 decoders, then a burst of 32 prompts: the decoders' longest gap within the bound.
 
-Row S, the steady-state gap (WIDE-DESIGN 14.10): only gaps whose earlier token is at or after T count, T being the first token any request
+Row S, the steady-state gap: only gaps whose earlier token is at or after T count, T being the first token any request
 receives after the last prompt of the part has given its first token (the first step of the full run). Every part prints the longest gap
 before T (rows 4a and B1/B2: at most the bound; the first burst step between the bound less one step and the bound) and after T (row S).
   part 1: after T at most --max-gap-ms (default 400); the full run starts within one prompt read plus one step of the last first token (B3);

@@ -2736,7 +2736,7 @@ static void test_rg() {
       return c;
     };
     const dsk::MoeWeights poolc = with_code(pool, "moe pool"), poolc98 = with_code(pool98, "moe pool98");
-    // pool39: pool98 with w2's raw scale groups as the model's layer 39 has them (records/measure-all/04-ktests/f3-scales.txt, rank 0:
+    // pool39: pool98 with w2's raw scale groups as the model's layer 39 has them (read from the checkpoint, rank 0:
     // 86.93 % of its w2 groups coded, 43.07 % of its units (a tile's 9 groups) with a raw group, 8.71 % with more than four; layers 2-34:
     // 8.4-12.6 % and 0.00-0.57 %). A unit is heavy with p 0.087 (each group raw with p 0.75) or light (p 0.051): about 43 % / 8 %.
     // A raw group is a code group with one byte off the pair, as synth makes it. Its own generator: pool and pool98 keep their bytes.

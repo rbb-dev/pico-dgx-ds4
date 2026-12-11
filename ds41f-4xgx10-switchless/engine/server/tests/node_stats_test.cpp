@@ -48,7 +48,7 @@ std::string device(const std::string& root, const char* name, const char* pci, i
 int main() {
   char tmpl[] = "/tmp/node_stats_test.XXXXXX";
   const std::string root = mkdtemp(tmpl);
-  {  // node1's rail A on 12-05: the function trained x1 of x4 at full speed
+  {  // a rail seen in service: the function trained x1 of x4 at full speed
     const std::string j = node_stats::rail_json(device(root, "mlx5_0", "0000:01:00.0", 1, 4, "32.0 GT/s PCIe\n", "32.0 GT/s PCIe\n"));
     std::printf("     %s\n", j.c_str());
     check(j.front() == '{' && j.back() == '}', "one JSON object");

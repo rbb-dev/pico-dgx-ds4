@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""G2's premise for D417 (design 6.2, start 3): fill the engine's pool with stored conversations until fewer than --free-under numbers
+"""G2's premise for the relocation tests: fill the engine's pool with stored conversations until fewer than --free-under numbers
 are free, so the Engram grow that follows must evict and move. Each conversation is a slice of the token file (a different start for
 each, so no two share a prefix), --len tokens, one new token, kept (F_KEEP). Prints the STATS pool_free after each and the end state.
 Exit 0: the pool is under --free-under; 2: --max conversations sent and it is not (the premise does not hold: G2 is void).

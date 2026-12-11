@@ -1,6 +1,6 @@
 #!/bin/bash
-# The sessions build's GPU tests (WIDE-DESIGN 14.8, point 6). NOT RUN when written: they need the four Sparks, the engine stopped for
-# the front-end (dsfront stopped), no user on it, and one start per arm. Run on node1 from the work folder under ~/claude/; ARMS below
+# The sessions build's GPU tests . NOT RUN when written: they need the four Sparks, the engine stopped for
+# the front-end (dsfront stopped), no user on it, and one start per arm. Run on rank 0's machine; ARMS below
 # say which start each block needs. Every figure it prints is MEASURED on the engine it ran against; none is quoted before the null
 # control (the head's own answers, DSGB10_SESS_MAX=16) has run the same block.
 #
@@ -12,12 +12,13 @@ set -u
 mode=${1:?exact|gaps|graph}
 shift
 here=$(cd "$(dirname "$0")" && pwd)
-repo_batch_matrix=${BATCH_MATRIX:-$here/../../../../../mgllm/pico/batch_matrix.py}  # the cluster's instrument (mgllm/pico/batch_matrix.py), with the verdict patch of 14.11 (set BATCH_MATRIX to it until placed)
+repo_batch_matrix=${BATCH_MATRIX:-}  # the batch exactness instrument (batch_matrix.py with a VERDICT line): set BATCH_MATRIX to its path
 case $mode in
 exact)
+  : "${repo_batch_matrix:?set BATCH_MATRIX to batch_matrix.py (the version with a VERDICT line)}"
   sock=$1 tokens=$2 tests=$3 out=$4
   mkdir -p "$out"
-  # The patched batch_matrix.py (a VERDICT line and a non-zero exit when any text differs; WIDE-DESIGN 14.11): texts alone, then all together, three
+  # The patched batch_matrix.py (a VERDICT line and a non-zero exit when any text differs): texts alone, then all together, three
   # repeats, at 17 and 21 texts (a run's first step of 17 or 21 rows, a wide body with pad rows, hit by construction) and at 24 and 32. READ THE VERDICT LINE.
   # ARM A: the engine as served (every line an entry, DSGB10_SESS_MAX unset). Pass: "PASS: N of N texts equal alone and together, every repeat" at every N.
   rc=0
@@ -35,9 +36,9 @@ exact16)
     tee "$out/matrix.n16.txt" | grep "^VERDICT"
   exit "${PIPESTATUS[0]}" ;;
 seeded)
-  # The serve path: the seeded bench through dsfront (distinct24 and distinct32, three runs each, the settings of arm-comb2), then this: every reply's
-  # sha256 against the head's (records/seeded-1204/arm-comb2/texts.txt). Pass: "PASS: 168 of 168" (24 of 24 and 32 of 32 every run); 16 users 16 of 16.
-  python3 "$here/seeded_sha_check.py" "${REF_TEXTS:-$here/../../../../../mgllm/ds41/records/seeded-1204/arm-comb2/texts.txt}" "$1" --users 24 32 ;;
+  # The serve path: the seeded bench through dsfront (distinct24 and distinct32, three runs each, served settings), then this: every reply's
+  # sha256 against a reference run's (REF_TEXTS, the bench's texts.txt from the engine before the change). Pass: "PASS: 168 of 168" (24 of 24 and 32 of 32 every run); 16 users 16 of 16.
+  python3 "$here/seeded_sha_check.py" "${REF_TEXTS:?set REF_TEXTS to the texts.txt of a reference run}" "$1" --users 24 32 ;;
 gaps)
   sock=$1 journal=$2
   # DSGB10_LOG_DETAIL=1 on the engine. Rows: 4a (no gap past the bound), S (the longest gap at most two steps, 400 ms), 4b and 9 from the journal.

@@ -14,7 +14,7 @@ cannot be made:
      row is gone from the requests API.
 Needs: the FAULT build (-DDSGB10_TEST_FAULTS=ON, binary label ...-fault) started on all four Sparks with
   --max-ctx 4194304 (as factor_test.py's e2) and DSGB10_VACATE_BUSY=1 in the start's environment, the rank-0 log at --log, and dsfront UP
-  on port 8000 (the requests go through it; the dashboard route is dsfront's). Run on node1, where ~/dsgb10/api-key is (never printed).
+  on port 8000 (the requests go through it; the dashboard route is dsfront's). Run on rank 0's machine, where ~/dsgb10/api-key is (never printed).
   The window must not be open yet: the test is void (exit 2) when the log already shows the factor-32 window made, or when B's prompt does
   not fit 1,048,576 - reply (the token count is measured with /v1/messages/count_tokens first).
 Time (ESTIMATE, not measured): B's read of ~1.05M positions at 3.2-3.6K tok/s (the numbers of this engine's ledger) is about 5 to 6 minutes,

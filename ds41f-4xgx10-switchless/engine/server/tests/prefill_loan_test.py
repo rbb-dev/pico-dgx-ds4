@@ -41,7 +41,7 @@ from a client that fills it with kept conversations. Bit equality of the replies
               prefill_loan_test.py fault --socket S --tokens T.npy [--len 150000] [--expect 19] [--log rank0.log]
   digests   DSGB10_STORE_CHECK=1: the four ranks' "store-check" digest lines are equal line by line (the loan's commands included)
               prefill_loan_test.py digests --logs rank0.log rank1.log rank2.log rank3.log
-  top       (D417, mgllm/ds41/design/d417-relocate/DESIGN.md section 6.2, L1; start 1's fault build with DSGB10_LOAN_GATE=1 so the loan is not
+  top       (L1; the relocation fault build with DSGB10_LOAN_GATE=1 so the loan is not
             asked for at the start, DSGB10_ALLOC_TOP=1 DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1) The loan lands in a pool whose top 23 groups
             are in use: A1..A8's prompts (4,096 tokens, 1,500 new, new session ids) decode again, the numbers at the top. At 2 s CONFIG
             test_loan_gate 2 (the old gate): within 3 s rank 0 prints "prefill rows: not held; a number in the pool's top 23 groups is in

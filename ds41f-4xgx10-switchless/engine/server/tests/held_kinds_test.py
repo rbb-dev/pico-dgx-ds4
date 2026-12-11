@@ -6,7 +6,7 @@ in flight" (a cold one too: what it writes past its saved mark is its own, not "
 Not checked here: "stored with an image". With 32 lines and four conversations none leaves its line, and under the imager a stored
 conversation's imaged pieces become ghosts, which are free, not held; store_core_test's held_kinds row counts that kind exactly.
 
-NOT RUN by the builder (needs the GPUs). Needs: the engine up behind dsfront on node1 (the installed settings), a key in ~/dsgb10/api-key (read here, never printed), the engine's log file. dsfront stays UP: every
+NOT RUN by the builder (needs the GPUs). Needs: the engine up behind dsfront on rank 0's machine (the installed settings), a key in ~/dsgb10/api-key (read here, never printed), the engine's log file. dsfront stays UP: every
 request goes through its HTTP API on port 8000. It changes no setting and starts or stops nothing; it leaves the conversations it made
 in the store (they are cache: the engine's own age and room rules drop them).
 Time (ESTIMATE): about 6 minutes: 3 conversations of ~20K tokens read at the prefill rate, then waits of about a minute for the log line.

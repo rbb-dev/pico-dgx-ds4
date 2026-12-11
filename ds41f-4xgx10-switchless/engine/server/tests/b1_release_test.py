@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B1 (the store): a line that lets its conversation go gives back the numbers nothing was written to (STORE-DESIGN, D421 section 3 B1).
+"""B1 (the store): a line that lets its conversation go gives back the numbers nothing was written to.
 
 PROVES, on the engine: (1) conversations whose prompts end just under a number's edge (so the line maps one number past what it writes
 in every list) leave their line when more conversations than lines are made, and for each one that does the log says

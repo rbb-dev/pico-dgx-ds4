@@ -3438,7 +3438,7 @@ class Server {
   double plan_step_ms(size_t n) const { return last_step_ms_ > 0 ? last_step_ms_ : step_model_ms(n); }
   // The prior of a step's ms with n sessions, before a run has given its own: the medians measured on the served engine (batch lines of
   // the seeded runs): 2, 3, 4, 8 and 16 sessions 40, 48, 63, 82 and 143 ms, a line between them; one session 25.77 ms. Past 16 sessions the
-  // full steps at the 64-row limit, ESTIMATED from the sessions' union (WIDE-DESIGN 14.7): 24 sessions 146.5 ms, 32 sessions 153.2 ms; the
+  // full steps at the 64-row limit, ESTIMATED from the sessions' union: 24 sessions 146.5 ms, 32 sessions 153.2 ms; the
   // engine's own batch lines at 24 and 32 users replace them. A step's time is not a function of the session count (it rose from 83 to 137 ms
   // through a response), so a plan never uses a mean by session count.
   double step_model_ms(size_t n) const { return turns::step_prior_ms(std::min<size_t>(std::max<size_t>(n, 1), model::ops::kMaxSess)); }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The serve-path exactness check (WIDE-DESIGN 14.11, test 1): the seeded bench's replies of a run against a reference run's, by sha256.
-Both files are the bench's texts.txt: one line a reply, "<seed> <user index> <sha256> <first token s> <gap s> <end s>" (records/seeded-1204/arm-comb2/texts.txt
-is the head's). A reply is equal when the same (seed, index) has the same sha256 in both. One line a seed: "N of M identical"; a seed of the reference
+"""The serve-path exactness check : the seeded bench's replies of a run against a reference run's, by sha256.
+Both files are the bench's texts.txt: one line a reply, "<seed> <user index> <sha256> <first token s> <gap s> <end s>" (the
+reference is a run of the engine before the change). A reply is equal when the same (seed, index) has the same sha256 in both. One line a seed: "N of M identical"; a seed of the reference
 that the run lacks, or a reply missing, counts as different. Exit 1 when any reply differs (the verdict is also printed: read the line, not the code).
   seeded_sha_check.py REF_TEXTS RUN_TEXTS [--users 24 32 ...]   (--users: only the seeds whose reply count is one of these)"""
 import argparse

@@ -31,8 +31,8 @@ Subcommands (each exits 0 on pass, 1 on a failure, 2 when the run did not reach 
       The first-token time of one 382-row image prompt (8K tokens), 5 repeats: median and spread, to compare against the
       installed build's (not slower beyond the 5 % floor).
 
-  move     [--pixels] (D417, mgllm/ds41/design/d417-relocate/DESIGN.md section 6.2, I1 and I1b; start 1's fault build, served settings +
-           DSGB10_ALLOC_TOP=1 DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1 DSGB10_LOAN_GATE=1; and start 2's null control, with --null)
+  move     [--pixels] (I1 and I1b; the relocation fault build, served settings +
+           DSGB10_ALLOC_TOP=1 DSGB10_MOVE_CHECK=1 DSGB10_STORE_CHECK=1 DSGB10_LOAN_GATE=1; and the null control, with --null)
       A flight's image rows move while the request is read. Engram back to 2032 MiB first. One request: a 60,000-token prompt (longer than the
       32,768 rows the server reads in one piece, so the loop turns between chunks) with SIX image spans of 1,100 rows, one every 2,000 positions
       from 48,000 (each rank reads only its quarter of a chunk, so every rank's share holds moved rows; with --pixels: six 768 x 768 images, 55 x 55

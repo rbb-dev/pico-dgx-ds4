@@ -43,7 +43,7 @@ read are detail lines); for the RED a fault build (-DDSGB10_TEST_FAULTS=ON) star
 (take() hands out the highest free number, so the conversations sit in the cut); the GREEN needs the build that moves them.
 
   python3 engine/server/tests/factor_test.py --socket S --tokens T.npy --log engine.log [--only 0,a,b,c,d]
-  python3 engine/server/tests/factor_test.py --socket S --tokens T.npy --log engine.log --only e     (or e2, e3; add --green on D417's build)
+  python3 engine/server/tests/factor_test.py --socket S --tokens T.npy --log engine.log --only e     (or e2, e3; add --green on the relocation build)
 """
 import argparse
 import os
@@ -294,7 +294,7 @@ def main():
     ap.add_argument('--b-len', type=int, default=1048300, help="(e)'s B: its prompt, under 1,048,576")
     ap.add_argument('--b-reply', type=int, default=800, help="(e)'s B: max_new, taking it past 1,048,576")
     ap.add_argument('--d-len', type=int, default=60000, help="(e3)'s D: the idle stored conversation")
-    ap.add_argument('--green', action='store_true', help="(e): D417's build: move-check lines and an Engram grow before the crossing")
+    ap.add_argument('--green', action='store_true', help="(e): the relocation build: move-check lines and an Engram grow before the crossing")
     ap.add_argument('--engram-mib', type=int, default=4096, help='(e --green): CONFIG engram_mib at --engram-at')
     ap.add_argument('--engram-at', type=int, default=100, help="(e --green): B's token count at which the Engram grows")
     ap.add_argument('--rank-logs', default='', help='(e --green): ranks 1-3 logs, comma-separated')
