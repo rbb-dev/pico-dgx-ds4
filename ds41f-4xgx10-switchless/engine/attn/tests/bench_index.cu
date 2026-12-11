@@ -83,6 +83,11 @@ struct Out {
 
 struct Case {
   int rows, ratio, ctx, max_scan, kstride, sessions, cap;
+  // Whether the launches read the keys through the slot table (as fused/dense are given it below), and then the entry of a row's
+  // scan position 0: the selections are pool entries, its session's region s * cap onward (identity lists, ChunkLists), so a
+  // host top-k of the row's own keys is compared after this base is added (0 for one session without --table: positions).
+  bool slotted() const { return (sessions > 1 || g_table) && rows <= attn::kMaxDecodeRows; }
+  int base(int r, const std::vector<int>& hs) const { return slotted() ? hs[(size_t)r] * cap : 0; }
   ChunkLists lists;  // the sessions' identity rows (each session's keys cap entries, whole chunks)
   bool pool, blk;  // blk: the Reindex layers' scan of layer 20's pool (ratio 1)
   Dev<int> pos, top, pl, counters, blocks, slot;
@@ -152,7 +157,7 @@ struct Case {
   attn::IndexKeys ik() const {
     attn::IndexKeys k{ik_k.p, ik_sc.p, 0};
     k.list = lists.d.p, k.list_stride = lists.len;
-    if ((sessions > 1 || g_table) && rows <= attn::kMaxDecodeRows) k.slot = slot.p;
+    if (slotted()) k.slot = slot.p;
     return k;
   }
   void fused() {
@@ -290,13 +295,13 @@ void npy_save(const std::string& path, const T* p, size_t n) {
 // and meta.txt (the arguments that make the case again: its seed, context, rows, sessions, kind; the row).
 void keep(const Case& c, int kind, uint32_t seed, const Out& f, const Out& d) {
   const int n = c.blk ? kPool * 8 : c.ctx / c.ratio, nb = (n + 7) / 8, ks = c.kstride, bs = c.kstride / 8;
-  const std::vector<int> bl = c.blk ? c.blocks.host() : std::vector<int>();
-  auto host_top = [&](const std::vector<uint16_t>& keys, int stride, int r, int len, int kmax) {
+  const std::vector<int> bl = c.blk ? c.blocks.host() : std::vector<int>(), hs = c.slot.host();
+  auto host_top = [&](const std::vector<uint16_t>& keys, int stride, int r, int len, int kmax, int base) {  // base: check()'s
     const std::vector<int> w = ref_topk(&keys[(size_t)r * stride], len, kmax);
     std::vector<int> p(kmax, -1);
     for (size_t i = 0; i < w.size(); ++i) {
       const int b = c.blk ? bl[(size_t)r * kPool + w[i] / 8] : 0;
-      p[i] = !c.blk ? w[i] : b < 0 ? -1 : b * 8 + w[i] % 8;
+      p[i] = !c.blk ? w[i] + base : b < 0 ? -1 : b * 8 + w[i] % 8;
     }
     return p;
   };
@@ -307,14 +312,14 @@ void keep(const Case& c, int kind, uint32_t seed, const Out& f, const Out& d) {
     bool bad = part(f.keys, (size_t)r * ks, n) != part(d.keys, (size_t)r * ks, n) ||
                part(f.top, (size_t)r * kTopk, kTopk) != part(d.top, (size_t)r * kTopk, kTopk) ||
                part(f.tkey, (size_t)r * kTopk, kTopk) != part(d.tkey, (size_t)r * kTopk, kTopk) ||
-               host_top(f.keys, ks, r, n, kTopk) != part(f.top, (size_t)r * kTopk, kTopk) ||
-               host_top(d.keys, ks, r, n, kTopk) != part(d.top, (size_t)r * kTopk, kTopk);
+               host_top(f.keys, ks, r, n, kTopk, c.base(r, hs)) != part(f.top, (size_t)r * kTopk, kTopk) ||
+               host_top(d.keys, ks, r, n, kTopk, c.base(r, hs)) != part(d.top, (size_t)r * kTopk, kTopk);
     if (c.pool)
       bad = bad || part(f.bkeys, (size_t)r * bs, nb) != part(d.bkeys, (size_t)r * bs, nb) ||
             part(f.pl, (size_t)r * kPool, kPool) != part(d.pl, (size_t)r * kPool, kPool) ||
             part(f.pkey, (size_t)r * kPool, kPool) != part(d.pkey, (size_t)r * kPool, kPool) ||
-            host_top(f.bkeys, bs, r, nb, kPool) != part(f.pl, (size_t)r * kPool, kPool) ||
-            host_top(d.bkeys, bs, r, nb, kPool) != part(d.pl, (size_t)r * kPool, kPool);
+            host_top(f.bkeys, bs, r, nb, kPool, 0) != part(f.pl, (size_t)r * kPool, kPool) ||
+            host_top(d.bkeys, bs, r, nb, kPool, 0) != part(d.pl, (size_t)r * kPool, kPool);
     return bad;
   };
   int r = 0;
@@ -328,13 +333,13 @@ void keep(const Case& c, int kind, uint32_t seed, const Out& f, const Out& d) {
     npy_save(pre + "keys.npy", &o.keys[(size_t)r * ks], n);
     npy_save(pre + "top.npy", &o.top[(size_t)r * kTopk], kTopk);
     npy_save(pre + "tkey.npy", &o.tkey[(size_t)r * kTopk], kTopk);
-    const std::vector<int> h = host_top(o.keys, ks, r, n, kTopk);
+    const std::vector<int> h = host_top(o.keys, ks, r, n, kTopk, c.base(r, hs));
     npy_save(pre + "host_top.npy", h.data(), h.size());
     if (c.pool) {
       npy_save(pre + "bkeys.npy", &o.bkeys[(size_t)r * bs], nb);
       npy_save(pre + "pool.npy", &o.pl[(size_t)r * kPool], kPool);
       npy_save(pre + "pkey.npy", &o.pkey[(size_t)r * kPool], kPool);
-      const std::vector<int> hp = host_top(o.bkeys, bs, r, nb, kPool);
+      const std::vector<int> hp = host_top(o.bkeys, bs, r, nb, kPool, 0);
       npy_save(pre + "host_pool.npy", hp.data(), hp.size());
     }
   }
@@ -354,21 +359,21 @@ int check(const Case& c) {
   CUDA_CHECK(cudaStreamSynchronize(g_s));
   if (c.blk) return 0;  // fused_tests checks block scans
   const auto keys = c.keys.host(), bkeys = c.bkeys.host(), tkey = c.tkey.host(), pkey = c.pkey.host();
-  const auto top = c.top.host(), pl = c.pl.host();
+  const auto top = c.top.host(), pl = c.pl.host(), hs = c.slot.host();
   const int n = c.ctx / c.ratio, nb = (n + 7) / 8;  // the last row sees the most
   int bad = 0;
   for (int r = 0; r < c.rows; ++r) {
     bool ok = true;
-    auto sel = [&](const uint16_t* k, int len, int kmax, const int* out, const uint16_t* okey) {
+    auto sel = [&](const uint16_t* k, int len, int kmax, const int* out, const uint16_t* okey, int base) {
       const std::vector<int> want = ref_topk(k, len, kmax);
       for (int i = 0; i < kmax; ++i) {
         const int p = i < (int)want.size() ? want[i] : -1;
         const uint16_t v = i < (int)want.size() ? k[p] : 0;
-        if (out[i] != p || okey[i] != v) ok = false;
+        if (out[i] != (p < 0 ? -1 : p + base) || okey[i] != v) ok = false;  // a slotted row's picks are pool entries: + its base
       }
     };
-    sel(&keys[(size_t)r * c.kstride], n, kTopk, &top[(size_t)r * kTopk], &tkey[(size_t)r * kTopk]);
-    if (c.pool) sel(&bkeys[(size_t)r * c.kstride / 8], nb, kPool, &pl[(size_t)r * kPool], &pkey[(size_t)r * kPool]);
+    sel(&keys[(size_t)r * c.kstride], n, kTopk, &top[(size_t)r * kTopk], &tkey[(size_t)r * kTopk], c.base(r, hs));
+    if (c.pool) sel(&bkeys[(size_t)r * c.kstride / 8], nb, kPool, &pl[(size_t)r * kPool], &pkey[(size_t)r * kPool], 0);
     bad += !ok;
   }
   return bad;
