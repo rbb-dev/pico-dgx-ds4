@@ -1,7 +1,8 @@
 // RoPE tables per YaRN factor: (a) factor 16 equals the reference builder below bit for bit over 0..1,048,576 positions;
 // (b) factors 32 and 64 match a double-precision evaluation within kFreqRel / kTrig and keep factor 16's bits outside
 // the ramp; (c) the computed plain rotation equals the plain table over 0..4,194,304 positions. rope_cs equals the
-// table at sampled positions for each factor. Exits non-zero on a failure.
+// table at sampled positions for each factor. (e) the table's tail and the rows' offsets (attn::rope_tail, Rope::roff), with a
+// negative control. Exits non-zero on a failure.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -262,6 +263,136 @@ void part_d() {
   CUDA_CHECK(cudaFree(bad));
 }
 
+// The YaRN table's tail (attn::rope_tail, Rope::roff): a step's entries of factors 32 and 64 read their rotations from the tail
+// rows the step writes, through their offsets; an entry of factor 16 reads the table's own rows with offset 0. Checks, bit for
+// bit, rope_at and RopeRow through the offsets against rope_cs at each entry's own factor, at pos - 1 and pos; rope_rows (a
+// kernel that reads Rope::roff) on the table with offsets against rope_rows on each entry's computed rotation; the tail rows
+// of factor-16 entries and of entries past rows are not written. Negative control: a tail written at the wrong factor (64 for
+// an entry of factor 32) must differ from rope_cs at 32.
+struct Facs {
+  attn::RopeParams p16, p32, p64;
+};
+__global__ void tail_cmp_kernel(attn::Rope r, const int* pos, const int* facs, int n, Facs fp, unsigned long long* bad) {
+  const int e = blockIdx.x, j = threadIdx.x >> 5, i = threadIdx.x & 31;
+  if (e >= n) return;
+  const int t = pos[e] - 1 + j, ro = attn::rope_off(r, e);
+  const float2 a = attn::rope_at(r, t, i, ro);
+  const attn::RopeRow row{r, t, ro};
+  const float2 b = row[i];
+  const float2 c = attn::rope_cs(facs[e] == 16 ? fp.p16 : facs[e] == 32 ? fp.p32 : fp.p64, t, i);
+  if (__float_as_uint(a.x) != __float_as_uint(c.x) || __float_as_uint(a.y) != __float_as_uint(c.y)) atomicAdd(bad, 1ull);
+  if (__float_as_uint(b.x) != __float_as_uint(c.x) || __float_as_uint(b.y) != __float_as_uint(c.y)) atomicAdd(bad, 1ull);
+}
+
+void part_e() {
+  constexpr int kPos = 8192, kEnt = 10;  // the table's own positions (a small window), the entries
+  // entries 0..7 are the step's rows (factor 16 within the table, 32 and 64 far past it, positions 1 and 2 at the start of
+  // a window); 8 and 9 are past rows (8 repeats row 7, as a step's pad entries do; 9 is of factor 64)
+  const int pos_h[kEnt] = {1000, 2000001, 4194303, 1, 8191, 2, 3000000, 1500000, 1500000, 3500000};
+  const int fac_h[kEnt] = {16, 32, 64, 32, 16, 64, 64, 32, 32, 64};
+  const int rows_h = 8;
+  const int tail = kPos;
+  const size_t trows = (size_t)kPos + (size_t)attn::kRopeTailRows * kEnt;
+  float2* tab;
+  CUDA_CHECK(cudaMalloc(&tab, trows * 32 * sizeof(float2)));
+  attn::rope_table_build(tab, kPos, true, 16, 0);
+  CUDA_CHECK(cudaMemset(tab + (size_t)kPos * 32, 0xFF, (trows - kPos) * 32 * sizeof(float2)));  // the tail: a sentinel (NaNs)
+  float* freq;
+  CUDA_CHECK(cudaMalloc(&freq, 3 * 32 * sizeof(float)));
+  attn::rope_freqs(freq, 0);
+  int roff_h[kEnt];
+  int8_t fac8[kEnt];
+  for (int e = 0; e < kEnt; ++e) {
+    const int q = std::min(e, rows_h - 1);  // past rows: the last row's offset (ops::rope_offsets)
+    roff_h[e] = fac_h[e] == 16 ? 0 : attn::rope_tail_off(tail, q, pos_h[e]);
+    fac8[e] = (int8_t)fac_h[e];
+  }
+  int *dpos, *dfac, *droff, *drows;
+  int8_t* dfac8;
+  CUDA_CHECK(cudaMalloc(&dpos, sizeof pos_h));
+  CUDA_CHECK(cudaMalloc(&dfac, sizeof fac_h));
+  CUDA_CHECK(cudaMalloc(&droff, sizeof roff_h));
+  CUDA_CHECK(cudaMalloc(&drows, sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&dfac8, sizeof fac8));
+  CUDA_CHECK(cudaMemcpy(dpos, pos_h, sizeof pos_h, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dfac, fac_h, sizeof fac_h, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(droff, roff_h, sizeof roff_h, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(drows, &rows_h, sizeof(int), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dfac8, fac8, sizeof fac8, cudaMemcpyHostToDevice));
+  attn::rope_tail(tab, tail, freq, dpos, dfac8, drows, kEnt, 0);  // the grid of a body of kEnt rows; *rows of them are the step's
+  attn::Rope r(tab);
+  r.roff = droff;
+  const Facs fp{attn::rope_params(true, 16), attn::rope_params(true, 32), attn::rope_params(true, 64)};
+  unsigned long long* bad;
+  CUDA_CHECK(cudaMalloc(&bad, sizeof *bad));
+  CUDA_CHECK(cudaMemset(bad, 0, sizeof *bad));
+  tail_cmp_kernel<<<kEnt - 1, 64>>>(r, dpos, dfac, kEnt - 1, fp, bad);  // the rows and the pad entry 8 (row 7's rows)
+  CUDA_CHECK(cudaGetLastError());
+  unsigned long long hb = 0;
+  CUDA_CHECK(cudaMemcpy(&hb, bad, sizeof hb, cudaMemcpyDeviceToHost));
+  std::printf("(e) the table's tail: %d entries of factors 16 / 32 / 64 and a pad entry, pos - 1 and pos x 32 pairs, rope_at and "
+              "RopeRow through the offsets vs rope_cs at their own factor: %llu differ\n", kEnt - 1, hb);
+  check(hb == 0, "a tail row or a factor-16 row differs from rope_cs at the entry's factor", 0, (long long)hb);
+  // the tail rows nobody owns stay as they were: those of the factor-16 entries 0 and 4, and of entries 8 and 9 (past rows)
+  std::vector<float2> th((trows - kPos) * 32);
+  CUDA_CHECK(cudaMemcpy(th.data(), tab + (size_t)kPos * 32, th.size() * sizeof(float2), cudaMemcpyDeviceToHost));
+  long long touched = 0;
+  for (int e : {0, 4, 8, 9})
+    for (int k = 0; k < attn::kRopeTailRows * 32; ++k) {
+      uint32_t w[2];
+      std::memcpy(w, &th[(size_t)e * attn::kRopeTailRows * 32 + k], sizeof w);
+      touched += w[0] != 0xFFFFFFFFu || w[1] != 0xFFFFFFFFu;
+    }
+  check(touched == 0, "rope_tail wrote rows of a factor-16 entry or of an entry past rows", 0, touched);
+  // rope_rows reads Rope::roff: one head of 64 dims a row (the rotary dims), the table with offsets against each row's own
+  // computed rotation
+  {
+    const int n = rows_h;
+    std::vector<uint16_t> xh((size_t)n * 64);
+    for (size_t k = 0; k < xh.size(); ++k) xh[k] = (uint16_t)(0x3C00 + (k * 37) % 0x0400);  // positive bf16 values, 2^-7 to 2
+    uint16_t *x1, *x2;
+    CUDA_CHECK(cudaMalloc(&x1, xh.size() * 2));
+    CUDA_CHECK(cudaMalloc(&x2, xh.size() * 2));
+    CUDA_CHECK(cudaMemcpy(x1, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(x2, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    attn::rope_rows(x1, n, 1, 64, dpos, r, false, 0);
+    for (int e = 0; e < n; ++e)
+      attn::rope_rows(x2 + (size_t)e * 64, 1, 1, 64, dpos + e, attn::rope_yarn_calc(fac_h[e]), false, 0);
+    std::vector<uint16_t> y1(xh.size()), y2(xh.size());
+    CUDA_CHECK(cudaMemcpy(y1.data(), x1, y1.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(y2.data(), x2, y2.size() * 2, cudaMemcpyDeviceToHost));
+    const bool moved = std::memcmp(y1.data(), xh.data(), xh.size() * 2) != 0;
+    const bool same = std::memcmp(y1.data(), y2.data(), y1.size() * 2) == 0;
+    std::printf("(e) rope_rows of %d rows of mixed factors through the offsets vs each row's computed rotation: %s\n", n,
+                same && moved ? "bit-identical" : "DIFFERENT");
+    check(same && moved, "rope_rows through the table's offsets differs from the computed rotation", 0);
+    CUDA_CHECK(cudaFree(x1));
+    CUDA_CHECK(cudaFree(x2));
+  }
+  // the negative control: entry 1 (factor 32) with its tail written at factor 64 must not compare equal to rope_cs at 32
+  {
+    int8_t wrong[kEnt];
+    std::memcpy(wrong, fac8, sizeof wrong);
+    wrong[1] = 64;
+    CUDA_CHECK(cudaMemcpy(dfac8, wrong, sizeof wrong, cudaMemcpyHostToDevice));
+    attn::rope_tail(tab, tail, freq, dpos, dfac8, drows, kEnt, 0);
+    CUDA_CHECK(cudaMemset(bad, 0, sizeof *bad));
+    tail_cmp_kernel<<<kEnt - 1, 64>>>(r, dpos, dfac, kEnt - 1, fp, bad);  // dfac still says 32 for entry 1
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpy(&hb, bad, sizeof hb, cudaMemcpyDeviceToHost));
+    std::printf("(e) negative control: entry 1's tail at factor 64 against rope_cs at 32: %llu differ (must be > 0)\n", hb);
+    check(hb > 0, "the negative control passed: a tail at the wrong factor is not seen", 0, (long long)hb);
+  }
+  CUDA_CHECK(cudaFree(tab));
+  CUDA_CHECK(cudaFree(freq));
+  CUDA_CHECK(cudaFree(dpos));
+  CUDA_CHECK(cudaFree(dfac));
+  CUDA_CHECK(cudaFree(droff));
+  CUDA_CHECK(cudaFree(drows));
+  CUDA_CHECK(cudaFree(dfac8));
+  CUDA_CHECK(cudaFree(bad));
+}
+
 int main() {
   part_a(false);
   part_a(true);
@@ -274,6 +405,7 @@ int main() {
   CUDA_CHECK(cudaFree(t16));
   part_c();
   part_d();
+  part_e();
   std::printf(g_fail ? "FAILED (%d)\n" : "all ok\n", g_fail);
   return g_fail != 0;
 }

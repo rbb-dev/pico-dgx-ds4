@@ -117,14 +117,42 @@ CPY_HD inline uint32_t hash8(const int32_t* t) {
   return h ^ (h >> 15);
 }
 
-// One session unit's view. tok: the history, valid below len (and below cap); tab: 2^k entries, mask = 2^k - 1.
+// One session unit's view. tok: a ring of cap slots holding the history's latest positions; tab: 2^k entries, mask = 2^k - 1.
+// Positions are absolute everywhere (len, a table entry, a lookup's P); position p lives in slot p % cap, and it is held when
+// lo(u) <= p < len. Below cap the ring is the plain array of before: slot p is position p, lo is 0.
 struct Unit {
   int32_t* tok;
   uint32_t* tab;
   uint32_t mask;
-  int32_t cap;  // positions tok holds
-  int32_t len;  // positions known: [0, len)
+  int32_t cap;       // slots tok has: the positions the ring holds at most
+  int32_t len;       // positions known: [0, len)
+  int32_t base = 0;  // no position below it is held: a write below the ring's window (a rewind or a set's tail) left the slots
+                     // of the positions under it to later positions (0 until the history has passed cap)
 };
+static_assert(sizeof(Unit) == 32, "a unit's view is the 32 bytes it was before the ring (base took the padding)");
+
+// The ring (every read of a unit's tokens goes through these). lo: the first position held; held: p is in [lo, len); tok_at: the
+// token of a held position. write_base: the base after a write of positions from w0 on (a set or a step), from the unit as it was
+// before it: the positions under w0 stay held only where they were (at or above the old base and the old window's start).
+CPY_HD inline int lo(const Unit& u) {
+  const int w = u.len - u.cap;
+  return w > u.base ? (w > 0 ? w : 0) : (u.base > 0 ? u.base : 0);
+}
+CPY_HD inline bool held(const Unit& u, int p) { return p >= lo(u) && p < u.len; }
+CPY_HD inline int slot_of(const Unit& u, int p) { return p < u.cap ? p : p % u.cap; }
+CPY_HD inline int32_t tok_at(const Unit& u, int p) { return u.tok[slot_of(u, p)]; }
+CPY_HD inline int32_t write_base(const Unit& u, int w0) {
+  const int keep = lo(u);
+  return w0 < keep ? (w0 > 0 ? w0 : 0) : keep;
+}
+// The kOrder tokens of the gram that ends at e into g (one division, then the slots in order, wrapping once at most).
+CPY_HD inline void gram_at(const Unit& u, int e, int32_t* g) {
+  int s = slot_of(u, e - (kOrder - 1));
+  for (int i = 0; i < kOrder; ++i) {
+    g[i] = u.tok[s];
+    if (++s == u.cap) s = 0;
+  }
+}
 
 // The slot takes the larger end: the latest occurrence wins, and parallel writers agree on the winner.
 CPY_HD inline void slot_put(uint32_t* p, uint32_t e) {
@@ -135,11 +163,12 @@ CPY_HD inline void slot_put(uint32_t* p, uint32_t e) {
 #endif
 }
 
-// Index the grams that end at positions [from, to] (clipped to what the history holds). Every one of the kOrder
-// tokens must be a real token id, or the gram is not indexed.
+// Index the grams that end at positions [from, to] (clipped to what the history holds: every position of the gram held). Every
+// one of the kOrder tokens must be a real token id, or the gram is not indexed.
 CPY_HD inline void index_one(const Unit& u, int e) {
-  if (e < kOrder - 1 || e >= u.len || e >= u.cap) return;
-  const int32_t* g = u.tok + e - (kOrder - 1);
+  if (e < kOrder - 1 || e >= u.len || e - (kOrder - 1) < lo(u)) return;
+  int32_t g[kOrder];
+  gram_at(u, e, g);
   for (int i = 0; i < kOrder; ++i)
     if (!valid_token(g[i])) return;
   slot_put(u.tab + (hash8(g) & u.mask), (uint32_t)e);
@@ -156,30 +185,35 @@ struct Match {
 CPY_HD inline int bucket_of(int len) { return len < 16 ? 0 : len < 32 ? 1 : len < 64 ? 2 : 3; }
 
 // The history up to P (the position of the bonus token) followed by the chain's k kept drafts: the string whose last
-// kOrder tokens the lookup keys on. Position q <= P is the unit's, past it the draft q - P.
-CPY_HD inline int32_t tail_at(const Unit& u, int P, const int32_t* d, int q) { return q <= P ? u.tok[q] : d[q - P - 1]; }
+// kOrder tokens the lookup keys on. Position q <= P is the unit's (the caller has checked it is held), past it the draft q - P.
+CPY_HD inline int32_t tail_at(const Unit& u, int P, const int32_t* d, int q) { return q <= P ? tok_at(u, q) : d[q - P - 1]; }
 
 // Latest earlier occurrence of the last kOrder tokens of (history[0..P] ++ d[0..k)): the table's entry, compared.
-// P < len is required (the bonus is in the history). A source must end before P, so that at least one token follows it.
+// P must be held (the bonus is in the history), and so must every position read: the tail's, the source gram's (a table entry
+// whose gram the ring has given to later positions is refused by its bounds, never by its tokens) and the extension's.
+// A source must end before P, so that at least one token follows it.
 CPY_HD inline Match find(const Unit& u, int P, const int32_t* d, int k) {
   Match m;
   const int Q = P + k;
-  if (P < 0 || P >= u.len || P >= u.cap || Q < kOrder - 1) return m;
+  const int l = lo(u);
+  if (P < 0 || P < l || P >= u.len || Q < kOrder - 1 || Q - (kOrder - 1) < l) return m;
   int32_t t[kOrder];
   for (int i = 0; i < kOrder; ++i) {
     t[i] = tail_at(u, P, d, Q - (kOrder - 1) + i);
     if (!valid_token(t[i])) return m;
   }
   const int e = (int)u.tab[hash8(t) & u.mask];
-  if (e < kOrder - 1 || e >= P) return m;
+  if (e < kOrder - 1 || e >= P || e - (kOrder - 1) < l) return m;
+  int32_t g[kOrder];
+  gram_at(u, e, g);
   for (int i = 0; i < kOrder; ++i)
-    if (u.tok[e - (kOrder - 1) + i] != t[i]) return m;
+    if (g[i] != t[i]) return m;
   int len = kOrder;
   for (int j = 0; j < kBack; ++j) {
-    const int a = e - kOrder - j, b = Q - kOrder - j;
-    if (a < 0 || b < 0) break;
+    const int a = e - kOrder - j, b = Q - kOrder - j;  // a < b: a held implies b held (or b a draft)
+    if (a < l || b < 0) break;
     const int32_t x = tail_at(u, P, d, b);
-    if (!valid_token(x) || u.tok[a] != x) break;
+    if (!valid_token(x) || tok_at(u, a) != x) break;
     ++len;
   }
   m.e = e, m.len = len, m.bucket = bucket_of(len);
@@ -198,7 +232,8 @@ CPY_HD inline int propose(const Unit& u, int P, const int32_t* d, int k, int max
   if (n > kMaxDrafts) n = kMaxDrafts;
   int c = 0;
   for (; c < n; ++c) {
-    const int32_t t = u.tok[m.e + 1 + c];
+    if (!held(u, m.e + 1 + c)) break;  // (always held: the source's gram is, and P is)
+    const int32_t t = tok_at(u, m.e + 1 + c);
     if (!valid_token(t)) break;
     out[c] = t;
   }
@@ -513,30 +548,49 @@ inline Settings settings() {
 // ---- the unit's history ------------------------------------------------------------------------------------
 // What a spec step appends to the unit's history: the rows' tokens at pos0 .. pos0 + count - 1 and the bonus at pos0 +
 // count; the grams ending in [pos0, pos0 + count - 1] are indexed (the bonus's gram waits for the next step, so a lookup
-// of the bare tail finds the occurrence before it). Nothing is appended when the history has a hole before pos0.
+// of the bare tail finds the occurrence before it). Nothing is appended when the history has a hole before pos0. Past cap the
+// ring takes the oldest slots; a step below the history's end (a rewind) keeps held only what was held below it (write_base).
 CPY_HD inline void append_step(Unit& u, int pos0, int count, const int32_t* rows, int32_t bonus) {
-  if (pos0 < 0 || count < 1 || pos0 > u.len || pos0 + count >= u.cap) return;
-  for (int r = 0; r < count; ++r) u.tok[pos0 + r] = rows[r];
-  u.tok[pos0 + count] = bonus;
+  if (u.cap <= 0 || pos0 < 0 || count < 1 || pos0 > u.len) return;  // a unit with no mirror (cap 0) takes nothing
+  u.base = write_base(u, pos0);
+  for (int r = 0; r < count; ++r) u.tok[slot_of(u, pos0 + r)] = rows[r];
+  u.tok[slot_of(u, pos0 + count)] = bonus;
   u.len = pos0 + count + 1;
   index_range(u, pos0, pos0 + count - 1);
 }
 
-// What a set of the unit's tokens [pos0, pos0 + n) does on a mirror of cap positions (Index::set_tokens): `copy` tokens go to the
-// mirror at pos0, and the kernels run over [from, from + count) (count 0: nothing is done). whole: the caller sent only the tail
-// of a history whose first pos0 tokens the mirror holds already, and the kernels run as a set of the whole history [0, pos0 + n)
-// runs them, so the length and the table come out as that set's (server/pmirror.h).
+// What a set of the unit's tokens [pos0, pos0 + n) does on a ring of cap slots (Index::set_tokens): `copy` tokens, the set's last
+// ones, go to the ring at position `at` (from the given tokens' index at - pos0), and the kernels run over [from, from + count)
+// (count 0: nothing is done): the length becomes from + count, the grams there that the ring holds are indexed. A set longer than
+// cap keeps its last cap tokens. whole: the caller sent only the tail of a history whose first pos0 tokens the mirror holds
+// already, and the kernels run as a set of the whole history [0, pos0 + n) runs them, so the length and the table come out as that
+// set's (server/pmirror.h; the positions [pos0 + n - cap, pos0) it needs must be held, which pmirror::send_from sees to).
 struct SetPlan {
-  int copy = 0, from = 0, count = 0;
+  int copy = 0, from = 0, count = 0, at = 0;
 };
 inline SetPlan set_plan(int pos0, int n, int cap, bool whole) {
   SetPlan p;
   if (cap <= 0 || pos0 < 0 || n <= 0) return p;
-  const long long end = std::min<long long>((long long)pos0 + n, cap);
-  p.copy = end > pos0 ? (int)(end - pos0) : 0;
+  const long long end = (long long)pos0 + n;
+  if (end > 0x7fffffffll) return p;  // positions are ints
+  p.at = (int)std::max<long long>(pos0, end - cap);
+  p.copy = (int)(end - p.at);
   if (whole) p.from = 0, p.count = (int)end;
-  else p.from = pos0, p.count = p.copy;
+  else p.from = pos0, p.count = n;
   return p;
+}
+// k_set_prep's work (copy.cu), host and device alike: whether the set rewrites below the unit's length (the table is made again),
+// the base after the ring's write at p.at, the new length.
+CPY_HD inline int set_prep(Unit& u, int from, int count, int at) {
+  const int rewrite = from < u.len ? 1 : 0;
+  u.base = write_base(u, at);
+  u.len = from + count;
+  return rewrite;
+}
+// The first gram end k_set_index needs to visit: the range's start (0 on a rewrite), raised to what the ring holds.
+CPY_HD inline int set_index_from(const Unit& u, int from, bool rewrite) {
+  const int s = rewrite ? 0 : from, l = lo(u);
+  return s > l ? s : l;
 }
 
 // ---- memory ------------------------------------------------------------------------------------------------

@@ -7,10 +7,15 @@
 // and the steps that write a mirror (a prompt's short remainder run as a step, the reply). After every request the arm's
 // mirrors on every rank must equal the reference's, position for position, whatever was sent; the cases then read how much was sent.
 //
-// Built with -DPICO_OLD_PMIRROR (the rule of before: the whole prompt) the cases marked RED-A and RED-AB fail (20): nothing is
-// saved. Built with -DPICO_PMIRROR_NAIVE (the records are not read: the prompt goes from the end of what it shares with the
-// session's history, whatever the slot's mirror holds) the cases marked RED-B and RED-AB fail (27), those that compare the
-// mirrors among them: the control that the comparison can fail.
+// A mirror is a ring of `cap` slots (model/copy.h Unit): position k lives in slot k % cap, so a history longer than cap keeps its
+// last cap positions, and the whole prompt's set leaves positions [max(0, n - cap), n) in the ring.
+//
+// Built with -DPICO_OLD_PMIRROR (the rule of before: the whole prompt) the cases marked RED-A and RED-AB fail (20, ring() aside):
+// nothing is saved. Built with -DPICO_PMIRROR_NAIVE (the records are not read: the prompt goes from the end of what it shares with
+// the session's history, whatever the slot's mirror holds) the cases marked RED-B and RED-AB fail (27, ring() aside), those that
+// compare the mirrors among them: the control that the comparison can fail. Built with -DPICO_PMIRROR_NO_RING (send_from without
+// the ring's rule, as on 186142b) the cases marked RED-R fail: a tail after the conversation passed the cap leaves a ring that is
+// not the whole prompt's (ring()'s cases past the cap fail under the two controls above as well).
 // Exit 0 when every case passes.
 #include <algorithm>
 #include <cstdint>
@@ -95,7 +100,7 @@ struct Engine {
     const int common = src ? std::min(lcp_img(*src, p, spans), n - 1) : 0;
     const int q = src ? std::min(common, std::max(q_max, 0)) : 0;
     pmirror::Ask a;
-    a.on = on, a.copy = copy, a.n = n, a.q = q, a.common = common, a.src_gen = src ? src->tok_gen : 0;
+    a.on = on, a.copy = copy, a.n = n, a.q = q, a.common = common, a.src_gen = src ? src->tok_gen : 0, a.cap = cap;
     Sess& S = sess[id];  // (a std::map: src stays where it is)
     S.hist.assign(p.begin(), p.begin() + q);
     S.img = spans;
@@ -121,8 +126,8 @@ struct Engine {
       for (int k = std::max(x.start, first); k < x.start + x.rows && k < n; ++k) t[k - first] = -1;
     sent += (long)t.size();
     if (copy)
-      for (int r = 0; r < kRanks; ++r) {  // the device: the payload into the mirror; the table is made from the mirror's [0, n)
-        for (int k = first; k < n && k < cap; ++k) mir[r][s][k] = t[k - first];
+      for (int r = 0; r < kRanks; ++r) {  // the device: the payload into the ring; the table is made from the ring's positions
+        for (int k = std::max(first, n - cap); k < n; ++k) mir[r][s][k % cap] = t[k - first];
         book[r].set(s, mir_gen, n);
       }
     img[s] = im;
@@ -137,20 +142,22 @@ struct Engine {
     S.hist = p;
     if (step_from < 0) return;
     for (int r = 0; r < kRanks; ++r) {
-      book[r].use(s), book[r].stepped(s, step_from);
+      book[r].use(s), book[r].stepped(s, step_from, pmirror::steps_top(step_from, step_end));  // cmd.cpp mirror_note: a step of rows
       if (!copy) continue;
-      for (int k = step_from; k < step_end && k < cap; ++k) mir[r][s][k] = p[k];
-      if (step_end < cap) mir[r][s][step_end] = bonus;
+      for (int k = step_from; k < step_end; ++k) mir[r][s][k % cap] = p[k];
+      mir[r][s][step_end % cap] = bonus;
     }
   }
-  // A reply of the given tokens: decode steps from the history's end on.
-  void reply(int id, int s, const std::vector<int32_t>& out) {
+  // A reply of the given tokens: decode steps from the history's end on, under a command that allowed max_new tokens (0: as many
+  // as the reply has; the record's bound is the command's, cmd.cpp mirror_note, never the reply's own length).
+  void reply(int id, int s, const std::vector<int32_t>& out, int max_new = 0) {
     Sess& S = sess[id];
     const int n = (int)S.hist.size();
+    const int64_t top = pmirror::steps_top(n, (int64_t)n + std::max<int64_t>(max_new, (int64_t)out.size()));
     for (int r = 0; r < kRanks; ++r) {
-      book[r].use(s), book[r].stepped(s, n);
+      book[r].use(s), book[r].stepped(s, n, top);
       if (!copy) continue;
-      for (int k = 0; k < (int)out.size() && n + k < cap; ++k) mir[r][s][n + k] = out[k];
+      for (int k = 0; k < (int)out.size(); ++k) mir[r][s][(n + k) % cap] = out[k];
     }
     S.hist.insert(S.hist.end(), out.begin(), out.end());
   }
@@ -192,8 +199,8 @@ struct Pair {
     ref.computed(id, s, p, a, b, bonus), arm.computed(id, s, p, a, b, bonus);
     same();
   }
-  void reply(int id, int s, const std::vector<int32_t>& out) {
-    ref.reply(id, s, out), arm.reply(id, s, out);
+  void reply(int id, int s, const std::vector<int32_t>& out, int max_new = 0) {
+    ref.reply(id, s, out, max_new), arm.reply(id, s, out, max_new);
     same();
   }
   // a whole turn: the request, its prompt computed, a reply of r tokens; returns the session's history after it
@@ -439,18 +446,64 @@ void stepped() {
   w.computed(1, 0, p2), w.reply(1, 0, toks(10));
 }
 
-// A mirror that holds fewer positions than the prompt.
+// A mirror that holds fewer positions than the prompt: a ring of its last 6,000.
 void capped() {
   Pair w(6000);
   std::vector<int32_t> h = w.turn(1, -1, 0, toks(10000));
-  std::vector<int32_t> p = cat(h, toks(50));
+  {  // a set longer than the cap, then its reply: the ring holds the history's last 6,000 tokens, each in its slot
+    const std::vector<int32_t>& m = w.arm.mir[0][0];
+    bool last = true;
+    for (int k = (int)h.size() - 6000; k < (int)h.size(); ++k) last = last && m[k % 6000] == h[k];
+    check(last && h.size() == 10040, "a prompt of 10,000 and a reply of 40 on a ring of 6,000: the ring holds positions [4040, 10040)");
+  }
+  std::vector<int32_t> p = cat(h, toks(80));  // more new text than a step's spill: the reply's bound is under the new prompt's end
   w.request(1, 1, 0, p);
-  check(w.arm.from == 10000, "RED-AB a prompt past the mirror's end: the new text only");
+  check(w.arm.from == 10000, "RED-AB a prompt past the ring's cap, the reply's bound under its end: the new text only");
   w.computed(1, 0, p), w.reply(1, 0, toks(10));
   std::vector<int32_t> e(p.begin(), p.begin() + 3000);
   e = cat(e, toks(9000));
   w.request(1, 1, 0, e);
-  check(w.arm.from == 2997 && w.bad == 0, "RED-A an edit inside the mirror of a prompt past its end");
+  check(w.arm.from == 2997 && w.bad == 0, "RED-A an edit far back, a prompt past the cap: the tail fills the ring itself");
+}
+
+// Past the cap, a prompt shorter than what the ring was written to (a regenerate, an edit near the end): the ring gave the slots of
+// the positions the tail needs to the old reply's, so the tail must fill the ring itself.
+void ring() {
+  Pair w(5000);
+  std::vector<int32_t> h = w.turn(1, -1, 0, toks(12000), 600);  // a prompt and a reply of 600: the ring holds [7600, 12600)
+  // regenerate: the same prompt again; the reply wrote positions [12000, 12600) into the slots of [7000, 7600)
+  w.request(1, 1, 0, std::vector<int32_t>(h.begin(), h.begin() + 12000));
+  check(w.arm.from == 7000, "RED-R a regenerate past the cap: the tail starts at the prompt's end less the cap (7,000)");
+  check(w.bad == 0, "RED-R a regenerate past the cap: every rank's ring is the whole prompt's");
+  w.computed(1, 0, std::vector<int32_t>(h.begin(), h.begin() + 12000)), w.reply(1, 0, toks(300));
+  // an edit 100 under the end of the history, 50 new: the reply's 300 positions took the slots of [7000, 7300), and a tail from the
+  // last set's end would need [7250, 12000) from the ring
+  h = w.arm.sess[1].hist;
+  std::vector<int32_t> e(h.begin(), h.end() - 100);
+  e = cat(e, toks(50));
+  w.request(1, 1, 0, e);
+  check(w.arm.from == (int)e.size() - 5000, "RED-R an edit near the end past the cap: the tail fills the ring");
+  check(w.bad == 0, "RED-R an edit near the end past the cap: every rank's ring is the whole prompt's");
+  w.computed(1, 0, e), w.reply(1, 0, toks(40));
+  // a turn that grows past the reply's bound (the reply had max_new 40, the new text is 200): a short tail suffices
+  h = w.arm.sess[1].hist;
+  std::vector<int32_t> g = cat(h, toks(200));
+  w.request(1, 1, 0, g);
+  check(w.arm.from == (int)e.size(), "a turn whose new text passes the reply's bound: from the last prompt's end");
+  check(w.bad == 0, "RED-R a growing turn past the cap: every rank's ring is the whole prompt's (the count holds the earlier cases')");
+  w.computed(1, 0, g);
+  // a reply under a large max_new (the bound reaches past the next prompt's end): the tail fills the ring, never the old slots
+  w.reply(1, 0, toks(30), 32000);
+  h = w.arm.sess[1].hist;
+  std::vector<int32_t> g2 = cat(h, toks(20));
+  w.request(1, 1, 0, g2);
+  check(w.arm.from == (int)g2.size() - 5000, "RED-R a reply whose bound passes the next prompt's end: the tail fills the ring");
+  check(w.bad == 0, "RED-R after a reply with a large bound: every rank's ring is the whole prompt's");
+  // under the cap nothing changes: a regenerate of a conversation that never passed it sends from its end less 3
+  Pair u(50000);
+  std::vector<int32_t> hu = u.turn(1, -1, 0, toks(20000), 600);
+  u.request(1, 1, 0, std::vector<int32_t>(hu.begin(), hu.begin() + 20000));
+  check(u.arm.from == 19996 && u.bad == 0, "under the cap: a regenerate sends from 3 under its restart point, as before the ring");
 }
 
 // Requests at random over three sessions and three slots: growth, edits, regenerates, forks, moves, steps, lost mirrors, restarts.
@@ -527,6 +580,7 @@ int main() {
   images();
   stepped();
   capped();
+  ring();
   random_runs();
   std::printf("%d checks, %d failed\n", g_n, g_bad);
   return g_bad ? 1 : 0;

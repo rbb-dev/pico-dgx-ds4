@@ -299,10 +299,12 @@ void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
 
 void mirror_note(pmirror::Book& b, const Cmd& c) {
   b.use(c.slot);
-  if (c.op == kCmdStep || c.op == kCmdRows || c.op == kCmdDecode) b.stepped(b.cur, c.pos0);
+  // the steps' bound: a decode's rows stay below min(limit, pos0 + max_new) (decode_spec's pos_end), a step's below pos0 + rows
+  if (c.op == kCmdDecode) b.stepped(b.cur, c.pos0, pmirror::steps_top(c.pos0, std::min<int64_t>(c.limit, (int64_t)c.pos0 + c.max_new)));
+  else if (c.op == kCmdStep || c.op == kCmdRows) b.stepped(b.cur, c.pos0, pmirror::steps_top(c.pos0, (int64_t)c.pos0 + c.rows));
 }
 void mirror_note(pmirror::Book& b, const std::vector<BatchEntry>& e) {
-  for (const BatchEntry& x : e) b.stepped(x.slot, x.pos0);
+  for (const BatchEntry& x : e) b.stepped(x.slot, x.pos0, pmirror::steps_top(x.pos0, std::min<int64_t>(x.limit, (int64_t)x.pos0 + x.max_new)));
 }
 
 TokensFirst tokens_first(comm::Ring& ring, const Cmd& c, const pmirror::Book& b, int rank) {
@@ -337,7 +339,7 @@ struct ModelMirror {  // pmirror::audit_tail's device: this rank's model, the cu
   pmirror::Mirror read(int n) {
     model::Model::MirrorState s = m.mirror_state(n);
     pmirror::Mirror x;
-    x.on = s.on, x.len = s.len, x.tok = std::move(s.tok), x.tab = std::move(s.tab);
+    x.on = s.on, x.len = s.len, x.first = s.first, x.tok = std::move(s.tok), x.tab = std::move(s.tab);
     return x;
   }
 };

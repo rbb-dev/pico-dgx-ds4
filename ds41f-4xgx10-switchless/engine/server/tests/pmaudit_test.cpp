@@ -62,32 +62,37 @@ struct Dev {
   }
   Dev(const Dev&) = delete;
   Dev& operator=(const Dev&) = delete;
-  // Index::set_tokens: the tail copied at pos0, then k_set_prep (the length; a rewrite below the old one), k_set_clear, k_set_index
+  // Index::set_tokens: the set's last p.copy tokens into the ring's slots from position p.at, then k_set_prep (the length, the ring's
+  // base, a rewrite below the old length), k_set_clear, k_set_index
   void set(int pos0, int n, const int32_t* t, bool whole) {
     const SetPlan p = set_plan(pos0, n, u.cap, whole);
     if (p.count <= 0) return;
-    const int at = whole && fault == kTailLate ? pos0 + 1 : pos0;
-    for (int i = 0; i < p.copy && at + i < u.cap; ++i) tok[at + i] = t[i];
+    const int at = whole && fault == kTailLate ? p.at + 1 : p.at;
+    for (int i = 0; i < p.copy; ++i) tok[(at + i) % u.cap] = t[p.at - pos0 + i];
     const bool rewrite = p.from < u.len;
+    u.base = write_base(u, p.at);
     u.len = p.from + p.count - (whole && fault == kLenShort ? 1 : 0);
     if (rewrite && !(whole && fault == kNoClear)) std::fill(tab.begin(), tab.end(), 0u);
     index_range(u, rewrite ? 0 : p.from, p.from + p.count - 1);
   }
-  pmirror::Mirror read(int n) const {  // Model::mirror_state
+  pmirror::Mirror read(int n) const {  // Model::mirror_state: the tokens of positions [max(0, n - cap), n), from their slots
     pmirror::Mirror m;
     if (u.cap <= 0) return m;
-    m.on = true, m.len = u.len;
-    m.tok.assign(tok.begin(), tok.begin() + std::min(n, (int)u.cap));
+    m.on = true, m.len = u.len, m.first = std::max(0, n - u.cap);
+    for (int k = m.first; k < n; ++k) m.tok.push_back(tok[k % u.cap]);
     m.tab = tab;
     return m;
   }
   // a decode run from position pos0: its rows, then the token it samples (copy.h append_step, spec.cu's steps)
   void decode(int pos0, const std::vector<int32_t>& rows, int32_t bonus) { append_step(u, pos0, (int)rows.size(), rows.data(), bonus); }
-  bool same(const Dev& o) const { return u.len == o.u.len && tok == o.tok && tab == o.tab; }
-  // the same known state: length, the positions below it, the table (a faulty tail may have written past the prompt's end, where no
-  // set or step reads before writing)
+  bool same(const Dev& o) const { return u.len == o.u.len && lo(u) == lo(o.u) && tok == o.tok && tab == o.tab; }
+  // the same known state: length, the positions the ring holds, the table (a faulty tail may have written past the prompt's end,
+  // where no set or step reads before writing)
   bool same_known(const Dev& o) const {
-    return u.len == o.u.len && std::equal(tok.begin(), tok.begin() + std::min<int>(u.len, u.cap), o.tok.begin()) && tab == o.tab;
+    if (u.len != o.u.len || lo(u) != lo(o.u) || tab != o.tab) return false;
+    for (int k = lo(u); k < u.len; ++k)
+      if (tok_at(u, k) != tok_at(o.u, k)) return false;
+    return true;
   }
 };
 

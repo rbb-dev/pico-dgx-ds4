@@ -90,7 +90,7 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
   const Window win = win_at(a.win, r);  // the row's session's
   const Compressed ckv = ckv_at(a.ckv, r);
   int whi = a.wb.hi ? a.wb.hi[r] : p, wlo = max(0, a.wb.lo ? a.wb.lo[r] : whi - (kWindow - 1));
-  const RopeRow tb{a.table, p};
+  const RopeRow tb{a.table, p, rope_off(a.table, r)};
   const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
 #pragma unroll
   for (int it = 0; it < kHeads * kHead / 8 / 128; ++it) {  // every load in flight at once
@@ -324,7 +324,7 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
   pdl_trigger();
   float sk = sink[h];
   pdl_wait();
-  const RopeRow tb{table, pos[r]};
+  const RopeRow tb{table, pos[r], rope_off(table, r)};
   bool rope = d >= kHead - kRope;
   float2 cs0 = make_float2(0.f, 0.f), cs1 = cs0;
   if (rope) {

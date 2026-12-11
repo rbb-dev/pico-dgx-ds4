@@ -15,8 +15,16 @@ Model::MirrorState Model::mirror_state(int n) {
   s.on = true;
   s.len = ix.view(u).len;
   if (n > 0) s.tok = ix.tokens_copy(u, n);
+  s.first = n > ix.plan()[u].cap ? n - ix.plan()[u].cap : 0;  // tokens_copy's first position: the ring holds cap positions
   s.tab = ix.table_copy(u);
   return s;
+}
+
+int Model::mirror_cap(int slot) const {
+  if (!d_->spec || !d_->spec->copy || slot < 0 || slot >= kMaxSlots) return 0;
+  const copy::Index& ix = *d_->spec->copy;
+  const int u = d_->unit_of[slot];
+  return u >= 0 && u < (int)ix.plan().size() ? ix.plan()[u].cap : 0;
 }
 
 }  // namespace model

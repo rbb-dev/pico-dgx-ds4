@@ -41,8 +41,8 @@ __global__ void q_norm_kernel(const uint16_t* qa, const uint16_t* w, uint16_t* q
 }
 
 // One row's window KV by one warp; lane l owns elements [16l, 16l+16): half an fp8 block, and lanes 28..31
-// the RoPE dims. nw: the lane's 16 kv_norm weights.
-__device__ __forceinline__ void kv_write_warp(const uint16_t* src_row, const float (&nw)[16], int p,
+// the RoPE dims. nw: the lane's 16 kv_norm weights. ro: the row's offset into the table (rope_off).
+__device__ __forceinline__ void kv_write_warp(const uint16_t* src_row, const float (&nw)[16], int p, int ro,
                                               Rope table, const Window& win, uint16_t* kv_out_row,
                                               int lane) {
   float v[16];
@@ -66,7 +66,7 @@ __device__ __forceinline__ void kv_write_warp(const uint16_t* src_row, const flo
   if (lane >= 28) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      float2 cs = rope_at(table, p, (lane - 28) * 8 + j);
+      float2 cs = rope_at(table, p, (lane - 28) * 8 + j, ro);
       rope_pair(v[2 * j], v[2 * j + 1], cs.x, cs.y, false);
       v[2 * j] = bfround(v[2 * j]);
       v[2 * j + 1] = bfround(v[2 * j + 1]);
@@ -106,7 +106,7 @@ __global__ void kv_write_kernel(const uint16_t* kv_pre, const uint16_t* norm_w, 
   float nw[16];
 #pragma unroll
   for (int j = 0; j < 16; ++j) nw[j] = bf2f(norm_w[lane * 16 + j]);
-  kv_write_warp(kv_pre + (size_t)row * kHead, nw, pos[row], table, win_at(win, row),
+  kv_write_warp(kv_pre + (size_t)row * kHead, nw, pos[row], rope_off(table, row), table, win_at(win, row),
                 kv_out ? kv_out + (size_t)row * kHead : nullptr, lane);
 }
 
@@ -123,7 +123,7 @@ __global__ void kv_write_sets_kernel(KvSets a, const int* count, const int* pos0
   if (r >= *count) return;
   const int p = pos ? pos[r] : *pos0 + r;
   if (p < 0) return;
-  kv_write_warp(k.kv_pre + (size_t)r * kHead, nw, p, table, win_at(k.win, r), nullptr, lane);
+  kv_write_warp(k.kv_pre + (size_t)r * kHead, nw, p, 0, table, win_at(k.win, r), nullptr, lane);
 }
 
 // ---- the fused decode path ----------------------------------------------------------------------
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(128) decode_prep_kernel(DecodePrep a, int rows
 #pragma unroll
       for (int j = 0; j < 16; ++j) nw[j] = bf2f(a.kv_norm[lane * 16 + j]);
       pdl_wait();
-      kv_write_warp(a.kv_pre + (size_t)b * kHead, nw, a.pos[b], a.table, win_at(a.win, b), nullptr, lane);
+      kv_write_warp(a.kv_pre + (size_t)b * kHead, nw, a.pos[b], 0, a.table, win_at(a.win, b), nullptr, lane);
     } else {
       pdl_wait();
     }
@@ -178,7 +178,7 @@ __global__ void __launch_bounds__(128) decode_prep_kernel(DecodePrep a, int rows
         prefetch_l2(reinterpret_cast<const uint8_t*>(a.cw.wk) + 128 * i);
       pdl_wait();
       const CompressorCarry carry = carry_at(a.carry, b);
-      emit_row(b, b > 0 && same_session(a.carry.slot, b - 1, b), a.ckv_proj, a.cscore, a.pos, a.cw, carry, a.table,
+      emit_row(b, b > 0 && same_session(a.carry.slot, b - 1, b), a.ckv_proj, a.cscore, a.pos, a.cw, carry, a.table, 0,
                ckv_at(a.ckv, b), ik_at(a.ik, b), nullptr, 0);
       if (a.cw.ratio > 1) carry_row(b, a.ckv_proj, a.cscore, a.pos, carry);
       return;
@@ -222,6 +222,7 @@ void kv_write(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, Ro
 
 void kv_write_sets(const KvSets& sets, int max_rows, const int* count, const int* pos0, Rope table, bool pdl,
                    cudaStream_t s, const int* pos) {
+  if (table.roff) die("kv_write_sets: a Rope with row offsets (the main model's decode steps only)");
   if (sets.n < 1 || sets.n > kMaxKvSets || max_rows < 1 || max_rows > 32 || !(pos0 || pos))
     die("kv_write_sets: %d x %d", sets.n, max_rows);
   for (int i = 0; i < sets.n; ++i) check_slots(sets.s[i].win, "kv_write_sets");
@@ -230,6 +231,7 @@ void kv_write_sets(const KvSets& sets, int max_rows, const int* count, const int
 
 void decode_prep(const DecodePrep& a, int rows, bool pdl, cudaStream_t s) {
   if (rows < 1 || rows > kMaxDecodeRows) die("decode_prep: %d rows", rows);
+  if (a.table.roff) die("decode_prep: a Rope with row offsets (the main model's decode steps only)");
   // At most kDecodeGroup rows a session (attn.h DecodePrep: 16 would race on the carry). Without a table, the rows
   // are one session; with one, its builder checks.
   if (rows > kDecodeGroup && !(a.win.slot || a.carry.slot || a.ckv.slot || a.ik.slot))

@@ -46,8 +46,8 @@ __host__ __device__ inline float wide_step_price(const float* wcost, const float
 }
 
 // A batch verify step's rows from the entries' spec states: the entries on (sess_on), in entry order,
-// each its next_rows rows (its bonus token, then its drafts) at next_pos0 .., with its slot (sess_slot)
-// and its entry index in sess[]; the entries past R repeat the last row's (tokens 0); row0[k] entry k's
+// each its next_rows rows (its bonus token, then its drafts) at next_pos0 .., with its slot (sess_slot), its
+// YaRN factor (sess_fac) and its entry index in sess[]; the entries past R repeat the last row's; row0[k] entry k's
 // first row (an entry off: where it would have started). Returns R, which the host keeps within
 // kMaxRows (the entries' caps) and above 0 (it launches with an entry on).
 __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss, int* row0) {
@@ -62,6 +62,7 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
       d.tokens[R] = ss[k].next_tok[j];
       d.pos[R] = ss[k].next_pos0 + j;
       d.slot[R] = d.sess_slot[k];
+      d.fac[R] = d.sess_fac[k];
       d.sess[R] = k;
     }
   }
@@ -71,6 +72,7 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
   for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's (wide64: its token too, so that a
     d.tokens[r] = d.tokens[R - 1];      // wide bucket's pad rows compute row R - 1's values and add no experts)
     d.pos[r] = d.pos[R - 1], d.slot[r] = d.slot[R - 1], d.sess[r] = d.sess[R - 1];
+    d.fac[r] = d.fac[R - 1];
   }
   return R;
 }

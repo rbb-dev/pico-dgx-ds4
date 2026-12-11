@@ -15,8 +15,8 @@ __global__ void __launch_bounds__(128) emit_kernel(const float* kv, const float*
                                                    const int* nrows, int row_base) {
   const int r = blockIdx.x;
   if (nrows && r >= *nrows - row_base) return;  // wide64: a pad row
-  emit_row(r, r > 0 && same_session(carry.slot, r - 1, r), kv, score, pos, w, carry_at(carry, r), table, ckv_at(ckv, r),
-           ik_at(ik, r), dbg_latent, dbg_base);
+  emit_row(r, r > 0 && same_session(carry.slot, r - 1, r), kv, score, pos, w, carry_at(carry, r), table, rope_off(table, r),
+           ckv_at(ckv, r), ik_at(ik, r), dbg_latent, dbg_base);
 }
 
 // keep the last (up to) 16 rows' ratio-2 projections, by position

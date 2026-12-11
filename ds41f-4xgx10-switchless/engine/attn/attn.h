@@ -10,6 +10,12 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#ifdef __CUDACC__
+#define ATTN_HD __host__ __device__
+#else
+#define ATTN_HD
+#endif
+
 namespace attn {
 
 inline constexpr int kDim = 5120;      // model width
@@ -53,15 +59,34 @@ struct RopeParams {
 RopeParams rope_params(bool compressed, int factor);
 
 // How a kernel gets its rotation: from a table (table non-null: entry [position][pair], the table builder's
-// output) or computed from (position, pair) by rope_calc.cuh with `p` (table null). A launch has one Rope, so
-// all its rows share the YaRN factor; the two forms give the same bits (rope_calc.cuh).
+// output) or computed from (position, pair) by rope_calc.cuh with `p` (table null); the two forms give the same bits
+// (rope_calc.cuh). roff (device, rows as pos; null: none): each row's offset into the table, read only with a table: row
+// r at position t reads the table's row t + roff[r]. A decode step's YaRN table carries one (the factor-16 table and its
+// tail, rope_tail below), so its rows may have different YaRN factors; the kernels that read it are the main model's decode
+// ones (kv_write, compressor_emit, index_dense, index_dense_blocks, sparse_attn, rope_rows). Without an offset all of a
+// launch's rows share the YaRN factor of its table or its p.
 struct Rope {
   const float2* table = nullptr;
   RopeParams p{};
+  const int* roff = nullptr;
   Rope() = default;
   Rope(const float2* t) : table(t) {}
   Rope(const RopeParams& q) : p(q) {}
 };
+// The YaRN table's tail: kRopeTailRows rows per step entry past the rows of its own positions, where a step writes the
+// rotations of its entries of factors 32 and 64 (rope_tail) and those entries' offsets (Rope::roff) point. An entry reads
+// its rotation at two positions only, pos - 1 and pos (the compressor's entry of a ratio-2 layer is at pos - 1, every other
+// rotation at pos): entry e's are rows tail + 2e and tail + 2e + 1, so its offset is rope_tail_off(tail, e, pos).
+inline constexpr int kRopeTailRows = 2;
+ATTN_HD inline int rope_tail_off(int tail, int e, int pos) { return tail + kRopeTailRows * e - (pos - 1); }
+// freq [3][32]: rope_freq (rope_calc.cuh) of the YaRN rotation at factors 16, 32 and 64, made by the device once (the
+// bits rope_cs computes from).
+void rope_freqs(float* freq, cudaStream_t s);
+// The tail rows of a step's entries [0, *rows) (rows: device, at most max_rows) whose factor fac[e] is 32 or 64:
+// table[tail + 2e + j] = rope_cs(rope_params(true, fac[e]), pos[e] - 1 + j, pair) for j = 0, 1, from freq (rope_freqs).
+// Entries of factor 16 and entries past *rows write nothing.
+void rope_tail(float2* table, int tail, const float* freq, const int* pos, const int8_t* fac, const int* rows, int max_rows,
+               cudaStream_t s);
 // The computed YaRN rotation (theta 1.6e5) at factor 16, 32 or 64: no table memory at any window.
 Rope rope_yarn_calc(int factor);
 // The computed plain rotation (theta 1e4, no YaRN: the factor does not enter): no table memory at any window; the

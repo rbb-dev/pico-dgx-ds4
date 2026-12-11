@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 #include "model/spec_batch.h"
 
@@ -42,6 +43,8 @@ int lone_rows(int R, const int32_t* fb, const int32_t* tok, bool verify) {
 }  // namespace
 
 static_assert(kMaxSess == 32, "RED: a step takes up to 32 entries (the head's kMaxSess was 16)");
+constexpr int kRopeRowsTest = 2;  // an entry's rows of the YaRN table's tail (attn.h kRopeTailRows), written out
+static_assert(attn::kRopeTailRows == kRopeRowsTest, "the tail's rows per entry");
 
 int main() {
   // the draft pass's bodies: one for every count 1 .. 32, no padded body (a repeated entry's writes are not shown to be the same bits)
@@ -319,6 +322,81 @@ int main() {
       check(v[k].row0 == rr && v[k].step_rows == 1 && v[k].rows == 1 && v[k].pos0 == g.pos[rr] && v[k].bonus == fb[rr],
             "given: one final row per entry", it);
       ++rr;
+    }
+  }
+  // StepIn::fac and roff (ops::rope_offsets): an entry of factor 16 reads the table at its own positions (offset 0); an entry of
+  // factor 32 or 64 reads its positions pos - 1 and pos at its own two tail rows; the entries past rows take the last row's
+  // offset; a factor-16 entry past the table's positions is refused. A batch verify step lays the factors out with its rows.
+  {
+    const int tail = 1048576 + 4096;  // the served table's positions (attn::rope_table_rows at 1M and more)
+    for (int it = 0; it < 200; ++it) {
+      StepIn d{};
+      const int R = 1 + (int)(rnd() % kMaxRows);
+      d.rows = R;
+      for (int r = 0; r < kMaxRows; ++r) {
+        const int q = std::min(r, R - 1);
+        if (r < R) {
+          const int f = 16 << (rnd() % 3);
+          d.fac[r] = (int8_t)f;
+          d.pos[r] = f == 16 ? (int)(rnd() % tail) : 1 + (int)(rnd() % (65536 * f - 1));
+        } else {
+          d.fac[r] = d.fac[q], d.pos[r] = d.pos[q];  // the hosts' and the device's layouts: the entries past rows repeat the last row
+        }
+      }
+      check(rope_offsets(d, tail), "offsets: every factor-16 entry within the table is taken", it);
+      bool own = true, tailrows = true, pads = true;
+      std::vector<int> used;
+      for (int r = 0; r < R; ++r) {
+        if (d.fac[r] == 16) {
+          own = own && d.roff[r] == 0;
+          continue;
+        }
+        const int lo = d.pos[r] - 1 + d.roff[r], hi = d.pos[r] + d.roff[r];  // the rows its two positions read
+        tailrows = tailrows && lo == tail + kRopeRowsTest * r && hi == lo + 1;
+        used.push_back(lo), used.push_back(hi);
+      }
+      for (int r = R; r < kMaxRows; ++r) pads = pads && d.roff[r] == d.roff[R - 1];
+      std::sort(used.begin(), used.end());
+      const bool distinct = std::adjacent_find(used.begin(), used.end()) == used.end();
+      bool inside = true;
+      for (int u : used) inside = inside && u >= tail && u < tail + kRopeRowsTest * kMaxRows;
+      check(own, "offsets: an entry of factor 16 has offset 0 (today's table addresses)", it);
+      check(tailrows, "offsets: an entry of factor 32 / 64 reads pos - 1 and pos at tail + 2e and tail + 2e + 1", it);
+      check(distinct && inside, "offsets: no two entries share a tail row, every one within the tail", it);
+      check(pads, "offsets: the entries past rows take the last row's offset", it);
+    }
+    {  // the refusal (the input kernel's check): a factor-16 entry at the table's last position is taken, one past it is not
+      StepIn d{};
+      d.rows = 2;
+      for (int r = 0; r < kMaxRows; ++r) d.fac[r] = 16, d.pos[r] = r == 0 ? 5 : tail - 1;
+      check(rope_offsets(d, tail), "offsets: a factor-16 entry at the table's last position is taken", 0);
+      for (int r = 1; r < kMaxRows; ++r) d.pos[r] = tail;
+      check(!rope_offsets(d, tail), "offsets: a factor-16 entry past the table is refused (it would read the tail or past it)", 0);
+      for (int r = 1; r < kMaxRows; ++r) d.fac[r] = 32;
+      check(rope_offsets(d, tail) && d.roff[1] == tail + 2 - (tail - 1), "offsets: the same position at factor 32 reads its tail rows", 0);
+    }
+    {  // a batch verify step: each entry's factor (sess_fac) goes to its rows, the pad rows repeat the last; then the offsets
+      StepIn d{};
+      SpecState ss[kMaxSess]{};
+      const int ns = 4, facs[ns] = {16, 64, 32, 16};
+      d.nsess = ns, d.spec = kSpecVerify, d.sbatch = 1;
+      for (int k = 0; k < ns; ++k) {
+        d.sess_on[k] = 1, d.sess_slot[k] = k + 1, d.sess_fac[k] = (int8_t)facs[k];
+        ss[k].next_rows = 1 + k;
+        ss[k].next_pos0 = facs[k] == 16 ? 1000 * (k + 1) : 2000000 + 1000 * k;
+      }
+      int row0[kMaxSess];
+      const int R = spec_batch_layout(d, ss, row0);
+      bool ok = R == 10;
+      for (int k = 0; k < ns; ++k)
+        for (int j = 0; j < ss[k].next_rows; ++j) ok = ok && d.fac[row0[k] + j] == facs[k];
+      for (int r = R; r < kMaxRows; ++r) ok = ok && d.fac[r] == d.fac[R - 1];
+      check(ok, "layout: each row carries its entry's factor, the pad rows the last row's", 0);
+      check(rope_offsets(d, tail), "layout: the offsets of a mixed step", 0);
+      bool offs = true;
+      for (int r = 0; r < R; ++r)
+        offs = offs && (d.fac[r] == 16 ? d.roff[r] == 0 : d.pos[r] + d.roff[r] == tail + kRopeRowsTest * r + 1);
+      check(offs, "layout: factor-16 rows at their own positions, the others at their tail rows", 0);
     }
   }
   std::printf("spec_batch_test: %d checks over %d iterations, %d failed\n", checks, kIters, fails);

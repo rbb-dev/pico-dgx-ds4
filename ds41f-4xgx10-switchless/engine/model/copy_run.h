@@ -49,8 +49,8 @@ CPY_HD inline int copy_fit(int n, int xb) {
   return n;
 }
 
-// The cursor of one unit (device memory, beside the learner's record). cur: the mirror index of the token predicted for the
-// position after the bonus (0: none; a source token is never at index 0, a match ends at kOrder - 1 or later); len: the tokens in a
+// The cursor of one unit (device memory, beside the learner's record). cur: the position (absolute, read through the unit's ring)
+// of the token predicted for the position after the bonus (0: none; a source token is never at 0, a match ends at kOrder - 1 or later); len: the tokens in a
 // row that matched behind it; pos: the bonus' position when the cursor was last brought up to date (a cursor whose step was run by
 // another graph does not match the next step's first row and is dropped); idx: the ladder's rung (0 / 1 / 2: at most 7 / 31 / 63
 // drafts); fails: long steps not accepted whole since the last that was (at most 3).
@@ -65,15 +65,16 @@ CPY_HD inline void run_drop(Run& r) { r.cur = 0, r.len = 0; }
 // A request's first spec step (a given step) starts the unit over.
 CPY_HD inline void run_reset(Run& r) { r = Run{}; }
 
-// The tokens the step emitted past its first row, then its bonus, walk the cursor while each equals the source's token. tok /
-// known: the unit's mirror and the positions it holds; pos0: the step's first row's position (= the bonus the cursor was left at);
-// rows: the step's tokens (rows[0] is that bonus, rows[1 .. count) the accepted drafts); count: the tokens it emitted.
-CPY_HD inline void run_walk(Run& r, const int32_t* tok, int known, int pos0, const int32_t* rows, int count, int32_t bonus) {
+// The tokens the step emitted past its first row, then its bonus, walk the cursor while each equals the source's token. u: the
+// unit's mirror and the positions it holds (a source position the ring no longer holds drops the cursor); pos0: the step's first
+// row's position (= the bonus the cursor was left at); rows: the step's tokens (rows[0] is that bonus, rows[1 .. count) the
+// accepted drafts); count: the tokens it emitted.
+CPY_HD inline void run_walk(Run& r, const Unit& u, int pos0, const int32_t* rows, int count, int32_t bonus) {
   if (r.cur <= 0) return run_drop(r);
   if (r.pos != pos0) return run_drop(r);
   for (int j = 1; j <= count; ++j) {
     const int32_t t = j < count ? rows[j] : bonus;
-    if (r.cur >= known || tok[r.cur] != t) return run_drop(r);
+    if (!held(u, r.cur) || tok_at(u, r.cur) != t) return run_drop(r);
     ++r.cur, ++r.len;
   }
 }
@@ -113,10 +114,10 @@ CPY_HD inline int run_plan(const Run& r, const Unit& u, int P, int room, int xb,
   if (n > room) n = room;
   if (n <= kMaxDrafts) return 0;
   int c = 0;
-  while (c < n && valid_token(u.tok[r.cur + c])) ++c;
+  while (c < n && held(u, r.cur + c) && valid_token(tok_at(u, r.cur + c))) ++c;
   n = copy_fit(c, xb);
   if (n <= kMaxDrafts) return 0;
-  for (int j = 0; j < n; ++j) out[j] = u.tok[r.cur + j];
+  for (int j = 0; j < n; ++j) out[j] = tok_at(u, r.cur + j);
   return n;
 }
 
@@ -128,7 +129,7 @@ CPY_HD inline int run_step(Run& r, const Unit& u, bool verify, int pos0, int ste
   if (!verify) {
     run_reset(r);
   } else {
-    run_walk(r, u.tok, u.len, pos0, rows, count, bonus);
+    run_walk(r, u, pos0, rows, count, bonus);
     run_ladder(r, step_rows, count, cap, enter);
   }
   run_find(r, u, P);
@@ -149,15 +150,15 @@ CPY_HD inline bool block_runs(const Run& r, int accepted, int dyn) {
 
 // The decision of one step's draft pass, as k_spec_dyn takes it (DSGB10_DRAFT_DYN=dyn): the cursor as the step before left it (rec,
 // not changed: k_spec_next brings the unit's own up to date) is walked over this step's tokens the way run_step walks it, and the
-// block runs when enough drafts were accepted and no cursor is live at the bonus. tok / known: the unit's mirror and the positions
-// it holds before this step's tokens; verify: a verify step (a given step starts the cursor over); pos0 / rows / count / bonus: the
+// block runs when enough drafts were accepted and no cursor is live at the bonus. u: the unit's mirror and the positions it holds
+// before this step's tokens; verify: a verify step (a given step starts the cursor over); pos0 / rows / count / bonus: the
 // step just verified. A match that only run_find finds after the step's tokens are appended is not seen here.
-CPY_HD inline bool block_step(const Run& rec, const int32_t* tok, int known, bool verify, int pos0, const int32_t* rows, int count,
+CPY_HD inline bool block_step(const Run& rec, const Unit& u, bool verify, int pos0, const int32_t* rows, int count,
                               int32_t bonus, int dyn) {
   const int accepted = count - 1;
   if (accepted < dyn) return false;
   Run r = rec;
-  if (verify) run_walk(r, tok, known, pos0, rows, count, bonus);
+  if (verify) run_walk(r, u, pos0, rows, count, bonus);
   else run_reset(r);
   return block_runs(r, accepted, dyn);
 }

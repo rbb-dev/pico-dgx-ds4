@@ -1,6 +1,7 @@
 // turns.h against a model of serve.cpp's run(): the line of waiting requests, each run taking the first request's
 // factor (the others set aside to the front, in their order), then turn-ended requests to the back and paused ones to
 // the front. The ends follow what two factor-64 requests with drafts do: one ends its turn, the last one left pauses.
+// simulate_mix: the same line with runs of every factor (DSGB10_YARN_MIX, the default) and the control (=0).
 // Host only: no engine, no GPU.
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +45,41 @@ std::vector<int> simulate(std::deque<R> line, int runs, bool lead) {
     last_fac = fl[0].fac;
     for (const R& f : fl) ++ran[f.id];
     // the ends: alone, a request ends its turn; two together, the first ends its turn and the last one left pauses
+    std::vector<R> paused;
+    for (size_t k = 0; k < fl.size(); ++k) {
+      const bool pauses = fl.size() > 1 && k == 1;
+      if (pauses) paused.push_back(fl[k]);
+      else line.push_back(fl[k]);
+    }
+    for (auto it = paused.rbegin(); it != paused.rend(); ++it) line.push_front(*it);
+  }
+  return ran;
+}
+
+// serve.cpp run() as it forms runs now: with mix (DSGB10_YARN_MIX unset) a run takes the flights of every factor in line order
+// (turns::same_run), no lead; without (DSGB10_YARN_MIX=0) the first one's factor only, with the lead (the factors take turns).
+// The same ends as simulate(). Returns how many runs each request took part in; *mixed_runs: how many runs held two factors.
+std::vector<int> simulate_mix(std::deque<R> line, int runs, bool mix, int* mixed_runs) {
+  std::vector<int> ran(16, 0);
+  int last_fac = 0;
+  *mixed_runs = 0;
+  for (int r = 0; r < runs; ++r) {
+    if (!mix) turns::lead_other_factor(line, last_fac, [](const R& x) { return x.fac; });
+    std::vector<R> fl, later;
+    while (!line.empty()) {
+      R f = line.front();
+      line.pop_front();
+      if (!fl.empty() && !turns::same_run(fl[0].fac, f.fac, mix)) {
+        later.push_back(f);
+        continue;
+      }
+      fl.push_back(f);
+    }
+    for (auto it = later.rbegin(); it != later.rend(); ++it) line.push_front(*it);
+    last_fac = fl[0].fac;
+    bool two = false;
+    for (const R& f : fl) ++ran[f.id], two |= f.fac != fl[0].fac;
+    *mixed_runs += two;
     std::vector<R> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       const bool pauses = fl.size() > 1 && k == 1;
@@ -444,6 +480,29 @@ int main() {
     double t1 = 0, g1 = 0;
     turns::reader_token(t1, g1, false, 50.0, 50.2);
     check(t1 == 50.0 && g1 == 0, "a first read: its first token, no gap");
+  }
+  // ---- runs of mixed YaRN factors (DSGB10_YARN_MIX) ----
+  {
+    check(turns::yarn_mix_from(nullptr) && turns::yarn_mix_from("1") && turns::yarn_mix_from(""), "YARN_MIX: on unless set to 0");
+    check(!turns::yarn_mix_from("0"), "YARN_MIX=0: the control, one factor a run");
+    check(turns::same_run(16, 64, true) && turns::same_run(64, 32, true), "mix: a request of any factor joins the run");
+    check(!turns::same_run(16, 64, false) && turns::same_run(64, 64, false), "control: only the first request's factor joins");
+    // the line of the starvation test above: two factor-64 requests and one of factor 16
+    int mr = 0;
+    const auto ran = simulate_mix(mixed, 100, true, &mr);
+    std::printf("     mix: factor 64 ran %d and %d runs, factor 16 ran %d of 100; %d runs held two factors\n", ran[0], ran[1], ran[2], mr);
+    check(ran[0] == 100 && ran[1] == 100 && ran[2] == 100, "mix: every request decodes in every run (no turns between factors)");
+    check(mr == 100, "mix: every run holds both factors");
+    const auto ctl = simulate_mix(mixed, 100, false, &mr);
+    check(ctl[2] == 50 && ctl[0] == 50 && ctl[1] == 50, "control (YARN_MIX=0): the factors take turns, as with the lead above");
+    check(mr == 0, "control: no run holds two factors");
+    const auto three = simulate_mix({{0, 64}, {1, 64}, {2, 32}, {3, 16}}, 99, true, &mr);
+    check(three[0] == 99 && three[1] == 99 && three[2] == 99 && three[3] == 99, "mix, three factors: all four requests in every run");
+    const std::vector<R> w = {{0, 64}, {1, 64}, {2, 64}, {3, 16}};
+    const auto fac = [](const R& x) { return x.fac; };
+    check(turns::waiting_groups(w, 16, fac, true) == 1, "mix: four waiters of two factors in sets of 16 are one group");
+    check(turns::waiting_groups(w, 2, fac, true) == 2, "mix: four waiters in sets of 2 are two groups");
+    check(turns::waiting_groups(w, 16, fac, false) == 2, "control: one group a factor at least");
   }
   std::printf("%s\n", fails ? "turns_test FAILED" : "turns_test passed");
   return fails ? 1 : 0;

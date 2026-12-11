@@ -1,6 +1,7 @@
 // The turns' line between runs: which waiting request leads the next run, how long a turn is, when a freed seat is worth a
-// new run (no engine state; tested by tests/turns_test.cpp). A run's rows share one YaRN factor (the kernels rotate a step's
-// rows by one table), so requests of different factors cannot decode together and take turns instead.
+// new run (no engine state; tested by tests/turns_test.cpp). A run takes requests of any YaRN factor (a step rotates each
+// of its rows by its own factor: model::ops::StepIn::fac); DSGB10_YARN_MIX=0 (a test control) keeps one factor a run, the
+// factors taking turns (yarn_mix, same_run, lead_other_factor, waiting_groups).
 //
 // The default rule (the turn rule, serve.cpp): the request longest without a token decodes first; a turn is a number of
 // steps, the same for every entry, derived from one bound (the longest a request may go without a token while others
@@ -12,6 +13,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <tuple>
@@ -19,8 +22,18 @@
 
 namespace turns {
 
-// Before a run: when a request of another factor than the last run's waits, the first such request leads the run, so
-// the factors alternate. Without it a request paused part-way through its turn (with drafts, the last row of a batch
+// DSGB10_YARN_MIX: unset or anything but "0", a run's requests may have different YaRN factors; "0" (the A/B's control): a run
+// holds one factor and the factors take turns. Read once.
+inline bool yarn_mix_from(const char* e) { return !(e && std::strcmp(e, "0") == 0); }
+inline bool yarn_mix() {
+  static const bool on = yarn_mix_from(std::getenv("DSGB10_YARN_MIX"));
+  return on;
+}
+// Whether a request of factor `fac` joins a run whose first request has factor `first`: any factor with mix, else its own only.
+inline bool same_run(int first, int fac, bool mix) { return mix || fac == first; }
+
+// Before a run without mix (a run of one factor): when a request of another factor than the last run's waits, the first such
+// request leads the run, so the factors alternate. Without it a request paused part-way through its turn (with drafts, the last row of a batch
 // whose others ended their turn pauses to go on alone), which goes back to the front of the line, leads every run at
 // its factor, and a request of another factor runs only when every request of that factor ends its turn in the same
 // run. Requests of the same factor keep their order; with one factor waiting, nothing moves.
@@ -68,13 +81,13 @@ void insert_by_gap(Line& line, Item&& f, KeyOf key_of) {
   line.insert(it, std::forward<Item>(f));
 }
 
-// The groups the waiting requests make for the turns: per YaRN factor, the requests in sets of `cap` (a run's size).
-// A run's rows share one factor, so each factor waiting is at least one group.
+// The groups the waiting requests make for the turns: the requests in sets of `cap` (a run's size). With mix, one line of
+// every factor; without, per YaRN factor (a run's rows then share one factor, so each factor waiting is at least one group).
 template <class Line, class FacOf>
-int waiting_groups(const Line& waiting, size_t cap, FacOf fac_of) {
+int waiting_groups(const Line& waiting, size_t cap, FacOf fac_of, bool mix = false) {
   if (cap == 0) return 0;
   std::map<int, size_t> n;
-  for (const auto& f : waiting) ++n[fac_of(f)];
+  for (const auto& f : waiting) ++n[mix ? 0 : fac_of(f)];
   int g = 0;
   for (const auto& kv : n) g += (int)((kv.second + cap - 1) / cap);
   return g;

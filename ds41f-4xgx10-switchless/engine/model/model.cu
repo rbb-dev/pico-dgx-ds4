@@ -301,6 +301,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi));
   CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, pri_hi));
   CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, pri_hi));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&sr, cudaStreamNonBlocking, pri_hi));
   if (opt.l2pf) {
     CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, pri_hi));
     l2s = dalloc<dsk::L2pfState>(1);
@@ -426,15 +427,17 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     route_f = fopen(rd, "wb");
     if (!route_f) die("model: DSGB10_ROUTE_DUMP %s", rd);
   }
-  // The YaRN layers' rotation at factor 16 is a table; at 32 and 64 it is computed by the kernels from (position, factor).
-  // The plain rotation (layers 0-1 and the drafter) is always computed (attn.h Rope: the same bits as a table), so no
-  // table is taken for it.
+  // The YaRN layers' rotation at factor 16 is a table; at 32 and 64 a step's rows read theirs from the table's tail, which the
+  // step writes (forward_rows), and a prefill computes it from (position, factor). The plain rotation (layers 0-1 and the
+  // drafter) is always computed (attn.h Rope: the same bits as a table), so no table is taken for it.
   if (rank == 0)
     std::printf("model: plain RoPE computed, no table: %.2f GiB a rank not taken\n",
                 (double)attn::rope_table_rows(opt.max_ctx, 8) * 32 * sizeof(float2) / (1024.0 * 1024.0 * 1024.0));
   rope_y16_rows = attn::rope_table_rows(opt.max_ctx);
-  rope_y16 = dalloc<float2>((size_t)rope_y16_rows * 32);
+  rope_y16 = dalloc<float2>(((size_t)rope_y16_rows + (size_t)attn::kRopeTailRows * kMaxRows) * 32);
   attn::rope_table_build(rope_y16, rope_y16_rows, true, 16, st);
+  rope_freq_d = dalloc<float>(3 * 32);
+  attn::rope_freqs(rope_freq_d, st);
   // Serving past 1M opens the windows of factors 32 and 64 when a request first needs them (window.cu): what is made
   // here is what factor 16's window of 1,048,576 positions needs, whatever --max-ctx is.
   lazy_win = opt.pool_one_line && opt.max_ctx > 65536 * 16;
@@ -499,6 +502,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   in_d = dalloc<ops::StepIn>(1);
   tok_d = in_d->tokens;
   pos_d = in_d->pos;
+  roff_d = in_d->roff;
   in_ctr = dalloc<uint32_t>(1);
   fb = dalloc<int32_t>(kMaxRows);
   emb_slot = dalloc<bf16>((size_t)kMaxRows * kDim);
@@ -532,6 +536,7 @@ Model::Impl::~Impl() {
   for (auto& g : graphs) cudaGraphExecDestroy(g.second);
   cudaStreamDestroy(sa);
   cudaStreamDestroy(sb);
+  cudaStreamDestroy(sr);
 }
 
 void Model::Impl::dump(Sink* sink, int L, const char* name, int pos0, int R, const void* dev, size_t row_bytes) {
@@ -1022,7 +1027,7 @@ void Model::Impl::indexer(int L, int R, int ctx) {
     const uint16_t* iq = U(iqpre) + (size_t)r0 * kIdxQ;
     const float* wp = wproj + (size_t)r0 * kIdxHeads;
     if (reindex(L)) {
-      attn::index_dense_blocks(iq, wp, pos_d + r0, yarn(), m, ratio, ik, pool + (size_t)r0 * kPoolBlocks, kPoolBlocks,
+      attn::index_dense_blocks(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, pool + (size_t)r0 * kPoolBlocks, kPoolBlocks,
                                scan().keys, scan().stride, top, dense_scratch, true, st);
       continue;
     }
@@ -1034,7 +1039,7 @@ void Model::Impl::indexer(int L, int R, int ctx) {
       const attn::IndexSel ctop{kIdxTopk, cand_pos + rank * t, cand_key + rank * t, kIdxTopk};
       const attn::IndexSel cpool = L == 20 ? attn::IndexSel{kPoolBlocks, pcand_pos + rank * p, pcand_key + rank * p, kPoolBlocks}
                                            : attn::IndexSel{};
-      attn::index_dense(iq, wp, pos_d, yarn(), R, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
+      attn::index_dense(iq, wp, pos_d, yarn_step(0), R, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
                         scan().stride / 8, ctop, cpool, dense_scratch, true, st, -1, rank, kRanks);
       // each rank's own quarter is in place: segment bytes a rank are R rows of 512 positions (4 B) and keys (2 B) and, on layer 20,
       // of 2,048 pool blocks (4 B) and keys (2 B): all multiples of 16
@@ -1047,7 +1052,7 @@ void Model::Impl::indexer(int L, int R, int ctx) {
                          L == 20 ? pcand_key : nullptr, kRanks * kPoolBlocks, ps, true, st, kRanks);
       continue;
     }
-    attn::index_dense(iq, wp, pos_d + r0, yarn(), m, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
+    attn::index_dense(iq, wp, pos_d + r0, yarn_step(r0), m, ratio, ik, ctx / ratio, scan().keys, scan().stride, scan().bkeys,
                       scan().stride / 8, top, ps, dense_scratch, true, st);
   }
 }
@@ -1127,7 +1132,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   fork(sa);
   ops::mix_ranks(amix, R, w.hc_scale[0], w.hc_base[0], a_pre, a_post, a_comb, sa);
   // window KV and compressed KV on the side; q_norm + wq_b (+ the indexer's wq_b) in one launch
-  const attn::Rope tab = L < 2 ? plain() : yarn();
+  const attn::Rope tab = L < 2 ? plain() : yarn_step(0);
   const attn::Window win = step_win(L);
   fork(sb);
   attn::kv_write(U(kvx), U(w.kv_norm), pos_d, tab, win, nullptr, R, sb, R > kDecodeRows ? &in_d->rows : nullptr);
@@ -1144,7 +1149,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       if (cc.slot) cc.slot += r0;
       if (ck.slot) ck.slot += r0;
       attn::compressor_emit(ckvf + (size_t)r0 * kHead, cscf + (size_t)r0 * kHead, pos_d + r0, std::min(kDecodeRows, R - r0),
-                            cw, ca, yarn(), cc, ck, nullptr, 0, sb, R > kDecodeRows ? &in_d->rows : nullptr, r0);
+                            cw, ca, yarn_step(r0), cc, ck, nullptr, 0, sb, R > kDecodeRows ? &in_d->rows : nullptr, r0);
     }
     if (g_xbody && mh_on && ncomp == 2 && R > kDecodeRows) spec_copy_save(k, R, sb);  // long copy steps (spec.cu): the projections the carries are repaired from
   }
@@ -1435,6 +1440,8 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
   in.nsess = 1;
   in.step = (uint32_t)n;
   in.sbatch = 0;
+  const int f = slot_fac[cur_slot];
+  step_rope(in, [&](int) { return f; });
   return in;
 }
 
@@ -1502,7 +1509,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
     pos_last = std::max(pos_last, b.pos[r]);
   }
   for (int r = 0; r < R; ++r) ensure_mapped(b.slot[r], b.pos[r]);  // every row's slot, before any work is queued
-  sf = factor_of_slots(b.slot, R);  // for this step's launch or capture; use_slot / launch put the current slot's back
+  sf = level_of_slots(b.slot, R);  // for this step's launch or capture; use_slot / launch put the current slot's back
   if (device_tokens && (b.flags & ~kFlagProfile)) die("model: golden checks need the batch step's tokens");
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);  // its StepIn slot has been read
@@ -1517,6 +1524,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   in.nsess = b.nsess;
   in.step = (uint32_t)n;
   in.sbatch = 0;
+  step_rope(in, [&](int r) { return slot_fac[b.slot[std::min(r, R - 1)]]; });
   if (store) {
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;
@@ -1535,12 +1543,9 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   return run_step(n, R, scan_ctx(pos_last), b.flags, b.sink, b.pos[0]);
 }
 
-int Model::Impl::factor_of_slots(const int32_t* slots, int n) const {
-  const int f = slot_fac[slots[0]];
-  for (int r = 1; r < n; ++r)
-    if (slot_fac[slots[r]] != f)
-      die("model: a step mixes YaRN factors (slot %d: %d, slot %d: %d); the server never batches them", slots[0], f,
-          slots[r], slot_fac[slots[r]]);
+int Model::Impl::level_of_slots(const int32_t* slots, int n) const {
+  int f = 16;
+  for (int r = 0; r < n; ++r) f = std::max(f, slot_fac[slots[r]]);
   return f;
 }
 
@@ -1613,11 +1618,11 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
 }
 
 cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
-  const auto key = std::make_tuple(R, ctx, sf);  // the captured kernels' parameters bake the factor
+  const auto key = std::make_tuple(R, ctx, sf);  // the level: its scan buffers, the scans' split and the tail's writes are baked
   const auto it = graphs.find(key);
   if (it != graphs.end()) return it->second;
-  // a plain step graph of a factor above 16 is its window's (win_graphs_drop frees it at the close): the window's class; a graph
-  // of factor 16 keeps the scope the caller is in
+  // a plain step graph of a level above factor 16's is its window's (win_graphs_drop frees it at the close): the window's class; a
+  // graph of level 0 keeps the scope the caller is in
   std::optional<alloc_seal::Scoped> seal;
   if (sf > 16) seal.emplace(alloc_seal::kRegion);
   cudaGraph_t g;
@@ -1898,9 +1903,18 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   if ((size_t)R * kDim * 2 <= ch.cap) comm::allreduce_bf16(ch, emb_slot, emb_slot, (size_t)R * kDim, st);
   else comm::allreduce_bulk_bf16(ch, emb_slot, emb_slot, (size_t)R * kDim, st);
   ops::embed_fan(emb_slot, R, x, pm[0], st);
+  // A step above level 0 may hold rows of factors 32 and 64: their rotations go into the YaRN table's tail (attn::rope_tail) on
+  // sr, beside layers 0-1, which rotate with the computed plain rotation and read no table; joined before layer 2's attention,
+  // the tail's first reader. A step of level 0 has no such row and writes nothing.
+  bool tail = sf > 16;
+  if (tail) {
+    fork(sr);
+    attn::rope_tail(rope_y16, rope_y16_rows, rope_freq_d, pos_d, in_d->fac, &in_d->rows, R, sr);
+  }
   // Each sublayer starts from yraw, its input collapsed by the pre mix but not yet normed: the
   // all-reduce kernel ending the previous sublayer makes it; here only where the stream changed since.
   for (int L = opt.first_layer; L < opt.n_layers; ++L) {
+    if (tail && L >= 2) join(sr), tail = false;
     bool fresh = L == opt.first_layer;
     if (inj && L > 0) {  // golden block inputs
       inject(sink, L, "x", pos0, R, x, kHcDim * 2);
@@ -1917,6 +1931,7 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     attention(L, R, ctx, dumps, sub_in, sink, pos0);
     ffn(L, R, dumps, sink, pos0);
   }
+  if (tail) join(sr);  // a model of fewer than three layers
   // sc is joined only when this forward forked it: a join of a stream with no captured work ends a graph capture (12-07, the build with
   // DSGB10_L2PF_MAXR: "join(sc) on a stream with no captured work" at the start), and DSGB10_L2PF_SKIP can skip every window of a step
   if (sc && sc_live) join(sc);

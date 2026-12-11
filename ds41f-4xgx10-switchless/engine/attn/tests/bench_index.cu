@@ -31,8 +31,11 @@
 // 'whole 1st': the whole scan timed right after the case is built, before the host checks and the split's buffers; 'whole': timed after them.
 // whether each split's merged picks equal the whole scan's (positions and keys, the pool's too; the whole scan against index_fused
 // and a host top-k too), and the fastest of the three whose picks are equal. Exit 1 when any picks differ.
+// --stride N: the score buffers' keys a row (keys_stride; block maxima N / 8) at least N, as the engine's window level sizes
+// them whatever the step's context (model window.cu scan_stride_of: 1,048,576 at factor 16, 2,097,152 at 32, 4,194,304 at 64); past
+// 1,048,576 index_dense takes its wide instance (indexer.cu dense_kernel). Default: the context's scan.
 //   bench_index [--iters N] [--iqm] [--rows 1,6] [--sessions 1,4] [--table] [--equal] [--split P] [--part dense|fused|both]
-//               [--sweep] [--dump DIR] [--seed0 N] ctx...
+//               [--sweep] [--dump DIR] [--seed0 N] [--stride N] ctx...
 #include <algorithm>
 #include <filesystem>
 #include <random>
@@ -59,6 +62,7 @@ int g_split = 0;
 int g_part = 0;        // --part: 0 fused, 1 dense, 2 both (what scans a split's part)
 bool g_sweep = false;  // --sweep       // --split P: the decode scan split by positions over P ranks (P >= 2), timed and compared
 bool g_equal = false;  // --equal: every key of a row scores the same (one bin holds the whole scan: the counters' limit)
+int g_stride = 0;      // --stride: the score buffers' keys a row, at least (the engine's window level)
 std::string g_dump = ".";  // --dump: where a case that differs keeps its outputs
 bool g_keep_all = false;   // --keep-all: every case keeps them
 Dev<uint8_t> g_flush;
@@ -100,7 +104,7 @@ struct Case {
       : rows(rows_), ratio(ratio_), ctx(ctx_), sessions(sessions_), pool(pool_), blk(blk_) {
     const int bucket = (ctx + kBucket - 1) / kBucket * kBucket;  // the step's last position is ctx - 1
     max_scan = blk ? kPool * 8 : bucket / ratio;
-    kstride = (max_scan + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
+    kstride = (std::max(max_scan, blk ? 0 : g_stride) + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
     const int rs = rows / sessions;  // rows per session
     std::vector<int> h(rows), hs(rows);
     for (int r = 0; r < rows; ++r) h[r] = ctx - rs + r % rs, hs[r] = sessions - 1 - r / rs;
@@ -427,6 +431,7 @@ int main(int argc, char** argv) {
     else if (a == "--iqm") g_iqm = true;
     else if (a == "--table") g_table = true;
     else if (a == "--equal") g_equal = true;
+    else if (a == "--stride" && i + 1 < argc) g_stride = std::atoi(argv[++i]);
     else if (a == "--split" && i + 1 < argc) g_split = std::atoi(argv[++i]);
     else if (a == "--part" && i + 1 < argc) {
       const std::string v = argv[++i];
@@ -460,6 +465,8 @@ int main(int argc, char** argv) {
   std::printf("%s: %d SMs, L2 %d MB; %s of %d launches, each after an L2 flush (us)%s\n", prop.name,
               prop.multiProcessorCount, prop.l2CacheSize >> 20, g_iqm ? "interquartile mean" : "median", g_iters,
               g_table ? "; slot tables for one session too" : "");
+  if (g_stride > 0)
+    std::printf("score buffers of at least %d keys a row (--stride; index_dense's wide instance past 1,048,576)\n", g_stride);
   if (g_sweep) {
     std::printf("sweep: P=%d parts; us = %s of %d launches after an L2 flush; split = part 0 + merge in one stream\n", g_split,
                 g_iqm ? "interquartile mean" : "median", g_iters);

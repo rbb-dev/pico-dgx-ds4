@@ -213,14 +213,19 @@ struct Model::Impl {
   int numbers_for(int s, int upto) const;  // chunk numbers slot s needs to hold positions [0, upto]
   uint8_t* ent_addr(int k, int a, int j) const;  // the current unit's entry j of kv source k's array a
   // The rotation tables cover what a factor-16 session can reach (attn::rope_table_rows: its 1M window and a margin) at any
-  // max_ctx, read by the kernels; factors 32 and 64 compute theirs (attn.h Rope: the same bits either way).
-  // rope_y16: the YaRN layers' table, written once when the model is made and only read after. The plain rotation
-  // (layers 0-1 and the drafter, theta 1e4) has no table: plain() computes it at every factor.
+  // max_ctx, read by the kernels; factors 32 and 64 compute theirs in a prefill (attn.h Rope: the same bits either way).
+  // rope_y16: the YaRN layers' table, its rope_y16_rows positions written once when the model is made and only read after,
+  // then its tail (attn.h rope_tail_off): attn::kRopeTailRows rows for each of a step's kMaxRows entries, where a step with
+  // entries of factors 32 and 64 writes their rotations (forward_rows: attn::rope_tail, from rope_freq_d) and from which
+  // they read them (StepIn::roff). The plain rotation (layers 0-1 and the drafter, theta 1e4) has no table: plain()
+  // computes it at every factor.
   float2* rope_y16 = nullptr;
   int rope_y16_rows = 0;
-  // The YaRN factor (16, 32 or 64) of every slot (Model::set_slot_factor) and the one the step being built or
-  // captured rotates with (sf: set from the rows' slots before any work is queued; a step's rows share it).
-  // Captured graphs are keyed by it (graphs, Spec::graphs, Spec::bgraphs): their kernel parameters bake it.
+  float* rope_freq_d = nullptr;  // [3][32]: attn::rope_freqs
+  // The YaRN factor (16, 32 or 64) of every slot (Model::set_slot_factor), and sf: in a prefill the factor its slot rotates
+  // with (yarn()); in a step the largest factor of its rows (level_of_slots), its window level: the dense scans' buffers
+  // (scan()), the split of their scans (pscan_split) and the tail's writes. A step's rows rotate each by its own factor
+  // (yarn_step: StepIn::fac and roff), so graphs (graphs, Spec::graphs, Spec::bgraphs) are keyed by the level alone.
   std::array<int, kMaxSlots> slot_fac = [] {
     std::array<int, kMaxSlots> a;
     a.fill(16);
@@ -229,8 +234,23 @@ struct Model::Impl {
   int sf = 16;
   attn::Rope plain() const { return attn::rope_plain_calc(); }
   attn::Rope yarn() const { return sf == 16 ? attn::Rope(rope_y16) : attn::rope_yarn_calc(sf); }
+  // A step's YaRN rotation for its rows from r0 on: the table with each row's offset (StepIn::roff), at every factor.
+  attn::Rope yarn_step(int r0) const {
+    attn::Rope t(rope_y16);
+    t.roff = roff_d + r0;
+    return t;
+  }
   void use_factor(int f) { sf = f; }
-  int factor_of_slots(const int32_t* slots, int n) const;  // the rows' slots' factor; dies if they differ
+  // The largest YaRN factor of the rows' slots: the step's window level, as a factor (16, 32 or 64).
+  int level_of_slots(const int32_t* slots, int n) const;
+  // StepIn::fac and roff of a step the host lays out (its pos, slot units and rows written): every entry's factor from
+  // fac_of(r), then ops::rope_offsets; dies when an entry of factor 16 is past the table's positions.
+  template <class FacOf>
+  void step_rope(ops::StepIn& in, FacOf fac_of) const {
+    for (int r = 0; r < kMaxRows; ++r) in.fac[r] = (int8_t)fac_of(r);
+    if (!ops::rope_offsets(in, rope_y16_rows))
+      die("model: a step's entry of YaRN factor 16 past the rotation table's %d positions", rope_y16_rows);
+  }
   // The dense index scans' score buffers by window level (factor 16, 32, 64): decode's rows (keys, block maxima) and the
   // prefill's batch (pkeys, pbkeys). Factor 16's cover the 1,048,576 positions of its window; with lazy_win, 32 and 64
   // are made when their window opens and freed when it closes. Without lazy_win every factor reads level 0, which covers max_ctx.
@@ -376,6 +396,7 @@ struct Model::Impl {
   // step inputs and results
   ops::StepIn *in_h, *in_d;  // pinned ring [kInSlots] (the host writes), device copy (kernels read)
   const int *tok_d, *pos_d;  // in_d->tokens, in_d->pos
+  const int* roff_d = nullptr;  // in_d->roff
   uint32_t* in_ctr;          // device: steps started (step_in's slot)
   int32_t* fb;               // device [kMaxRows]: the last step's sampled tokens
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
@@ -397,10 +418,11 @@ struct Model::Impl {
 
   // captured steps: one graph per (rows, context bucket), captured on first use (up to kMaxRows rows: a row
   // count never used costs nothing); a row count runs eagerly once first
-  std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs;  // (rows, context bucket, YaRN factor)
+  std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs;  // (rows, context bucket, window level as a factor: sf)
   bool warm[kMaxRows + 1] = {};
-  // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb)
-  cudaStream_t sa = nullptr, sb = nullptr;
+  // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb); the YaRN
+  // table's tail (sr, forward_rows)
+  cudaStream_t sa = nullptr, sb = nullptr, sr = nullptr;
   cudaEvent_t ev_fork, ev_join[2];
   // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
@@ -567,9 +589,9 @@ struct Model::Impl {
   void project(const bf16* stream, int L, int h, int R);
   void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0);
   void indexer(int L, int R, int ctx);
-  // Whether this step's dense index scans are split over the ranks (Options::pscan): a function of the option, the step's YaRN
-  // factor and its row count only, so the four ranks make the same collectives in the same order, captured or eager. A step of
-  // more than kDecodeRows rows (wide64) scans in groups.
+  // Whether this step's dense index scans are split over the ranks (Options::pscan): a function of the option, the step's window
+  // level (Ext: above level 0) and its row count only, so the four ranks make the same collectives in the same order, captured or
+  // eager. A step of more than kDecodeRows rows (wide64) scans in groups.
   bool pscan_split(int R) const {
     return (opt.pscan == PScan::All || (opt.pscan == PScan::Ext && sf > 16)) && R <= kDecodeRows;
   }
@@ -579,7 +601,7 @@ struct Model::Impl {
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // its rows through the model: the embedding to this rank's logits (and kFlagLogits' gather)
   void forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
-  cudaGraphExec_t graph(int R, int ctx);  // of the current factor sf; captured on first use
+  cudaGraphExec_t graph(int R, int ctx);  // of the current level sf; captured on first use
   uint64_t launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink);
   uint64_t launch_batch(const Batch& b);
   void engram_late_batch(const int32_t* tokens);

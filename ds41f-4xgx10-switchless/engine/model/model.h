@@ -150,7 +150,7 @@ inline constexpr int kCtxBucket = 4096;
 // P-scan (attn/indexer.cu index_dense's part, nparts; docs/engine.md "P-scan"): the decode index scan split by positions over the
 // four ranks, each rank's quarter of every session's keys by index_dense, the picks all-gathered and merged by index_merge2
 // (exactly the whole scan's picks). off: every rank scans every key (no extra buffer, the graphs and launches unchanged);
-// ext: the step graphs of factors 32 and 64 (windows past 1,048,576 positions) split; all: factor 16's too.
+// ext: the step graphs of window levels 32 and 64 (steps with a row of a window past 1,048,576 positions) split; all: level 16's too.
 enum class PScan { Off, Ext, All };
 
 struct Options {
@@ -230,8 +230,8 @@ class Model {
   void use_slot(int s);
   int slot() const;
   // The YaRN factor (16, 32 or 64: windows of 1M, 2M, 4M over the original 65536) slot s rotates with, from its next
-  // step or chunk on; 16 until set. A decode step's rows must share one factor (the model dies otherwise); graphs are
-  // kept per factor. Every rank makes the same calls. A slot's cache is not rewritten: move a session to another
+  // step or chunk on; 16 until set. A decode step's rows may have different factors (each row rotates by its own); its
+  // graphs are kept per window level, the largest factor of its rows. Every rank makes the same calls. A slot's cache is not rewritten: move a session to another
   // factor only with an empty or re-prefilled slot.
   void set_slot_factor(int s, int factor);
   int slot_factor(int s) const;
@@ -431,19 +431,23 @@ class Model {
   // mirror_whole (server/pmirror.h): the caller sends only the tail of a history whose first pos0 tokens the slot's mirror holds
   // already; the mirror takes the tail and its length and table are made as a set of the whole history from 0 makes them.
   void set_tokens(int pos0, int n, const int32_t* tokens, bool mirror_whole = false);
-  // The first n tokens of the current slot's copy mirror (fewer when it holds fewer positions; none without copy drafting), read
-  // back from the device after the stream's queued work. A test instrument (DSGB10_COPY_DELTA=2): it waits for the device.
+  // The current slot's copy mirror's tokens of positions [max(0, n - cap), n) (a ring of cap positions; none without copy
+  // drafting), read back from the device after the stream's queued work. A test instrument: it waits for the device.
   std::vector<int32_t> mirror_tokens(int n);
-  // The current slot's copy mirror as the device holds it, after the stream's queued work: its length, its first n tokens (fewer
-  // past its cap) and its table's words; on = false without copy drafting or a mirror. A test instrument (DSGB10_COPY_DELTA=2,
-  // server/pmirror.h audit_tail): it waits for the device. Host code only (model/mirror_state.cpp).
+  // The current slot's copy mirror as the device holds it, after the stream's queued work: its length, the tokens of positions
+  // [first, n) (first = max(0, n - cap): the ring holds cap positions) and its table's words; on = false without copy drafting or
+  // a mirror. A test instrument (DSGB10_COPY_DELTA=2, server/pmirror.h audit_tail): it waits for the device. Host code only
+  // (model/mirror_state.cpp).
   struct MirrorState {
     bool on = false;
-    int32_t len = 0;
+    int32_t len = 0, first = 0;
     std::vector<int32_t> tok;
     std::vector<uint32_t> tab;
   };
   MirrorState mirror_state(int n);
+  // The positions slot s's copy mirror holds at most (its ring's cap; 0 without copy drafting or a mirror): the same on every rank
+  // (the arena's plan). Host code only (model/mirror_state.cpp).
+  int mirror_cap(int slot) const;
   // Vision (docs/vision.md): image spans [lo[i], hi[i]) of the current slot's sequence, whose rows are flight `key`'s in the
   // store (image_take, image_fill): used by its prefill chunks until set_images(0, ...) (which leaves the rows where they
   // are): the rows replace the embeddings there, the span routes with ffn.gate.bias_vl and Engram leaves it alone. The

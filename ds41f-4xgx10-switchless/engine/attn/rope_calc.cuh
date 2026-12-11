@@ -29,15 +29,20 @@ __device__ __forceinline__ float2 rope_cs_f(float f, int t) {
 
 __device__ __forceinline__ float2 rope_cs(const RopeParams& p, int t, int i) { return rope_cs_f(rope_freq(p, i), t); }
 
-// Entry [t][i] of a Rope: the table's, or the computed one (the same bits).
-__device__ __forceinline__ float2 rope_at(const Rope& r, int t, int i) {
-  return r.table ? r.table[(size_t)t * 32 + i] : rope_cs(r.p, t, i);
+// Entry [t][i] of a Rope: the table's at row t + ro (ro: the row's offset, rope_off), or the computed one (the same bits).
+__device__ __forceinline__ float2 rope_at(const Rope& r, int t, int i, int ro = 0) {
+  return r.table ? r.table[(size_t)(t + ro) * 32 + i] : rope_cs(r.p, t, i);
 }
 
-// One row's entries by pair index: row[i] = rope_at(r, t, i).
+// Row `row`'s offset into the table (Rope::roff), 0 without a table or an offset.
+__device__ __forceinline__ int rope_off(const Rope& r, int row) { return r.table && r.roff ? r.roff[row] : 0; }
+
+// One row's entries by pair index: row[i] = rope_at(r, pos, i, ro). One int is kept: the position for the computed form,
+// the table's row (pos + ro) with a table.
 struct RopeRow {
   Rope r;
   int t;
+  __device__ __forceinline__ RopeRow(const Rope& q, int pos, int ro = 0) : r(q), t(q.table ? pos + ro : pos) {}
   __device__ __forceinline__ float2 operator[](int i) const { return rope_at(r, t, i); }
 };
 

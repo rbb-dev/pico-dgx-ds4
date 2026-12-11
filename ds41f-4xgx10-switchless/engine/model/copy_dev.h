@@ -47,8 +47,8 @@ class Index {
   size_t bytes() const { return used_; }  // of the arena actually cut
   const std::vector<Plan>& plan() const { return plan_; }
   // The unit's history from pos0 on is these n tokens (host memory): written to the mirror and indexed. A rewrite below
-  // the history's length (a new request on the unit) makes the table again from the kept tokens; positions past the
-  // mirror's cap are ignored. Ordered on s, so after the steps already queued.
+  // the history's length (a new request on the unit) makes the table again from the kept tokens; the mirror is a ring of cap
+  // positions, so a history longer than cap keeps its last cap tokens (copy.h Unit). Ordered on s, so after the steps already queued.
   // whole: the mirror holds the history's first pos0 tokens already and only its tail came (server/pmirror.h): the tail is
   // written and the kernels run with the arguments of a set of the whole history from 0 (copy.h set_plan), so the unit's
   // length and table are that set's.
@@ -56,6 +56,7 @@ class Index {
   // Test hooks: the unit's view and table copied to the host, and the matcher run on the device.
   Unit view(int unit) const;
   std::vector<uint32_t> table_copy(int unit) const;
+  // tokens_copy: the tokens of positions [max(0, n - cap), n) in position order, read from their ring slots (the first n below cap)
   std::vector<int32_t> tokens_copy(int unit, int n) const;
   // propose() on the device for each query: out[q * kMaxDrafts ..], counts[q], matches[q] = {end, len, bucket}
   struct Query {

@@ -27,11 +27,30 @@ __global__ void rope_rows_kernel(uint16_t* x, int rows, int heads, int dim, cons
   if (pair >= rows * heads * 32) return;
   int i = pair & 31, rh = pair >> 5, r = rh / heads;
   uint16_t* p = x + (size_t)rh * dim + (dim - kRope) + 2 * i;
-  float2 cs = rope_at(table, pos[r], i);
+  float2 cs = rope_at(table, pos[r], i, rope_off(table, r));
   float x0 = bf2f(p[0]), x1 = bf2f(p[1]);
   rope_pair(x0, x1, cs.x, cs.y, inverse);
   p[0] = f2bf(x0);
   p[1] = f2bf(x1);
+}
+
+// freq [3][32]: the YaRN rotation's pair frequencies at factors 16, 32, 64 (block l: factor 16 << l)
+__global__ void rope_freq_kernel(float* freq, RopeParams p16, RopeParams p32, RopeParams p64) {
+  const RopeParams& p = blockIdx.x == 0 ? p16 : blockIdx.x == 1 ? p32 : p64;
+  freq[blockIdx.x * 32 + threadIdx.x] = rope_freq(p, threadIdx.x);
+}
+
+// Block e: entry e's two tail rows (64 threads: row j = threadIdx.x / 32, pair i = threadIdx.x % 32), rope_cs's arithmetic on
+// the pair's frequency
+__global__ void rope_tail_kernel(float2* table, int tail, const float* freq, const int* pos, const int8_t* fac, const int* rows) {
+  const int e = blockIdx.x, j = threadIdx.x >> 5, i = threadIdx.x & 31;
+  if (e >= *rows) return;
+  const int f = fac[e];
+  if (f != 32 && f != 64) return;
+  const float fr = freq[(f == 32 ? 1 : 2) * 32 + i];
+  const int t = pos[e] - 1 + j;            // the positions the entry reads: pos - 1 and pos
+  const int row = rope_tail_off(tail, e, pos[e]) + t;  // the row it reads them at: tail + 2e + j
+  table[(size_t)row * 32 + i] = rope_cs_f(fr, t);
 }
 
 }  // namespace
@@ -65,6 +84,18 @@ void rope_table_build(float2* table, int max_pos, bool compressed, int factor, c
 
 void rope_table_build(float2* table, int max_pos, bool compressed, cudaStream_t s) {
   rope_table_build(table, max_pos, compressed, 16, s);
+}
+
+void rope_freqs(float* freq, cudaStream_t s) {
+  rope_freq_kernel<<<3, 32, 0, s>>>(freq, rope_params(true, 16), rope_params(true, 32), rope_params(true, 64));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rope_tail(float2* table, int tail, const float* freq, const int* pos, const int8_t* fac, const int* rows, int max_rows,
+               cudaStream_t s) {
+  if (max_rows < 1) die("rope_tail: %d rows", max_rows);
+  rope_tail_kernel<<<max_rows, 32 * kRopeTailRows, 0, s>>>(table, tail, freq, pos, fac, rows);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void rope_rows(uint16_t* x, int rows, int heads, int dim, const int* pos, Rope table, bool inverse,

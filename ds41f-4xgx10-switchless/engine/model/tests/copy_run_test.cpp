@@ -8,6 +8,9 @@
 //  H4  the settings: the parsers, the range refusals, the bits in StepIn::copy
 //  H5  a long step's learner record is void (m = 0): outcome() takes nothing from it
 //  L8  the 7-draft block runs only when no cursor is live at the bonus
+//  R1  past the mirror's cap (a ring of its latest cap positions): a repeat whose sources lie within the ring still reaches long
+//      steps of 63 drafts and the 7-draft proposals; the cursor never walks a position the ring gave away (on 186142b, whose
+//      mirror stops at cap, none of this is found)
 // Every row that guards a rule has its control: the wrong rule, compiled in, must FAIL the same check (printed "control rejected"):
 // no walk; no `fails`; a ladder that climbs on a partly accepted step; a 16-row body allowed; the block without its rule.
 // Build flags that show RED for the rule as it was before this change: -DCOPY_RUN_TEST_PRESENT_RULE (steps never leave 7 drafts),
@@ -80,12 +83,13 @@ struct Result {
 };
 
 // The reply: positions P0 .. P0 + L - 1 hold text[0 .. L) with `edits` (position -> other token). The model's sample of row r
-// (position P + r) is truth(P + r + 1). rows: the DSGB10_COPY_ROWS value (8 = long steps off).
+// (position P + r) is truth(P + r + 1). rows: the DSGB10_COPY_ROWS value (8 = long steps off). ring: the mirror's cap (0: room for
+// the whole history, as before the ring); a smaller one holds the history's last `ring` positions.
 Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& edits, int rows, int enter, const Rules& rl,
-             bool present_rule) {
+             bool present_rule, int ring = 0) {
   const int P0 = (int)text.size();
-  Sim s(P0 + L + 128);
-  for (int i = 0; i < P0; ++i) s.tok[i] = text[i];
+  Sim s(ring > 0 ? ring : P0 + L + 128);
+  for (int i = 0; i < P0; ++i) s.tok[i % s.u.cap] = text[i];
   s.u.len = P0;
   index_range(s.u, 0, P0 - 1);
   auto truth = [&](int q) -> int32_t {  // the token at position q >= P0 of the reply
@@ -143,7 +147,7 @@ Result drive(const std::vector<int32_t>& text, int L, const std::vector<int>& ed
       // a long step's tokens are the source's: they are the mirror's tokens from the cursor on
       if (!present_rule)
         for (int j = 0; j < n; ++j)
-          if (drafts[j] != s.u.tok[run.cur + j]) ++R.bad_tokens;
+          if (drafts[j] != tok_at(s.u, run.cur + j) || !held(s.u, run.cur + j)) ++R.bad_tokens;
       if (acc == n) ++R.whole_long; else ++R.partial_long;
     }
     pos0 = P, count = 1 + acc, step_rows = rws, bonus = truth(P + count), verify = true;
@@ -266,23 +270,52 @@ void h1_walk() {
   Run r{};
   r.cur = 10, r.len = 9, r.pos = 30;
   const int32_t rows[3] = {99, 11, 12};  // rows[0] is the old bonus; accepted drafts tok[10], tok[11]... = 11, 12
-  run_walk(r, s.tok.data(), 40, 30, rows, 3, 13);  // emitted 11, 12, then the bonus 13 = tok[12]
+  run_walk(r, s.u, 30, rows, 3, 13);  // emitted 11, 12, then the bonus 13 = tok[12]
   say(r.cur == 13 && r.len == 12, "walk: three tokens that equal the source advance the cursor by three");
   Run q{};
   q.cur = 10, q.len = 9, q.pos = 30;
-  run_walk(q, s.tok.data(), 40, 30, rows, 3, 77);
+  run_walk(q, s.u, 30, rows, 3, 77);
   say(q.cur == 0 && q.len == 0, "walk: a bonus that differs drops the cursor");
   Run w{};
   w.cur = 10, w.len = 9, w.pos = 31;
-  run_walk(w, s.tok.data(), 40, 30, rows, 3, 13);
+  run_walk(w, s.u, 30, rows, 3, 13);
   say(w.cur == 0, "walk: a cursor stamped at another position (another graph ran a step) is dropped");
   Run e{};
   e.cur = 39, e.len = 9, e.pos = 30;
   const int32_t one[1] = {5};
-  run_walk(e, s.tok.data(), 40, 30, one, 1, 40);  // tok[39] = 40: matches; then cur 40 is at the history's end
+  run_walk(e, s.u, 30, one, 1, 40);  // tok[39] = 40: matches; then cur 40 is at the history's end
   say(e.cur == 40, "walk: reaches the history's end");
-  run_walk(e, s.tok.data(), 40, 40, one, 1, 41);
+  run_walk(e, s.u, 40, one, 1, 41);
   say(e.cur == 0, "walk: never reads past the history");
+  // a ring of 16 past its cap: positions [24, 40) held, position p in slot p % 16
+  Sim g(16);
+  for (int p = 0; p < 40; ++p) g.tok[p % 16] = p + 1;
+  g.u.len = 40;
+  Run a{};
+  a.cur = 30, a.len = 9, a.pos = 50;
+  const int32_t r3[3] = {99, 31, 32};
+  run_walk(a, g.u, 50, r3, 3, 33);
+  say(a.cur == 33 && a.len == 12, "R1 walk: a ring past its cap: the cursor walks the positions it holds");
+  Run b{};
+  b.cur = 20, b.len = 9, b.pos = 50;  // position 20's slot (4) holds position 36's token, 37; then 38, 39
+  const int32_t r4[3] = {99, 37, 38};
+  run_walk(b, g.u, 50, r4, 3, 39);
+  say(b.cur == 0, "R1 walk: a source position the ring gave away drops the cursor, though its slot's tokens compare equal");
+}
+
+// R1: a text of period 1,000 (4,000 tokens) and a reply that goes on with it, on a mirror of 3,000 positions: the history passes
+// the cap before the reply starts, and every source lies within the ring's last 1,000 positions.
+void r1_past_cap() {
+  std::vector<int32_t> text = random_text(1000);
+  for (int i = 1000; i < 4000; ++i) text.push_back(text[i - 1000]);
+  const Result r = drive(text, 4000, {}, 64, 32, Rules{}, false, 3000);
+  say(r.max_drafts == 63 && r.long_steps > 40, "R1: past the cap (a ring of 3,000): long steps of 63 drafts on a repeat within it");
+  say(r.bad_rows == 0 && r.bad_tokens == 0, "R1: past the cap: rows as allowed, every draft the held source's token");
+  say(r.partial_long == 0, "R1: past the cap: the long steps of a verbatim repeat are accepted whole");
+  const Result p = drive(text, 4000, {}, 8, 32, Rules{}, true, 3000);
+  say(p.max_drafts == 7, "R1: past the cap: the proposals of up to 7 drafts go on too");
+  const Result w = drive(text, 4000, {}, 64, 32, Rules{}, false, 999);  // a ring shorter than the period: no source is held
+  say(w.long_steps == 0 && w.max_drafts == 0, "R1: a ring shorter than the repeat's period holds no source: nothing is copied");
 }
 
 void h2_fit() {
@@ -395,21 +428,22 @@ void l8_block() {
 void l8_step() {
   int32_t tok[64];
   for (int i = 0; i < 20; ++i) tok[i] = 100 + i, tok[20 + i] = 100 + i;
-  const int known = 36;  // the second copy is being written: positions [0, 36) are known, the bonus is token 35's successor
+  Unit known{};  // the second copy is being written: positions [0, 36) are known, the bonus is token 35's successor
+  known.tok = tok, known.cap = 64, known.len = 36;
   Run rec{};
   rec.cur = 16, rec.len = 12, rec.pos = 36;  // predicts tok[16] = 116 for position 36 (the bonus after the last step)
   // a step that accepted 5 drafts emitted 6 tokens: rows[0 .. 5], and the bonus after them; the source continues 116 117 118 119 100 101
   const int32_t on_source[8] = {99, 116, 117, 118, 119, 100, 0, 0};  // rows[0] is the bonus the cursor was left at
   const int32_t off_source[8] = {99, 116, 117, 999, 119, 100, 0, 0};
-  say(!block_step(rec, tok, known, true, 36, on_source, 6, 101, 5), "L8: tokens that walk the live cursor keep the block out");
-  say(block_step(rec, tok, known, true, 36, off_source, 6, 101, 5), "L8: tokens that leave the source let the block run");
-  say(!block_step(rec, tok, known, true, 36, on_source, 4, 101, 5), "L8: fewer than L accepted drafts: no block, cursor or not");
+  say(!block_step(rec, known, true, 36, on_source, 6, 101, 5), "L8: tokens that walk the live cursor keep the block out");
+  say(block_step(rec, known, true, 36, off_source, 6, 101, 5), "L8: tokens that leave the source let the block run");
+  say(!block_step(rec, known, true, 36, on_source, 4, 101, 5), "L8: fewer than L accepted drafts: no block, cursor or not");
   Run stale = rec;
   stale.pos = 30;  // left by a step another graph ran: the next walk drops it
-  say(block_step(stale, tok, known, true, 36, on_source, 6, 101, 5), "L8: a stale cursor does not hold the block back");
-  say(block_step(rec, tok, known, false, 36, on_source, 6, 101, 5), "L8: a given step starts the cursor over: the block runs");
+  say(block_step(stale, known, true, 36, on_source, 6, 101, 5), "L8: a stale cursor does not hold the block back");
+  say(block_step(rec, known, false, 36, on_source, 6, 101, 5), "L8: a given step starts the cursor over: the block runs");
   Run none{};
-  say(block_step(none, tok, known, true, 36, on_source, 6, 101, 5), "L8: no cursor: the block runs");
+  say(block_step(none, known, true, 36, on_source, 6, 101, 5), "L8: no cursor: the block runs");
   say(rec.cur == 16 && rec.len == 12 && rec.pos == 36, "L8: the decision leaves the unit's record as it was");
   control("the cursor not walked", [&] {
     // a decision that reads the record without walking it keeps the block out for tokens that left the source too
@@ -443,6 +477,7 @@ int main() {
   l8_block();
   l8_step();
   l8_ms();
+  r1_past_cap();
   std::printf("copy_run_test: %d checks, %d failed, %d controls rejected\n", checks, fails, controls);
   return fails ? 1 : 0;
 }

@@ -25,6 +25,16 @@
 // (one host all-gather of 16 bytes a rank). Where any rank's does not, the whole prompt goes, on every rank alike: a mirror
 // out of step costs the bytes, never a wrong history.
 //
+// A mirror is a ring of cap positions (model/copy.h Unit): it holds a history's latest cap positions, and a write at position w
+// takes the slot of position w - cap. So a tail is sent only when every position the whole prompt's set leaves in the ring,
+// [max(0, n - cap), n), is either in the tail or still in the ring: the record keeps `top`, the highest position any write may
+// have reached since its set (the set's end; each command's steps' bound, steps_top below), and a tail that would need a position
+// under top - cap (its slot may hold a later position: a regenerate or an edit after the conversation passed cap) starts at
+// max(0, n - cap) instead, where the tail fills the ring by itself. `top` is each command's bound (min(limit, pos0 + max_new) + the
+// step spill), not the position the reply reached, so past cap an ordinary turn whose bound runs past the new text (agent clients send
+// max_tokens 32000) also sends the ring whole: ~8 MiB a request past 2,097,152 positions. Below cap the tail is unchanged while top <=
+// cap; a prompt within one bound of cap (n + bound > cap) sends its whole prompt.
+//
 // DSGB10_COPY_DELTA=2 is the audit, a test setting: everything 1 does (the tail goes and is set on 1's device path), then on every
 // rank the state that path left (the mirror's length, its tokens, a hash of its table, read back from the device) is compared with a
 // reference: the whole prompt (a second payload) set from 0 the way 0 sets it, read back the same way. One pmirror-audit line a rank
@@ -59,11 +69,18 @@ struct Span {
   int32_t start = 0, rows = 0;
 };
 
-// What a rank knows of one slot's mirror: positions [0, len) are the tokens of set `gen` (0: nothing known).
+// What a rank knows of one slot's mirror: positions [0, len) are the tokens of set `gen` (0: nothing known), where its ring still
+// holds them; no write since that set reached position top or above.
 struct Rec {
   uint64_t gen = 0;
   int32_t len = 0;
+  int64_t top = 0;
 };
+// The most positions a step writes past the bound its command gives it (the bonus after its last row, with room to spare).
+inline constexpr int64_t kStepSpill = 66;
+// The top of a command's steps from position pos0 that stay below pos_end (cmd.cpp: min(limit, pos0 + max_new); a step of rows
+// rows: pos0 + rows).
+inline int64_t steps_top(int64_t pos0, int64_t pos_end) { return std::max(pos0, pos_end) + kStepSpill; }
 
 // Every rank's records, one a slot, kept from the commands alone (the same on every rank).
 struct Book {
@@ -77,11 +94,12 @@ struct Book {
   }
   // The slot's tokens were set (its whole history, or its tail on a mirror that held the rest): set `gen`, len positions.
   void set(int slot, uint64_t gen, int len) {
-    if (Rec* x = at(slot)) *x = Rec{gen, std::max(len, 0)};
+    if (Rec* x = at(slot)) *x = Rec{gen, std::max(len, 0), std::max(len, 0)};
   }
-  // Steps run in the slot from position pos0: the mirror is theirs from there on.
-  void stepped(int slot, int pos0) {
-    if (slot >= 0 && slot < (int)r.size()) r[slot].len = std::min(r[slot].len, std::max(pos0, 0));
+  // Steps run in the slot from position pos0, writing below top (steps_top; unknown: as high as can be): the mirror is theirs
+  // from pos0 on, and its ring may have given the slots of positions under top - cap to them.
+  void stepped(int slot, int pos0, int64_t top = INT64_MAX) {
+    if (slot >= 0 && slot < (int)r.size()) r[slot].len = std::min(r[slot].len, std::max(pos0, 0)), r[slot].top = std::max(r[slot].top, top);
   }
 
  private:
@@ -123,7 +141,23 @@ struct Ask {
   Rec held;              // the slot's record
   const std::vector<Span>* held_img = nullptr;  // the images of the prompt that set wrote
   const std::vector<Span>* img = nullptr;       // this prompt's
+  int cap = 0;  // the positions the slot's mirror holds (its ring's cap; Model::mirror_cap); 0: not known, no ring rule
 };
+
+// c lowered so that the tail [c, n) and the ring together hold the whole prompt's set's positions [max(0, n - cap), n): when the
+// ring may no longer hold one of [max(0, n - cap), c) (a write since the set may have reached past it by cap: held.top - cap above
+// it), c becomes max(0, n - cap) and the tail fills the ring itself.
+inline int ring_from(const Ask& a, int c) {
+#ifdef PICO_PMIRROR_NO_RING  // tests/pmirror_test.cpp's control: the rule of 186142b, no ring
+  (void)a;
+  return c;
+#else
+  if (a.cap <= 0) return c;
+  const int need = std::max(0, a.n - a.cap);
+  if (c <= need) return c;
+  return a.held.top - a.cap > need ? need : c;
+#endif
+}
 
 // The first position rank 0 sends: the payload is the prompt's positions [send_from, n).
 inline int send_from(const Ask& a) {
@@ -140,6 +174,7 @@ inline int send_from(const Ask& a) {
   int c = std::min(std::min(a.common, (int)a.held.len), a.n);
   static const std::vector<Span> none;
   c = images_alike_below(a.held_img ? *a.held_img : none, a.img ? *a.img : none, c);
+  c = ring_from(a, c);
   return std::max(0, std::min(c, tail));
 #endif
 #endif
@@ -206,34 +241,35 @@ inline uint64_t fnv(const void* p, size_t n) {
   return h;
 }
 
-// A slot's copy mirror as a rank's device holds it (Model::mirror_state): its length, its first positions, its table's words.
+// A slot's copy mirror as a rank's device holds it (Model::mirror_state): its length, the tokens of its positions [first, first +
+// tok.size()) (the prompt's last positions, at most the ring's cap of them), its table's words.
 struct Mirror {
   bool on = false;  // the slot has a mirror (copy drafting on, a unit with a cap)
-  int32_t len = 0;
+  int32_t len = 0, first = 0;
   std::vector<int32_t> tok;
   std::vector<uint32_t> tab;
 };
 struct Look {
   bool on = false;
-  int32_t len = 0, n = 0;  // n: the mirror's positions read (the prompt's, at most the mirror's cap)
+  int32_t len = 0, n = 0, first = 0;  // n: the mirror's positions read, from first (the prompt's, at most the mirror's cap)
   uint64_t tok = 0, tab = 0;
   size_t words = 0;
 };
 inline Look look(const Mirror& m) {
   Look l;
-  l.on = m.on, l.len = m.len, l.n = (int32_t)m.tok.size(), l.words = m.tab.size();
+  l.on = m.on, l.len = m.len, l.n = (int32_t)m.tok.size(), l.first = m.first, l.words = m.tab.size();
   l.tok = fnv(m.tok.data(), m.tok.size() * 4), l.tab = fnv(m.tab.data(), m.tab.size() * 4);
   return l;
 }
 // The audit of one rank: `tail` the state 1's device path left, `ref` the whole prompt's set from 0 (0's path) on the same device.
 struct Audit {
   Look tail, ref;
-  int at = 0;                  // the first position the tail's mirror is not the prompt's (tail.n: none)
+  int at = 0;                  // the first position the tail's mirror is not the prompt's (tail.first + tail.n: none)
   int32_t held = 0, want = 0;  // what the mirror and the prompt hold there
   bool empty() const { return !tail.on || tail.n <= 0; }
   bool equal() const {
-    return !empty() && ref.on && at == tail.n && tail.len == ref.len && tail.n == ref.n && tail.tok == ref.tok &&
-           tail.words == ref.words && tail.tab == ref.tab;
+    return !empty() && ref.on && at == tail.first + tail.n && tail.len == ref.len && tail.n == ref.n && tail.first == ref.first &&
+           tail.tok == ref.tok && tail.words == ref.words && tail.tab == ref.tab;
   }
 };
 // Dev: void set(int pos0, int n, const int32_t* t, bool whole) (Model::set_tokens); Mirror read(int n) (Model::mirror_state).
@@ -244,8 +280,8 @@ Audit audit_tail(Dev& d, const int32_t* whole, int n) {
   {
     const Mirror x = d.read(n);
     a.tail = look(x);
-    a.at = first_diff(x.tok.data(), whole, a.tail.n);
-    if (a.at < a.tail.n) a.held = x.tok[a.at], a.want = whole[a.at];
+    a.at = x.first + first_diff(x.tok.data(), whole + x.first, a.tail.n);
+    if (a.at < x.first + a.tail.n) a.held = x.tok[a.at - x.first], a.want = whole[a.at];
   }
   d.set(0, n, whole, false);  // the reference, and the state the request goes on with: the switch off's set
   a.ref = look(d.read(n));
@@ -262,11 +298,16 @@ inline int audit_line(char* buf, size_t cap, uint64_t req, int rank, int slot, i
   const size_t c = cap - (size_t)k;
   if (a.empty())
     return k + std::snprintf(b, c, " holds no position to compare (EMPTY: copy drafting off or no mirror on this rank)");
+  if (a.equal() && a.tail.first > 0)  // a ring past its cap: the positions it holds, from `first`
+    return k + std::snprintf(b, c, "'s first %d positions equal the prompt's, from position %d (a ring of %d); length %d, mirror %016llx, "
+                                   "table %016llx (%zu words): the same as the whole prompt's set from 0",
+                             a.tail.n, a.tail.first, a.tail.n, a.tail.len, (unsigned long long)a.tail.tok, (unsigned long long)a.tail.tab,
+                             a.tail.words);
   if (a.equal())
     return k + std::snprintf(b, c, "'s first %d positions equal the prompt's; length %d, mirror %016llx, table %016llx (%zu words): the "
                                    "same as the whole prompt's set from 0",
                              a.tail.n, a.tail.len, (unsigned long long)a.tail.tok, (unsigned long long)a.tail.tab, a.tail.words);
-  if (a.at < a.tail.n)
+  if (a.at < a.tail.first + a.tail.n)
     return k + std::snprintf(b, c, " DIFFERS at position %d (it holds %d, the prompt %d); length %d / %d, table %016llx / %016llx (the "
                                    "tail's / the whole prompt's set)",
                              a.at, a.held, a.want, a.tail.len, a.ref.len, (unsigned long long)a.tail.tab, (unsigned long long)a.ref.tab);

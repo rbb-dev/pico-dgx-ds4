@@ -163,7 +163,7 @@ sessions 116.5 against 116.0 (thinking high) and 120.4 against 121.3 (thinking o
 | `DSGB10_COPY_ADAPT=0` | the survival rule reads the table alone; without it (the default) it reads chances learned from the traffic, the table being their starting values (above), whenever `DSGB10_COPY` is on; a relaxed accept (`DSGB10_RELAX`, `DSGB10_RELAX_P`) keeps the learner off unless it is set to `1` |
 | `DSGB10_COPY_MIN=N` | the shortest match a proposal needs (8 to 72; default 8) |
 | `DSGB10_COPY_TABLE=FILE` | T: 4 lines (match buckets) of 7 numbers in (0, 1]; unset: the built-in table |
-| `--copy-mib N` | the arena a rank for the histories and tables (default 512): 4 bytes a position for the mirror and a table of 4 entries a position at most; past the arena the tables shrink (older entries are displaced: a missed copy), then the mirrors, then a unit gets none. Never a failure |
+| `--copy-mib N` | the arena a rank for the histories and tables (default 512): 4 bytes a position for the mirror and a table of 4 entries a position at most; past the arena the tables shrink (older entries are displaced: a missed copy), then the mirrors, then a unit gets none. Never a failure. A mirror is a ring: a conversation longer than it keeps copy drafting from its latest positions (with 32 slots at `--max-ctx 4194304`, its last 2,097,152); a source older than that is not found |
 
 The learner's counts (proposals made and scored, the first token right, copy rows verified and accepted, the shared chance by match
 bucket) are carried in the engine's STATS frame (the dashboard does not show them); a proposal is scored a step later, and a proposal whose step did not

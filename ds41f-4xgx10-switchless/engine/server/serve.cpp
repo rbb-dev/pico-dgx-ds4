@@ -2692,6 +2692,7 @@ class Server {
       ask.on = pm_mode_ > 0, ask.copy = model::copy::mode() != 0, ask.n = n, ask.q = q;
       ask.common = src ? parted : 0, ask.src_gen = src ? src->tok_gen : 0;
       ask.held = pm_.get(s), ask.held_img = &pm_img_[s], ask.img = &img;
+      ask.cap = m_.mirror_cap(s);  // the slot's ring: a tail must leave it the whole prompt's last cap positions
       c.pos0 = pmirror::send_from(ask);
       c.n = n - c.pos0;
       if (ask.on && ask.copy) {
@@ -3457,11 +3458,12 @@ class Server {
     }();
     return v;
   }
-  // The waiters that can sit in a run of factor fac: the same factor, a line of their own, not waiting for the pool, not parked
+  // The waiters that can sit in a run whose first request has factor fac: any factor (turns::yarn_mix), else the same one; a line
+  // of their own, not waiting for the pool, not parked
   size_t can_sit(int fac) {
     size_t n = 0;
     for (const Flight& f : rot_) {
-      if (f.fac != fac || f.parked || (f.rq.wait.waits() && f.rq.wait.kind == fe::kWaitPool)) continue;
+      if (!turns::same_run(fac, f.fac, turns::yarn_mix()) || f.parked || (f.rq.wait.waits() && f.rq.wait.kind == fe::kWaitPool)) continue;
       const Session* S = find_at(f.rq.h.session_id, f.fac);
       if (S && S->slot >= 0) ++n;
     }
@@ -3481,7 +3483,7 @@ class Server {
   }
   // The steps of the turn of a run of n sessions, with the requests now in rot_ waiting: 0 when none waits (no turn)
   int turn_steps_now(size_t n, size_t cap, double now) const {
-    const int groups = turns::waiting_groups(rot_, cap, [](const Flight& f) { return f.fac; });
+    const int groups = turns::waiting_groups(rot_, cap, [](const Flight& f) { return f.fac; }, turns::yarn_mix());
     return turns::turn_steps(turns::turn_ms((double)o_.wait_bound_ms, groups, first_ms_, oldest_wait_ms(now)), plan_step_ms(n));
   }
   // Before the next arrival's prompt is processed: whether the request longest without a token would pass the bound waiting for it
@@ -3521,7 +3523,8 @@ class Server {
     bool start_waits = false;      // a flight of this pass waits at its start for the pool
     int pool_waits = 0;            // flights this pass put back because memory could not be had (the imager's reason, as a request in wait_ is)
     if (o_.turn_rule) turns::order_by_gap(rot_, gap_key);  // the requests longest without a token first (ties: waited more recently, then id)
-    turns::lead_other_factor(rot_, last_fac_, [](const Flight& f) { return f.fac; });  // the factors take turns
+    const bool mix = turns::yarn_mix();  // a run of any factors (a step rotates each row by its own); 0: the factors take turns
+    if (!mix) turns::lead_other_factor(rot_, last_fac_, [](const Flight& f) { return f.fac; });
     double park_oldest = 0;  // the parked flight that comes back first (the one parked longest ago)
     for (const Flight& x : rot_)
       if (x.parked && (park_oldest == 0 || x.t_parked < park_oldest)) park_oldest = x.t_parked;
@@ -3529,9 +3532,9 @@ class Server {
       Flight f = std::move(rot_.front());
       rot_.pop_front();
       busy_facs.add(f.fac);
-      // a step's rows all have one factor (the kernels rotate a step's rows by one table): the run takes the flights of
-      // the first one's factor; the others wait in line for the next run (turns, --slice, make them alternate)
-      if (!fl.empty() && f.fac != fl[0].fac) {
+      // without mix the run takes the flights of the first one's factor; the others wait in line for the next run (turns,
+      // --slice, lead_other_factor make them alternate)
+      if (!fl.empty() && !turns::same_run(fl[0].fac, f.fac, mix)) {
         later.push_back(std::move(f));
         continue;
       }

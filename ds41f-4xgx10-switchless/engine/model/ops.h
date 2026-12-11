@@ -5,9 +5,16 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "attn/attn.h"
 #include "comm/collectives.h"
 #include "model/config.h"
 #include "model/samp_rule.h"
+
+#ifdef __CUDACC__
+#define OPS_HD __host__ __device__
+#else
+#define OPS_HD
+#endif
 
 namespace model::ops {
 
@@ -102,8 +109,32 @@ struct StepIn {
   // the measured prices of the bodies past 96 rows (DSGB10_WIDE_PRICE, spec_batch.h wide_step_price): the full step's ms in the 112- and
   // the 128-row body over its ms in the 96-row body, at 24 sessions (wbig[0], [1]) and at 32 (wbig[2], [3]); zeros: the line of wcost
   float wbig[4];
+  // Each entry's offset into the YaRN table (attn::Rope::roff; rope_offsets below), made where pos is made (the host's steps,
+  // k_spec_in, k_spec_in_batch), for every entry, those past rows included.
+  int32_t roff[kMaxRows];
+  // Each entry's YaRN factor (16, 32 or 64), written by the host with slot and sess, in every entry (the entries past rows
+  // repeat the last row's). A batch spec step lays its rows out on the device: there it is entry k's sess_fac[k].
+  int8_t fac[kMaxRows];
+  int8_t sess_fac[kMaxSess];
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
+
+// StepIn::roff of every entry from pos and fac: 0 for an entry of factor 16 (it reads the table at its own positions); an
+// entry e < rows of factor 32 or 64 reads its positions pos - 1 and pos at its two rows of the table's tail (attn.h
+// rope_tail_off; tail: the table's first tail row), which the step writes first (attn::rope_tail); an entry past rows takes
+// the last row's offset (its pos and fac are the last row's). False when an entry of factor 16 is at a position the table
+// does not hold (the tail's rows or past them).
+OPS_HD inline bool rope_offset_at(StepIn& d, int r, int tail) {  // entry r's (rope_offsets); false: factor 16 past the table
+  const int R = d.rows < 1 ? 1 : d.rows > kMaxRows ? kMaxRows : d.rows;
+  const bool lng = d.fac[r] == 32 || d.fac[r] == 64;
+  d.roff[r] = lng ? ::attn::rope_tail_off(tail, r < R ? r : R - 1, d.pos[r]) : 0;
+  return lng || d.pos[r] < tail;
+}
+OPS_HD inline bool rope_offsets(StepIn& d, int tail) {
+  bool ok = true;
+  for (int r = 0; r < kMaxRows; ++r) ok = rope_offset_at(d, r, tail) && ok;
+  return ok;
+}
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
 void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s);
 

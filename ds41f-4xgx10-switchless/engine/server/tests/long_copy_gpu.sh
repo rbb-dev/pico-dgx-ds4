@@ -3,7 +3,7 @@
 # the four Sparks (not by the build): the engine stopped for G2, running for G3 and G4. Each section says what it
 # proves and which settings it needs; the settings go on every rank (the start refuses ranks that differ).
 #
-# usage: long_copy_gpu.sh g1 | g2 | g3 | g4a | g4b | g4c | g4d | g4e      (each prints the commands it runs)
+# usage: long_copy_gpu.sh g1 | g2 | g3 | g4a | g4b | g4c | g4d | g4e | ring      (each prints the commands it runs)
 # environment: ENGINE_BIN (the built engine binary), SOCK (rank 0's socket), TOKENS (an int32 .npy of real text), OUT (a work folder)
 set -u
 ENGINE_BIN=${ENGINE_BIN:-build/dsgb10_rank}
@@ -97,8 +97,21 @@ block3)
     echo "python3 $HERE/bit_probe.py --compare $OUT/U-$L-mode.json $OUT/B7-$L-mode.json"
   done
   ;;
+ring)
+  # The mirror as a ring (model/copy.h Unit): copy drafting past the mirror's cap. With --slots 32 --max-ctx 4194304 the 512 MiB arena
+  # gives each slot a ring of 2,097,152 positions; a conversation of 2,200,000 (the tokens file tiled, its period under the cap) must
+  # copy past it. Settings: the serving ones (DSGB10_COPY=1, DSGB10_COPY_ROWS=64, DSGB10_COPY_ENTER=32) and DSGB10_LOG_DETAIL=1 (the
+  # "serve: req R drafts:" line). Pass: "ring_copy_gpu: PASS": the run past the cap accepts at least 20 drafts a step (186142b: 5.01
+  # over 170 steps, the neural drafter alone; the same text at 1,000,000 positions: 47.67). With --save-ref on 186142b's binary first
+  # and --ref on this one, its tokens and log-probabilities must be equal too. Needs: ENGINE_TEST (a script that starts the engine binary with these arguments, runs the test and stops it), TESTDIR
+  # (this tree's server/tests on the Spark).
+  ET=${ENGINE_TEST:?engine-test.sh} TD=${TESTDIR:?this tree\'s server/tests}
+  ARGS="--slots 32 --big-slots 0 --pool-free-gib 6.3 --prefill-loan-low-groups 8 --prefill-loan-high-groups 8 --setenv DSGB10_LOG_DETAIL=1 --disk-tag ringcp --disk-gib 32"
+  echo "+ MAXCTX=4194304 TESTDIR=$TD $ET $ENGINE_BIN \"$ARGS\" ring_copy_gpu.py --log ~/dsgb10/logs/engine-ring_copy_gpu.log --below 1000000 --max-new 1024"
+  MAXCTX=4194304 TESTDIR="$TD" "$ET" "$ENGINE_BIN" "$ARGS" ring_copy_gpu.py --log "$HOME/dsgb10/logs/engine-ring_copy_gpu.log" --below 1000000 --max-new 1024
+  ;;
 *)
-  echo "usage: $0 g1 | g2 | g3 | g4a | g4b | g4c | g4d | g4e | block2 | block3"
+  echo "usage: $0 g1 | g2 | g3 | g4a | g4b | g4c | g4d | g4e | block2 | block3 | ring"
   exit 2
   ;;
 esac

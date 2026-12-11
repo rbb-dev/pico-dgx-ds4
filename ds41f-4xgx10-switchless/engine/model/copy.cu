@@ -17,13 +17,11 @@ namespace {
 
 constexpr int kThreads = 256;
 
-// set_tokens, in three kernels ordered on the stream: the length (and whether this is a rewrite), the table cleared on a
-// rewrite, the grams of the new range indexed (a rewrite indexes the whole kept history again: an older gram that a stale
-// entry's slot had displaced comes back).
-__global__ void k_set_prep(Dev* dev, int unit, int pos0, int n, int32_t* flag) {
-  Unit& u = dev->unit[unit];
-  *flag = pos0 < u.len ? 1 : 0;
-  u.len = pos0 + n;
+// set_tokens, in three kernels ordered on the stream: the length, the ring's base (copy.h set_prep) and whether this is a
+// rewrite; the table cleared on a rewrite; the grams of the new range indexed (a rewrite indexes the whole kept history again: an
+// older gram that a stale entry's slot had displaced comes back), from the first position the ring holds.
+__global__ void k_set_prep(Dev* dev, int unit, int pos0, int n, int at, int32_t* flag) {
+  *flag = set_prep(dev->unit[unit], pos0, n, at);
 }
 __global__ void k_set_clear(Dev* dev, int unit, const int32_t* flag) {
   if (!*flag) return;
@@ -32,7 +30,7 @@ __global__ void k_set_clear(Dev* dev, int unit, const int32_t* flag) {
 }
 __global__ void k_set_index(Dev* dev, int unit, int pos0, int n, const int32_t* flag) {
   const Unit& u = dev->unit[unit];
-  const int from = *flag ? 0 : pos0;
+  const int from = set_index_from(u, pos0, *flag != 0);
   for (int e = from + (int)(blockIdx.x * blockDim.x + threadIdx.x); e < pos0 + n; e += gridDim.x * blockDim.x) index_one(u, e);
 }
 
@@ -97,10 +95,16 @@ Index::~Index() {
 
 void Index::set_tokens(int unit, int pos0, int n, const int32_t* tokens, cudaStream_t s, bool whole) {
   if (unit < 0 || unit >= (int)plan_.size()) return;
-  const SetPlan p = set_plan(pos0, n, plan_[unit].cap, whole);  // whole: the kernels of a set of [0, pos0 + n), the tail alone copied
+  const int cap = plan_[unit].cap;
+  const SetPlan p = set_plan(pos0, n, cap, whole);  // whole: the kernels of a set of [0, pos0 + n), the tail alone copied
   if (p.count <= 0) return;
-  if (p.copy > 0) CUDA_CHECK(cudaMemcpyAsync(host_[unit].tok + pos0, tokens, (size_t)p.copy * 4, cudaMemcpyHostToDevice, s));
-  k_set_prep<<<1, 1, 0, s>>>(dev_, unit, p.from, p.count, flag_);
+  if (p.copy > 0) {  // the set's last p.copy tokens into the ring from position p.at: up to the ring's end, then from slot 0
+    const int s0 = p.at % cap, first = std::min(p.copy, cap - s0);
+    const int32_t* src = tokens + (p.at - pos0);
+    CUDA_CHECK(cudaMemcpyAsync(host_[unit].tok + s0, src, (size_t)first * 4, cudaMemcpyHostToDevice, s));
+    if (p.copy > first) CUDA_CHECK(cudaMemcpyAsync(host_[unit].tok, src + first, (size_t)(p.copy - first) * 4, cudaMemcpyHostToDevice, s));
+  }
+  k_set_prep<<<1, 1, 0, s>>>(dev_, unit, p.from, p.count, p.at, flag_);
   const int blocks = std::min(1024, (int)((((size_t)host_[unit].mask + 1) + kThreads - 1) / kThreads));
   k_set_clear<<<blocks, kThreads, 0, s>>>(dev_, unit, flag_);
   k_set_index<<<std::min(1024, (p.count + kThreads - 1) / kThreads + 1), kThreads, 0, s>>>(dev_, unit, p.from, p.count, flag_);
@@ -120,8 +124,12 @@ std::vector<uint32_t> Index::table_copy(int unit) const {
 }
 std::vector<int32_t> Index::tokens_copy(int unit, int n) const {
   const Unit u = view(unit);
-  std::vector<int32_t> t(std::min(n, u.cap));
-  CUDA_CHECK(cudaMemcpy(t.data(), u.tok, t.size() * 4, cudaMemcpyDeviceToHost));
+  if (n <= 0 || u.cap <= 0) return {};
+  const int first = n > u.cap ? n - u.cap : 0, m = n - first;  // positions [first, n), read from their slots
+  std::vector<int32_t> t(m);
+  const int s0 = first % u.cap, a = std::min(m, u.cap - s0);
+  CUDA_CHECK(cudaMemcpy(t.data(), u.tok + s0, (size_t)a * 4, cudaMemcpyDeviceToHost));
+  if (m > a) CUDA_CHECK(cudaMemcpy(t.data() + a, u.tok, (size_t)(m - a) * 4, cudaMemcpyDeviceToHost));
   return t;
 }
 

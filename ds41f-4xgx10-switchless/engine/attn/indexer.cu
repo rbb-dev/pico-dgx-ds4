@@ -35,20 +35,20 @@ __device__ __forceinline__ Range dense_range(const int* pos, int last, int ratio
 
 // ---- queries --------------------------------------------------------------------------------------
 
-// One (row, head) query's inputs as one lane holds them: src its 128 bf16, p the row's position. Lane l holds
-// elements 4l..4l+3 (so a block of 32 is 8 lanes) and, from lane 16 on (dims 64..127), the rotary table's
-// entries for pairs 2l-32 and 2l-31.
+// One (row, head) query's inputs as one lane holds them: src its 128 bf16, p the row's position, ro its offset into
+// the table (rope_off). Lane l holds elements 4l..4l+3 (so a block of 32 is 8 lanes) and, from lane 16 on (dims
+// 64..127), the rotary table's entries for pairs 2l-32 and 2l-31.
 struct QIn {
   uint2 raw;
   float2 cs[2];
 };
-__device__ __forceinline__ QIn q_load(const uint16_t* src, int p, Rope table, int lane) {
+__device__ __forceinline__ QIn q_load(const uint16_t* src, int p, int ro, Rope table, int lane) {
   QIn in;
   in.raw = *reinterpret_cast<const uint2*>(src + 4 * lane);
   in.cs[0] = in.cs[1] = make_float2(0.f, 0.f);
   if (lane >= 16) {
-    in.cs[0] = rope_at(table, p, 2 * lane - 32);
-    in.cs[1] = rope_at(table, p, 2 * lane - 31);
+    in.cs[0] = rope_at(table, p, 2 * lane - 32, ro);
+    in.cs[1] = rope_at(table, p, 2 * lane - 31, ro);
   }
   return in;
 }
@@ -93,7 +93,7 @@ __device__ __forceinline__ void q_prep_in(const QIn& in, float wproj, int lane, 
 }
 __device__ __forceinline__ void q_prep_head(const uint16_t* src, float wproj, int p, Rope table, int lane,
                                             uint8_t* q_out, uint32_t* sc_out, float* w_out, uint16_t* debug) {
-  q_prep_in(q_load(src, p, table, lane), wproj, lane, q_out, sc_out, w_out, debug);
+  q_prep_in(q_load(src, p, 0, table, lane), wproj, lane, q_out, sc_out, w_out, debug);
 }
 
 // one warp per (row, head)
@@ -851,13 +851,14 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
     const uint32_t* lrow = kSlots ? s.list + (size_t)sslot[r0] * s.list_stride : s.list;  // the group's session's keys
     TileKeys cur = load_tile(s, lrow, rb, c * kDensePos + warp * 16, n, lo, lane);
     if (tid == 0) cta_lo = lo, cta_stride = stride;  // not kept in registers through the queries' preparation (they spilled there)
-    QIn qi = q_load(a.iq_pre + ((size_t)r0 * kIdxHeads + warp) * kIdxDim, s.pos[r0], a.table, lane);
+    QIn qi = q_load(a.iq_pre + ((size_t)r0 * kIdxHeads + warp) * kIdxDim, s.pos[r0], rope_off(a.table, r0), a.table, lane);
     float wq = a.wproj[r0 * kIdxHeads + warp];
     for (int r = r0; r < r1; ++r) {  // the queries (warp h: head h of each row), the next row's loading
       QIn qn = qi;
       float wn = wq;
       if (r + 1 < r1) {
-        qn = q_load(a.iq_pre + ((size_t)(r + 1) * kIdxHeads + warp) * kIdxDim, s.pos[r + 1], a.table, lane);
+        qn = q_load(a.iq_pre + ((size_t)(r + 1) * kIdxHeads + warp) * kIdxDim, s.pos[r + 1], rope_off(a.table, r + 1), a.table,
+                    lane);
         wn = a.wproj[(r + 1) * kIdxHeads + warp];
       }
       q_prep_in(qi, wq, lane, sq[r - q0][warp], &ssc[(r - q0) * kIdxHeads + warp], &sw[(r - q0) * kIdxHeads + warp],
@@ -944,6 +945,7 @@ __global__ void __launch_bounds__(kSelThreads) merge_kernel(SelectArgs a0, Selec
 
 void index_q_prep(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, IndexQ q,
                   uint16_t* debug_q, int rows, cudaStream_t s) {
+  if (table.roff) die("index_q_prep: a Rope with row offsets (index_dense and index_dense_blocks read them)");
   q_prep_kernel<<<(rows * kIdxHeads + 3) / 4, 128, 0, s>>>(iq_pre, wproj, pos, table, q, debug_q, rows);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1032,6 +1034,7 @@ void index_merge(const int* cand_pos, const uint16_t* cand_key, int n, int rows,
 void index_fused(const uint16_t* iq_pre, const float* wproj, const int* pos, Rope table, int rows, int ratio,
                  IndexKeys ik, const IndexScan& scan, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys,
                  int bkeys_stride, IndexSel top, IndexSel pool, int* counters, bool pdl, cudaStream_t s) {
+  if (table.roff) die("index_fused: a Rope with row offsets (index_dense and index_dense_blocks read them)");
   int nscan = scan.blocks ? scan.nblocks * 8 : max_scan;
   int padded = (nscan + kScorePos - 1) / kScorePos * kScorePos;
   if (keys_stride < padded || (bkeys && (scan.blocks || bkeys_stride < padded / 8)) || (pool.pos && !bkeys))

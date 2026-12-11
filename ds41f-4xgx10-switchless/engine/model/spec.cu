@@ -150,8 +150,9 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 
-// The step's input (as ops::step_in), a verify step's rows, tokens and positions from the spec state;
-// then the switch's value, the row count - 1.
+// The step's input (as ops::step_in), a verify step's rows, tokens and positions from the spec state, every entry's
+// offset into the YaRN table (ops::rope_offset_at, a thread an entry after thread 0's rows; rtail: the table's first tail row); then the switch's value, the row
+// count - 1.
 // stack4: cert_bodies > 0: the certified bodies follow the plain ones; a step takes them when every row's session is
 // greedy and asks no top logprobs (the sampler then needs the argmax alone); with cert_samp also when it samples with
 // the temperature alone, up to 1 (no top-k or top-p: the sampler needs the Gumbel-max winner alone; above 1 the scores
@@ -160,7 +161,7 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
 // number of exact buckets below it; a bucket with no body takes the next one up, its pad rows copies of the last row's token so that
 // they add no experts).
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
-                          cudaGraphConditionalHandle h, int cert_bodies, int cert_samp, int xmask, int xbase) {
+                          cudaGraphConditionalHandle h, int cert_bodies, int cert_samp, int xmask, int xbase, int rtail) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
@@ -196,6 +197,15 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
       body = (unsigned)(xbase + j);
     }
     cudaGraphSetConditional(h, body);
+  }
+  __syncthreads();  // thread 0 has made the rows and positions: every entry's offset into the YaRN table, a thread an entry
+  for (int r = threadIdx.x; r < kMaxRows; r += blockDim.x) {
+    const bool rok = ops::rope_offset_at(*d, r, rtail);
+#ifdef DSGB10_DEV
+    if (!rok) __trap();  // an entry of factor 16 past the table's positions
+#else
+    (void)rok;
+#endif
   }
 }
 
@@ -279,7 +289,7 @@ __global__ void k_spec_dyn(const ops::StepIn* in, const ops::SpecState* ss, copy
     const int uidx = min(max(in->slot[0], 0), copy::kMaxUnitsCopy - 1);
     const copy::Unit& u = cp.dev->unit[uidx];
     if (u.cap > 0)
-      run = copy::block_step(cp.dev->run[uidx], u.tok, u.len, in->spec == ops::kSpecVerify, ss->pos0, in->tokens, ss->count, ss->bonus, L);
+      run = copy::block_step(cp.dev->run[uidx], u, in->spec == ops::kSpecVerify, ss->pos0, in->tokens, ss->count, ss->bonus, L);
   }
   cudaGraphSetConditional(h, run ? 1u : 0u);
 }
@@ -397,7 +407,7 @@ struct IfHandles {
 };
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
-                                IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk) {
+                                IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int rtail) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -414,6 +424,15 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
     cudaGraphSetConditional(hpass, (unsigned)ops::pass_body(S));  // a body for every count 1 .. kMaxSess (spec_batch.h)
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
+  }
+  __syncthreads();  // thread 0 has made the rows and positions: every entry's offset into the YaRN table, a thread an entry
+  for (int r = threadIdx.x; r < kMaxRows; r += blockDim.x) {
+    const bool rok = ops::rope_offset_at(*d, r, rtail);
+#ifdef DSGB10_DEV
+    if (!rok) __trap();  // an entry of factor 16 past the table's positions
+#else
+    (void)rok;
+#endif
   }
 }
 
@@ -1254,7 +1273,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     for (int i = 0; i < ops::kNumWideBuckets; ++i)
       if ((sp.xmask >> i) & 1) xrows[nx++] = ops::wide_bucket_rows(i);
   k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies, cert.samp ? 1 : 0, xl ? sp.xmask : 0,
-                               kMaxSessRows + cert_bodies);
+                               kMaxSessRows + cert_bodies, rope_y16_rows);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1435,7 +1454,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
   // the step's rows, the switch's value, the ifs' and the passes' switch's
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
-                                     hchk);
+                                     hchk, rope_y16_rows);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1640,10 +1659,11 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx) {
 
 // The step graphs of every context now (serve's startup): the device memory a graph takes (its conditional
 // bodies live on the device) would otherwise have to be free in the middle of a session. One graph serves
-// every context (scan_ctx), so the sweep captures one per YaRN factor a context can reach (16 always; 32 when the
-// context window exceeds 1M, 64 when it exceeds 2M: a graph's kernels bake the factor). With session slots, the batch
-// step's graphs too. Counted before the chunk pool is sized, so no capture happens while serving. Serving past 1M
-// (lazy_win) captures factor 16's only: the graphs of 32 and 64 are captured when their window opens, out of the
+// every context (scan_ctx), so the sweep captures one per window level a context can reach (factor 16's always; 32's when
+// the context window exceeds 1M, 64's when it exceeds 2M: a graph's kernels bake the level's scan buffers, the scans' split
+// and whether the YaRN table's tail is written; a step of any level rotates each row by its own factor). With session slots,
+// the batch step's graphs too. Counted before the chunk pool is sized, so no capture happens while serving. Serving past 1M
+// (lazy_win) captures level 0's only: the graphs of levels 32 and 64 are captured when their window opens, out of the
 // pool's memory (window.cu).
 void Model::Impl::spec_graphs() {
   if (!spec) die("model: spec_graphs without bind_spec");
@@ -1788,6 +1808,7 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
     in.scap[k] = has ? std::max(0, std::min(ops::kBatchDrafts, b.cap[k])) : 0;
     in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
     in.sthresh[k] = has ? b.thresh[k] : 0.f;
+    in.sess_fac[k] = (int8_t)(has ? slot_fac[b.slot[k]] : 16);
   }
   in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
   in.wsmin = wide_smin();
@@ -1818,10 +1839,10 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
       die("model: batch spec entry %d: token %d at %d", k, b.token[k], b.pos0[k]);
   }
   if (S < 1) die("model: a batch spec step with no entry on");
-  int sl[ops::kMaxSess], ns = 0;  // the entries on share one YaRN factor (the server never batches different ones)
+  int sl[ops::kMaxSess], ns = 0;  // the step's window level: the largest YaRN factor of the entries on
   for (int k = 0; k < b.n; ++k)
     if (b.on[k]) sl[ns++] = b.slot[k];
-  sf = factor_of_slots(sl, ns);
+  sf = level_of_slots(sl, ns);
   if (b.budget > 0 ? S > std::min(b.budget, spec_row_cap()) : rows > spec_row_cap())
     die("model: a batch spec step of %d entries whose next rows could reach %d (cap %d, budget %d)", S, rows, spec_row_cap(),
         b.budget);
@@ -1834,9 +1855,11 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];
   int R = 0, pos_last = 0;
+  int rslot[kMaxRows];  // each row's server slot (its factor's)
   for (int k = 0; k < b.n; ++k) {  // one row per entry on, in entry order
     if (!b.on[k]) continue;
     in.tokens[R] = b.token[k], in.pos[R] = b.pos0[k], in.slot[R] = unit_of[b.slot[k]], in.sess[R] = k;
+    rslot[R] = b.slot[k];
     pos_last = std::max(pos_last, b.pos0[k]);
     ensure_mapped(b.slot[k], b.pos0[k]);
     ++R;
@@ -1850,6 +1873,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   in.nsess = b.n;
   in.step = (uint32_t)n;
   spec_fill_batch(in, ops::kSpecGiven, b);
+  step_rope(in, [&](int r) { return slot_fac[rslot[std::min(r, R - 1)]]; });  // k_spec_in_batch makes the offsets again, the same
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
@@ -1889,6 +1913,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   in.nsess = b.n;
   in.step = (uint32_t)n;
   spec_fill_batch(in, ops::kSpecVerify, b);
+  step_rope(in, [](int) { return 16; });  // the device's: k_spec_in_batch lays the factors out from sess_fac with the rows
   if (store) {
     if (late.on) die("model: two steps wait for their tokens");
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};

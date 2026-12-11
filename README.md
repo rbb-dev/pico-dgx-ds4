@@ -608,19 +608,22 @@ every request runs at factor 16 and none of this code path is taken. Reference: 
 
 - **A factor per request.** A request runs at the smallest factor whose window holds it: 16 to 1,048,576 positions, 32
   to 2,097,152, 64 to 4,194,304. The factor is part of every cache match key (a continuation, a longest common prefix, a
-  fork, a read-back from the SSD, the front-end's prefix index) and captured graphs are keyed by (rows, context, factor). A step
-  never mixes factors, so requests of different factors take turns: each run starts with the first waiting request of
-  another factor than the last run's (`turns_test`).
+  fork, a read-back from the SSD, the front-end's prefix index). A step holds rows of any factors, each rotated by its own, so
+  requests of every factor decode together; captured graphs are keyed by (rows, context, window level), the level being the
+  largest factor of the step's rows. `DSGB10_YARN_MIX=0` (a test control) keeps one factor a run, the factors taking turns
+  (`turns_test`).
 - **Recompute at a boundary.** A conversation whose next prompt does not fit its window gets a new session, processed from
   the start at the next factor. The replaced session stays as a resident alternate, kept at its own factor, so forks and regenerations
   whose prompts are still under the boundary match it; with a disk tier it leaves the pool at once. An output that
   reaches its window pauses at the last position, the prompt and the output so far are processed again at the next factor (in pieces when other requests decode), and decoding continues from
   the sampled token. Both paths process the tokens again, so the result equals a cold start on the same prompt bit for bit
   (tokens and log-probabilities); nothing is approximated. An output past 4,194,304 ends with reason `context`.
-- **Rotary values computed in the kernels.** Factor 16 reads the table built at start. Factors 32 and 64 compute each cos
-  and sin from (position, factor) with the code that builds the table (`rope_calc.cuh`), which saves tables of 0.5 and
-  1 GiB per rank. The kernels' factor-16 values equal the table's bit for bit (`rope_factor_test`; `rope_kernels_test`:
-  computed equals table).
+- **Rotary values computed in the kernels.** Factor 16 reads the table built at start. In a prompt pass factors 32 and 64
+  compute each cos and sin from (position, factor) with the code that builds the table (`rope_calc.cuh`), which saves tables
+  of 0.5 and 1 GiB per rank. In a decode step a row of factor 32 or 64 rotates at two positions only (its own and the one
+  before it): the step first writes them, with the same code, into two rows of its own past the table's end (`rope_tail`,
+  64 KiB a rank), and the row reads them there through an offset (factor-16 rows: offset 0, the table's own rows). The
+  kernels' values equal the table's bit for bit (`rope_factor_test`; `rope_kernels_test`: computed equals table).
 - **Selection above 1M.** The dense index scan has two instantiations. At or below 1,048,576 keys it is the scan of a
   1M-window build: the same instructions and bits. Above that a wide path lists selected blocks in segments of 65,536 and
   flushes its packed 16-bit histogram counters every 64 chunks, because a counter holds 65,535 and a 4M scan can

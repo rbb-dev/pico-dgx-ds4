@@ -1,6 +1,9 @@
 // Copy drafting's matcher (model/copy.h) against a plain O(n) reference, on the host. Holds: with no slot sharing the
 // lookup finds the latest earlier occurrence; a taken slot gives none, never a wrong source; collisions and stale entries
-// after a rewrite are misses; proposals stop at the row cap, the known history and a non-id token.
+// after a rewrite are misses; proposals stop at the row cap, the known history and a non-id token. Past the mirror's cap (a
+// ring of its latest cap positions, section 10): a source within the last cap positions gives the plain history's drafts, an
+// older one gives none, a table entry whose slots the ring gave to later positions is refused by its bounds; a set longer than
+// the cap keeps its last cap tokens (section 7). On 186142b (the mirror cut at cap) sections 7 and 10 fail.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -102,18 +105,66 @@ std::vector<int32_t> stream(int n, int alpha, int phrase_p) {
   return s;
 }
 
-// Index::set_tokens (copy.cu) on a host unit: the copy, then its three kernels in order with set_plan's range (the length and
-// whether this is a rewrite; the table cleared on a rewrite; the grams of the range indexed, of the whole kept history on a rewrite).
+// Index::set_tokens (copy.cu) on a host unit: the copy of the set's last p.copy tokens into the ring's slots from position p.at,
+// then its three kernels in order with set_plan's range (the length, the ring's base and whether this is a rewrite; the table
+// cleared on a rewrite; the grams of the range indexed, of the whole kept history on a rewrite).
 void apply_set(Store& S, int pos0, const std::vector<int32_t>& t, bool whole) {
   const SetPlan p = set_plan(pos0, (int)t.size(), S.u.cap, whole);
   if (p.count <= 0) return;
-  for (int i = 0; i < p.copy; ++i) S.tok[pos0 + i] = t[i];
+  for (int i = 0; i < p.copy; ++i) S.tok[(p.at + i) % S.u.cap] = t[p.at - pos0 + i];
   const bool rewrite = p.from < S.u.len;
+  S.u.base = write_base(S.u, p.at);
   S.u.len = p.from + p.count;
   if (rewrite) std::fill(S.tab.begin(), S.tab.end(), 0u);
   index_range(S.u, rewrite ? 0 : p.from, p.from + p.count - 1);
 }
-bool same_unit(const Store& a, const Store& b) { return a.u.len == b.u.len && a.tok == b.tok && a.tab == b.tab; }
+bool same_unit(const Store& a, const Store& b) { return a.u.len == b.u.len && lo(a.u) == lo(b.u) && a.tok == b.tok && a.tab == b.tab; }
+
+// The reference within a window: the latest end e in [lo + kOrder - 1, P - 1] whose gram equals the tail, extended back to lo at most.
+Ref ref_find_win(const std::vector<int32_t>& H, int P, const std::vector<int32_t>& d, int k, int lo) {
+  Ref r;
+  const int Q = P + k;
+  if (Q < kOrder - 1 || Q - (kOrder - 1) < lo) return r;
+  auto at = [&](int q) { return q <= P ? H[q] : d[q - P - 1]; };
+  for (int i = 0; i < kOrder; ++i)
+    if (!valid_token(at(Q - kOrder + 1 + i))) return r;
+  for (int e = P - 1; e >= lo + kOrder - 1; --e) {
+    bool eq = true;
+    for (int i = 0; i < kOrder && eq; ++i) eq = H[e - kOrder + 1 + i] == at(Q - kOrder + 1 + i);
+    if (!eq) continue;
+    int len = kOrder;
+    for (int j = 0; j < kBack; ++j) {
+      const int a = e - kOrder - j, b = Q - kOrder - j;
+      if (a < lo || b < 0 || !valid_token(at(b)) || H[a] != at(b)) break;
+      ++len;
+    }
+    r.e = e, r.len = len;
+    return r;
+  }
+  return r;
+}
+// The drafts after a source e of the plain history: at most min(P - e, maxm, kMaxDrafts), up to the first token that is no id.
+std::vector<int32_t> drafts_after(const std::vector<int32_t>& H, int P, int e, int maxm) {
+  std::vector<int32_t> out;
+  const int n = std::min({P - e, maxm, (int)kMaxDrafts});
+  for (int c = 0; c < n && valid_token(H[e + 1 + c]); ++c) out.push_back(H[e + 1 + c]);
+  return out;
+}
+// text whose copies come mostly from the last `near` tokens and sometimes from far back (older than any ring of the test)
+std::vector<int32_t> stream_near(int n, int alpha, int near) {
+  std::vector<int32_t> s;
+  while ((int)s.size() < n) {
+    const int r = rnd() % 100;
+    if (s.size() > (size_t)near + 20 && r < 45) {
+      const int len = 8 + rnd() % 30, back = 10 + rnd() % (r < 35 ? near : (int)s.size() - 10);
+      const int from = (int)s.size() - back;
+      for (int i = 0; i < len && (int)s.size() < n; ++i) s.push_back(s[from + i]);
+    } else {
+      s.push_back(rnd() % alpha);
+    }
+  }
+  return s;
+}
 
 int tab_slot_of(const Unit& u, const std::vector<int32_t>& H, int P, const std::vector<int32_t>& d, int k) {
   int32_t t[kOrder];
@@ -398,30 +449,34 @@ int main() {
   }
 
   // 7. set_plan (a prompt's tail on a mirror that holds the rest, server/pmirror.h): what is copied and the kernels' range; a tail
-  // set with `whole` leaves the unit as the set of the whole history from 0 leaves it
+  // set with `whole` leaves the unit as the set of the whole history from 0 leaves it. Past the ring's cap a set keeps its last cap
+  // tokens (copied from position `at`) and its length is the set's end.
   {
-    auto is = [](SetPlan p, int copy, int from, int count) { return p.copy == copy && p.from == from && p.count == count; };
-    check(is(set_plan(0, 1000, 4096, false), 1000, 0, 1000) && is(set_plan(0, 1000, 4096, true), 1000, 0, 1000), "plan: a set from 0, either way");
-    check(is(set_plan(700, 300, 4096, false), 300, 700, 300), "plan: a plain set from 700: its own range");
-    check(is(set_plan(700, 300, 4096, true), 300, 0, 1000), "plan: a tail from 700: 300 copied, the kernels over [0, 1000)");
-    check(is(set_plan(0, 5000, 4096, false), 4096, 0, 4096) && is(set_plan(4000, 1000, 4096, false), 96, 4000, 96), "plan: cut at the mirror's end");
-    check(is(set_plan(4000, 1000, 4096, true), 96, 0, 4096), "plan: a tail across the mirror's end: 96 copied, the kernels over the mirror");
-    check(is(set_plan(5000, 100, 4096, true), 0, 0, 4096), "plan: a tail past the mirror's end: nothing copied, the kernels over the mirror (as the whole prompt's set)");
-    check(set_plan(5000, 100, 4096, false).count == 0, "plan: a plain set past the mirror's end does nothing");
+    auto is = [](SetPlan p, int copy, int from, int count, int at) { return p.copy == copy && p.from == from && p.count == count && p.at == at; };
+    check(is(set_plan(0, 1000, 4096, false), 1000, 0, 1000, 0) && is(set_plan(0, 1000, 4096, true), 1000, 0, 1000, 0), "plan: a set from 0, either way");
+    check(is(set_plan(700, 300, 4096, false), 300, 700, 300, 700), "plan: a plain set from 700: its own range");
+    check(is(set_plan(700, 300, 4096, true), 300, 0, 1000, 700), "plan: a tail from 700: 300 copied, the kernels over [0, 1000)");
+    check(is(set_plan(0, 5000, 4096, false), 4096, 0, 5000, 904), "plan: a set past the ring's cap: its last 4,096 tokens, the length 5,000");
+    check(is(set_plan(4000, 1000, 4096, false), 1000, 4000, 1000, 4000), "plan: a plain set across the cap: all 1,000 copied, its own range");
+    check(is(set_plan(4000, 1000, 4096, true), 1000, 0, 5000, 4000), "plan: a tail across the cap: all 1,000 copied, the kernels over [0, 5000)");
+    check(is(set_plan(5000, 100, 4096, true), 100, 0, 5100, 5000), "plan: a tail past the cap: copied, the kernels over [0, 5100) (the whole prompt's set)");
+    check(is(set_plan(5000, 100, 4096, false), 100, 5000, 100, 5000), "plan: a plain set past the cap is kept, not dropped");
+    check(is(set_plan(100, 10000, 3000, true), 3000, 0, 10100, 7100), "plan: a tail longer than a cap of 3,000 (not a power of two): its last 3,000");
     check(set_plan(0, 100, 0, true).count == 0 && set_plan(0, 0, 4096, true).count == 0 && set_plan(-1, 5, 4096, true).count == 0 &&
               set_plan(10, -5, 4096, true).count == 0, "plan: no mirror, no tokens, a negative position or count: nothing");
-    check(is(set_plan(2000000000, 2000000000, 4096, true), 0, 0, 4096), "plan: no overflow");
-    int plain_differs = 0, cases = 0;
+    check(set_plan(2000000000, 2000000000, 4096, true).count == 0, "plan: an end past the ints: nothing, no overflow");
+    int plain_differs = 0, cases = 0, past = 0, lowered = 0;
     for (int it = 0; it < 300; ++it) {
       const int cap = 600 + rnd() % 3000, lg = 8 + rnd() % 5, alpha = it % 3 ? 5000 : 12;
       Store X(cap, lg), Y(cap, lg), Z(cap, lg);  // the whole prompt every time; its tail with `whole`; its tail as a plain set
       const auto H1 = stream(200 + rnd() % (cap + 400), alpha, 40);
       for (Store* S : {&X, &Y, &Z}) apply_set(*S, 0, H1, false);
       check(same_unit(X, Y), "set 1: equal units", it);
+      check(X.u.len == (int)H1.size() && lo(X.u) == std::max(0, (int)H1.size() - cap), "set 1: the length is the set's, the ring its last cap", it);
       // a reply: decode steps from the prompt's end (each: its rows, and the bonus after them)
-      int pos = std::min((int)H1.size(), cap);
+      int pos = (int)H1.size();
       std::vector<int32_t> hist(H1.begin(), H1.begin() + pos);
-      for (int st = rnd() % 12; st > 0 && pos + 9 < cap; --st) {
+      for (int st = rnd() % 12; st > 0; --st) {
         int32_t rows[8];
         const int count = 1 + rnd() % 7;
         for (int r = 0; r < count; ++r) rows[r] = r == 0 && pos > 0 && pos < (int)hist.size() ? hist[pos] : (int32_t)(rnd() % alpha);
@@ -434,15 +489,20 @@ int main() {
       }
       // the next prompt: the first c ids of the prompt before (c anywhere up to its end), or all of it, or everything the unit holds
       // (the prompt and the reply), then new ones
-      const int kind = rnd() % 3, held = (int)std::min<size_t>(H1.size(), cap);
+      const int kind = rnd() % 3, held = (int)H1.size();
       std::vector<int32_t> H2 = kind == 2 ? hist : std::vector<int32_t>(H1.begin(), H1.begin() + (kind == 1 ? held : (int)(rnd() % (held + 1))));
       const int c = (int)H2.size();
       const auto T = stream(1 + rnd() % 500, alpha, 40);
       H2.insert(H2.end(), T.begin(), T.end());
-      const int from = rnd() % (c + 1);  // the tail sent: from any position the mirror holds the prompt below
+      int from = rnd() % (c + 1);  // the tail sent: from any position the mirror holds the prompt below
+      // the ring's rule (pmirror::ring_from): the whole prompt's set leaves positions [need, n) in the ring, so a tail needs [need,
+      // from) still held; where the ring gave one away (the history passed it by cap), the tail starts at need
+      const int need = std::max(0, (int)H2.size() - cap);
+      if (from > need && lo(Y.u) > need) from = need, ++lowered;
+      past += (int)H2.size() > cap;
       apply_set(X, 0, H2, false);
       apply_set(Y, from, std::vector<int32_t>(H2.begin() + from, H2.end()), true);
-      check(same_unit(X, Y), "a tail with `whole` leaves the unit of the whole prompt's set: length, mirror, table", it);
+      check(same_unit(X, Y), "a tail with `whole` leaves the unit of the whole prompt's set: length, ring, table", it);
       // the control: a tail that starts at the unit's length, as a plain set, is no rewrite: the table keeps what the unit held and
       // the gram that ends at the reply's last token is never indexed, so the unit is not the whole prompt's
       if (kind == 2 && c == Z.u.len && c > held && c < cap) {
@@ -451,6 +511,96 @@ int main() {
       }
     }
     check(cases > 20 && plain_differs > cases / 2, "the control: a plain tail at the unit's end leaves another unit (else the comparison proves nothing)");
+    std::printf("tails with whole: %d prompts past the ring's cap, %d tails lowered by the ring's rule\n", past, lowered);
+    check(past > 30 && lowered > 5, "the tails reached past the cap, and some needed the ring's rule (a run that has none tests nothing)");
+  }
+
+  // 10. the ring past cap: a unit of C slots fed 4C and more positions (a prompt, then decode steps of 1..8 rows and the bonus), at
+  // every step a lookup at the bonus. A source within the ring's window gives the plain history's drafts; a tail whose latest
+  // occurrence lies before the window finds nothing; a match never reads below it.
+  {
+    long steps = 0, past_cap = 0, inwin = 0, inwin_eq = 0, outside = 0, outside_none = 0, coll = 0;
+    for (int it = 0; it < 240; ++it) {
+      const int C = it % 4 == 0 ? 61 : it % 4 == 1 ? 64 : it % 4 == 2 ? 257 : 1000;  // powers of two or not
+      const int alpha = it % 3 ? 400 : 9;
+      const auto T = stream_near(4 * C + 600, alpha, C / 2);
+      Store S(C, 16);
+      const int p0 = kOrder + rnd() % (it % 2 ? C / 2 : 2 * C);  // a prompt below the cap, or past it
+      apply_set(S, 0, std::vector<int32_t>(T.begin(), T.begin() + p0), false);
+      check(S.u.len == p0 && lo(S.u) == std::max(0, p0 - C), "ring: a set's length and window", it);
+      while (S.u.len + 10 < (int)T.size()) {
+        const int pos0 = S.u.len - 1, count = 1 + rnd() % 8;
+        append_step(S.u, pos0, count, T.data() + pos0, T[pos0 + count]);
+        const int P = S.u.len - 1, l = lo(S.u);
+        ++steps, past_cap += P >= C;
+        check(S.u.len == pos0 + count + 1 && l == std::max(0, S.u.len - C), "ring: a step's length and window", it);
+        const int k = rnd() % 3 ? 0 : rnd() % 4;
+        std::vector<int32_t> d(k);
+        for (int j = 0; j < k; ++j) d[j] = rnd() % 4 ? T[P + 1 + j] : (int32_t)(rnd() % alpha);
+        const int maxm = 1 + rnd() % kMaxDrafts;
+        int32_t out[kMaxDrafts + 1];
+        Match mt;
+        const int m = propose(S.u, P, d.data(), k, maxm, kOrder, out, &mt);
+        check(mt.e < 0 || mt.e - (kOrder - 1) >= l, "ring: a match never lies below the window", it);
+        const Ref rw = ref_find_win(T, P, d, k, l), ra = ref_find(T, P, d, k);
+        const bool same = rw.e >= 0 ? mt.e == rw.e && mt.len == rw.len : mt.e < 0;
+        const bool displaced = mt.e < 0 && rw.e >= 0 && (int)S.tab[tab_slot_of(S.u, T, P, d, k)] > rw.e;  // a later gram took the slot
+        check(same || displaced, "ring: the match equals the windowed reference's (or a later gram holds its slot)", it);
+        coll += displaced;
+        if (ra.e >= 0 && ra.e - (kOrder - 1) >= l) {  // the plain history's latest source is within the window: its drafts
+          ++inwin;
+          const auto want = drafts_after(T, P, ra.e, maxm);
+          const bool eq = m == (int)want.size() && std::equal(want.begin(), want.end(), out) && mt.e == ra.e;
+          inwin_eq += eq;
+          check(eq || displaced, "ring: a source within the last C positions gives the plain history's drafts", it);
+        } else if (ra.e >= 0) {  // its latest occurrence is older than the window: nothing
+          ++outside, outside_none += m == 0 && mt.e < 0;
+          check(m == 0 && mt.e < 0, "ring: a source older than the window gives no drafts", it);
+        }
+      }
+    }
+    std::printf("ring: %ld steps (%ld past the cap), %ld sources in the window (%ld drafts equal), %ld only older (%ld none), %ld displaced\n",
+                steps, past_cap, inwin, inwin_eq, outside, outside_none, coll);
+    check(past_cap > steps / 2 && inwin > 2000 && inwin_eq > inwin * 9 / 10, "ring: most steps past the cap, and copies found there");
+    check(outside > 50, "ring: tails whose source is older than the window met (else the window's edge is untested)");
+  }
+  // 10b. a stale entry: the table names a gram the ring gave away, and its slots now hold the same tokens (refused by the bound)
+  {
+    const int C = 64;
+    std::vector<int32_t> H(80);
+    for (int i = 0; i < 80; ++i) H[i] = 1000 + i;              // distinct filler
+    for (int i = 0; i < kOrder; ++i) H[i] = H[33 + i] = H[64 + i] = 500 + i;  // G at 0..7, 33..40 and 64..71 (slots 0..7 again)
+    Store S(C, 12);
+    apply_set(S, 0, std::vector<int32_t>(H.begin(), H.begin() + 71), false);  // positions [7, 71) held
+    const int32_t row0 = H[70];
+    append_step(S.u, 70, 1, &row0, H[71]);  // len 72, P = 71: the tail 64..71 is G; held [8, 72)
+    check(lo(S.u) == 8 && tok_at(S.u, 71) == 507 && tok_at(S.u, 64) == 500, "stale: the ring holds G in slots 0..7 (positions 64..71)");
+    int32_t out[kMaxDrafts + 1];
+    Match mt;
+    int m = propose(S.u, 71, nullptr, 0, 7, kOrder, out, &mt);
+    check(mt.e == 40 && m == 7 && out[0] == H[41], "stale: the occurrence in the window (ends at 40) is found");
+    const int slot = tab_slot_of(S.u, H, 71, {}, 0);
+    S.tab[slot] = 7;  // an entry for G's first occurrence, whose slots now hold positions 64..71: the same tokens
+    m = propose(S.u, 71, nullptr, 0, 7, kOrder, out, &mt);
+    check(m == 0 && mt.e < 0, "stale: an entry into slots the ring gave away is refused (its tokens would compare equal)");
+    // a rewind past the cap: a step below the end keeps held only what was held below it
+    Store R(C, 12);
+    std::vector<int32_t> L(200);
+    for (int i = 0; i < 200; ++i) L[i] = 2000 + i;
+    apply_set(R, 0, L, false);
+    const int32_t rows[2] = {L[150], 7777};
+    append_step(R.u, 150, 2, rows, 7778);  // len 153; positions [89, 136) hold 153..199's tokens in their slots
+    check(R.u.len == 153 && lo(R.u) == 136 && tok_at(R.u, 140) == L[140] && tok_at(R.u, 151) == 7777, "rewind: the window is [136, 153)");
+    check(!held(R.u, 135) && held(R.u, 136) && !held(R.u, 153), "rewind: positions under the old window are not held");
+  }
+  // 10c. below the cap the ring is the plain array: slot p is position p, nothing is cut, the table is a larger ring's
+  {
+    for (int it = 0; it < 50; ++it) {
+      const auto H = stream(100 + rnd() % 900, 50, 30);
+      Store A((int)H.size() + 1, 14), B(1 << 16, 14);
+      apply_set(A, 0, H, false), apply_set(B, 0, H, false);
+      check(lo(A.u) == 0 && A.tab == B.tab && std::equal(H.begin(), H.end(), A.tok.begin()), "below cap: the array of before", it);
+    }
   }
 
   std::printf("%d checks, %d failed\n", checks, fails);

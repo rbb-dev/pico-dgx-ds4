@@ -253,13 +253,20 @@ internal keys.
 through the front-end with the dashboard open: 999,999 tokens in 97.3 s, 2,050,000 in 225.0 s and 4,149,999 in 552.6 s, then
 105.5, 105.0 and 95.8 t/s of decode (README, [Context to 4M](../README.md#context-to-4m)).
 
-**Batching and graphs.** A step never mixes factors: `run()` takes the requests of the first one's factor and leaves the others
-at the front of the rotation; each slot carries its factor (the state operation `kStFactor`). The captured graphs are keyed by
-(rows, context, factor), because the captured kernels' parameters hold the factor.
+**Batching and graphs.** A step holds rows of any factors: each slot carries its factor (the state operation `kStFactor`), the host
+writes each row's factor into the step's input (`StepIn::fac`) and every row rotates by its own. The captured graphs are keyed by
+(rows, context, window level), the level being the largest factor of the step's rows: it chooses the index scans' score buffers,
+their split over the ranks (`--pscan ext`) and whether the step writes the rotary table's tail. `DSGB10_YARN_MIX=0` (a test
+control) restores runs of one factor: `run()` then takes the requests of the first one's factor and leaves the others at the
+front of the rotation.
 
-**Rotary values and selection.** Factor 16 reads the rotary table built at start; factors 32 and 64 compute each cos and sin in
-the kernels from (position, factor), by the code that builds the table (`rope_calc.cuh`), so no table of 0.5 or 1 GiB a rank is
-spent per factor. The kernels' factor-16 values equal the table's bit for bit (`rope_factor_test`). The dense index scan has two
+**Rotary values and selection.** Factor 16 reads the rotary table built at start; in a prompt pass factors 32 and 64 compute each
+cos and sin in the kernels from (position, factor), by the code that builds the table (`rope_calc.cuh`), so no table of 0.5 or
+1 GiB a rank is spent per factor. In a decode step every rotation of a row is at its position or the one before it (the window
+key, the queries, the output, and a compressed entry at `(p / ratio) * ratio`): a row of factor 32 or 64 reads both from two rows
+past the table's end, which the step writes first on a side stream beside layers 0-1 (they rotate with the plain rotation, no
+table) with the same code (`attn::rope_tail`), through its offset `StepIn::roff`; a factor-16 row's offset is 0. The kernels'
+values equal the table's bit for bit (`rope_factor_test`). The dense index scan has two
 instantiations: at or below 1,048,576 keys the standard path; above it a wide path that lists the selected blocks in segments
 of 65,536 and flushes its packed 16-bit histogram counters every 64 chunks, since a counter holds 65,535 and a 4M scan can
 overflow it (`sel_tests`: selection against a host top-k at 256K, 1M, 2M and 4M).
