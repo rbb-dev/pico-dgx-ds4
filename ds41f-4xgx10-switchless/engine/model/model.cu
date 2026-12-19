@@ -819,9 +819,9 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     std::printf("model: the experts' up kernel in steps of 2..16 rows: %s (DSGB10_MOE_QUEUE=%d)\n",
                 moe_queue() ? "the task queue, claimed as a task starts" : "fixed shares", moe_queue() ? 1 : 0);
   }
-  if (!opt.ablit.empty()) {
-    ablit::load(ab, opt.ablit, rank);
-    if (rank == 0) std::printf("model: runtime abliteration from %s\n", opt.ablit.c_str());
+  for (size_t i = 0; i < opt.ablit.size(); ++i) {
+    const int slot = ablit::load(ab, opt.ablit[i], rank);
+    if (rank == 0) std::printf("model: runtime abliteration slot %d from %s\n", slot, opt.ablit[i].c_str());
   }
   bound = true;
 }
@@ -1364,7 +1364,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
     }
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
-    if (ab.on && ab.s[L][1] != 0.f)
+    if (ab.any_shexp(L))
       die("DSGB10_WIDE_EXACT / DSGB10_R16_EXACT bit 8 without the row-group MoE (bit 64 with bit 8) keeps only the last group's "
           "shared-expert activations: the abliteration needs 95");
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
@@ -1401,7 +1401,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     if (R == 1 && dsk::amoe_on()) mc.carveout = 100;  // DSK_AMOE: the all-reduce below is the other half
     dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess, &in_d->rows);
   }
-  if (ab.on && ab.s[L][1] != 0.f) {  // the shared expert's share of this rank's partial, through its activations
+  if (ab.any_shexp(L)) {  // the shared expert's share of this rank's partial, through its activations
     const uint8_t *hq, *hs;
     if (nrg || (wide && (wx & 72) == 72)) {  // the shared expert's activations moe_rows left
       dsk::moe_rows_shared(moe_pws, &hq, &hs);
@@ -1414,6 +1414,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     }
     ablit::shexp(ymoe, R, kDim, hq, 576, hs, 18, ab, L, in_d, st);
   }
+  if (ab.any_ffn_all(L)) ablit::ffn_rows_f32(ymoe, R, kDim, ab, L, in_d, st);
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
   join(sa);  // the mixes (posted: hc_project_post and mix_finish; nothing between takes a ring number)

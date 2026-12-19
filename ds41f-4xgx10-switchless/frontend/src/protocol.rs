@@ -122,8 +122,30 @@ pub const FLAG_IMAGES: u32 = 8;
 /// vision: the image part follows prompt[] as pixels (vision::encode_pixels), not rows; never with FLAG_IMAGES (the engine closes the
 /// connection on a frame that has both)
 pub const FLAG_PIXELS: u32 = 32;
-/// the ablated weights path: the request runs with the ablation direction applied
+/// the ablated weights path: the request runs with the ablation direction applied.
+/// FLAG_ABLIT alone selects slot 1 (backwards-compatible); bits 16..19 carry slot 1..15 when multiple --ablit files are loaded.
 pub const FLAG_ABLIT: u32 = 16;
+pub const FLAG_ABLIT_SLOT_SHIFT: u32 = 16;
+pub const FLAG_ABLIT_SLOT_MASK: u32 = 0xFu32 << FLAG_ABLIT_SLOT_SHIFT;
+
+pub fn ablit_flags(slot: u8) -> u32 {
+    match slot {
+        0 => 0,
+        1 => FLAG_ABLIT,
+        s => FLAG_ABLIT | (((s as u32) & 0xF) << FLAG_ABLIT_SLOT_SHIFT),
+    }
+}
+
+pub fn ablit_slot(flags: u32) -> u8 {
+    let s = ((flags & FLAG_ABLIT_SLOT_MASK) >> FLAG_ABLIT_SLOT_SHIFT) as u8;
+    if s != 0 {
+        s
+    } else if flags & FLAG_ABLIT != 0 {
+        1
+    } else {
+        0
+    }
+}
 /// The request carries only the suffix of its prompt (`Submit::prefix` names the rest); only on a connection of `VERSION_PREFIX`.
 /// Set by the encoder from `Submit::prefix`, never by a caller.
 pub const FLAG_PREFIX: u32 = 64;

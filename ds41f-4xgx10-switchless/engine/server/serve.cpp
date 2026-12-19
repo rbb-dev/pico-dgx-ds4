@@ -2107,7 +2107,7 @@ class Server {
     }
 #endif
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
-    f.sp.ablit = (h.flags & fe::kFlagAblit) ? 1.f : 0.f;  // the runtime abliteration on this request (--ablit)
+    f.sp.ablit = (float)fe::ablit_slot(h.flags);  // the runtime abliteration slot on this request (--ablit)
     for (const fe::ImageSpan& sp : f.rq.spans) f.img.rows += sp.rows;
     flying_.insert(h.session_id);
     JoinAsk ja;

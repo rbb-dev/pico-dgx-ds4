@@ -9,7 +9,7 @@ use crate::dashboard::ReqMeta;
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
+use crate::protocol::{ablit_flags, ablit_slot, DoneReason, Submit, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use deepseek_recipe::stream::InferenceTokenLogprob;
 use crate::pyjson::truthy;
 use crate::session::{Cut, ImageKey, Resume, SessionTable, Turn};
@@ -38,8 +38,12 @@ const PRIORITY: &str = "normal";
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub model_name: String,
-    /// Also serve `{model_name}-ablit`: a request naming it runs on the ablated weights path.
+    /// Also serve `{model_name}-ablit`: a request naming it runs on the ablated weights path (slot 1),
+    /// when `ablit_aliases` is empty.
     pub ablit_alias: bool,
+    /// Explicit ordered variant suffixes (`--ablit-alias NAME`, repeatable up to 4): index `i` maps
+    /// `{model_name}-{NAME}` to engine slot `i + 1`. Empty falls back to `ablit_alias` (`["ablit"]` or `[]`).
+    pub ablit_aliases: Vec<String>,
     /// The host names the dashboard answers (its requests' Host): the listen addresses, localhost, and --dashboard-host's.
     /// A request naming another host is refused, so a page that rebinds a name of its own to this address gets nothing.
     pub dashboard_hosts: Vec<String>,
@@ -96,6 +100,17 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Effective ordered runtime-abliteration suffixes (slot 1, 2, ...).
+    pub fn effective_ablit_aliases(&self) -> Vec<&str> {
+        if !self.ablit_aliases.is_empty() {
+            self.ablit_aliases.iter().map(String::as_str).collect()
+        } else if self.ablit_alias {
+            vec!["ablit"]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The address image and video requests go to: the container's, or with `VisionKind::Engine` the media worker's.
     pub fn image_addr(&self) -> Option<&str> {
         match self.vision {
@@ -288,9 +303,14 @@ impl App {
         }
     }
 
-    /// The served name that asks for the ablated path, when it is served.
+    /// The first served ablit name, when any variant is served (kept for dashboard compatibility).
     pub fn ablit_name(&self) -> Option<String> {
-        self.cfg.ablit_alias.then(|| format!("{}-ablit", self.cfg.model_name))
+        self.ablit_names().into_iter().next()
+    }
+
+    /// All served variant names in slot order (slot 1, 2, ...).
+    pub fn ablit_names(&self) -> Vec<String> {
+        self.cfg.effective_ablit_aliases().into_iter().map(|s| format!("{}-{s}", self.cfg.model_name)).collect()
     }
 
     /// The table forgets every session the engine does not hold (`held`: the sessions it said it holds at its connect).
@@ -677,7 +697,7 @@ impl Drop for Planned {
 }
 
 /// `plan_shared` on a blocking thread, the sessions it evicts released on the engine there; the plan comes with its `Planned`.
-async fn plan_owned(app: &Arc<App>, prompt: Rendered, ablit: bool, keys: Vec<ImageKey>) -> Result<(crate::session::Plan, Planned), ApiError> {
+async fn plan_owned(app: &Arc<App>, prompt: Rendered, ablit: u8, keys: Vec<ImageKey>) -> Result<(crate::session::Plan, Planned), ApiError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let app2 = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -701,7 +721,7 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return *r;
     }
-    let names: Vec<String> = std::iter::once(app.cfg.model_name.clone()).chain(app.ablit_name()).collect();
+    let names: Vec<String> = std::iter::once(app.cfg.model_name.clone()).chain(app.ablit_names()).collect();
     let body = models_body(&names, app.engine.info().map(|i| i.max_context));
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -740,8 +760,8 @@ pub struct Prepared {
     pub model: String,
     /// What the dashboard calls the request's key: the request's `user` field, else `api`.
     pub key_label: String,
-    /// `Some(true)`: the request named the ablit name; None: it follows the default.
-    pub ablit: Option<bool>,
+    /// `Some(slot)` (1..=4): the request named a variant alias; None: stock (slot 0).
+    pub ablit: Option<u8>,
     /// The reply also goes out as its ids (`Gen::take_raw_ids`), for the routes whose replies deepseek-recipe writes
     /// (/v1/messages, /v1/responses); the chat route's parser runs either way.
     pub raw: bool,
@@ -750,16 +770,31 @@ pub struct Prepared {
     pub reasoning_first: bool,
 }
 
-/// The served name and weights path a request's `model` asks for: `{name}-ablit` (when served) is the
-/// ablated path under that name; the 1017 engine's two names (`served::legacy_names`) are the plain and the
-/// ablated path under the name sent; anything else is `name` on the default path.
-pub fn resolve_model(cfg: &ServerConfig, model: Option<&Value>) -> (String, Option<bool>) {
+/// The served name and weights path slot a request's `model` asks for: `{name}-{alias}` (when served)
+/// selects slot 1..=N under that name; the 1017 engine's two names (`served::legacy_names`) are the plain
+/// and slot-1 paths under the name sent; anything else is `name` on the default stock path.
+pub fn resolve_model(cfg: &ServerConfig, model: Option<&Value>) -> (String, Option<u8>) {
+    let aliases = cfg.effective_ablit_aliases();
     match model.and_then(Value::as_str) {
-        Some(m) if cfg.ablit_alias && m == format!("{}-ablit", cfg.model_name) => (m.to_string(), Some(true)),
-        Some(m) => match crate::served::legacy_names(&cfg.model_name, cfg.ablit_alias).into_iter().find(|(n, _)| n == m) {
-            Some((name, ablit)) => (name, ablit.then_some(true)),
-            None => (cfg.model_name.clone(), None),
-        },
+        Some(m) => {
+            for (idx, suffix) in aliases.iter().enumerate() {
+                if m == format!("{}-{suffix}", cfg.model_name) {
+                    return (m.to_string(), Some((idx + 1) as u8));
+                }
+            }
+            let has_ablit = aliases.iter().any(|&s| s == "ablit");
+            match crate::served::legacy_names(&cfg.model_name, has_ablit).into_iter().find(|(n, _)| n == m) {
+                Some((name, ablit)) => {
+                    let slot = if ablit {
+                        aliases.iter().position(|&s| s == "ablit").map(|i| (i + 1) as u8)
+                    } else {
+                        None
+                    };
+                    (name, slot)
+                }
+                None => (cfg.model_name.clone(), None),
+            }
+        }
         None => (cfg.model_name.clone(), None),
     }
 }
@@ -1588,7 +1623,7 @@ impl Gen {
         let named = if r.submit.base_session_id != 0 { r.submit.base_session_id } else { r.submit.session_id };
         let old = self.session_id;
         self.app.sessions.lock().unwrap().forget_lost(named, old);
-        let (plan, planned) = plan_owned(&self.app, self.prompt.clone(), r.meta.ablit, Vec::new()).await.map_err(|e| GenError::server(e.2))?;
+        let (plan, planned) = plan_owned(&self.app, self.prompt.clone(), ablit_slot(r.submit.flags), Vec::new()).await.map_err(|e| GenError::server(e.2))?;
         let version = self.app.engine.info().map_or(crate::protocol::VERSION, |i| i.version);
         let prefix = plan.prefix_mode(version, false);
         let describe = plan.describe(self.prompt.text.len());
@@ -1881,13 +1916,13 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     if !p.images.is_empty() {
         return start_images(app, p, pass, info).await;
     }
-    let ablit = p.ablit.unwrap_or(false);
+    let ablit_slot_id = p.ablit.unwrap_or(0);
     {
         let mut t = app.sessions.lock().unwrap();
         t.keep_for(info.keep_positions, info.max_context);
         t.set_image_bytes(app.image_mem.image_bytes());
     }
-    let (plan, planned) = plan_owned(app, p.prompt.clone(), ablit, Vec::new()).await?;
+    let (plan, planned) = plan_owned(app, p.prompt.clone(), ablit_slot_id, Vec::new()).await?;
     let lock_held = plan.lock_held;
     let ctx = info.max_context as usize;
     let describe = plan.describe(p.prompt.text.len());
@@ -1920,7 +1955,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs.is_some() { FLAG_LOGPROBS } else { 0 }
-            | if ablit { FLAG_ABLIT } else { 0 },
+            | ablit_flags(ablit_slot_id),
         n_top_logprobs: p.logprobs.unwrap_or(0),
         prefix_hint: hint,
         stop_ids: stop_ids.clone(),
@@ -1928,7 +1963,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         images: None,
         prefix: None,
     };
-    let meta = ReqMeta { key_label: p.key_label.clone(), ablit, prompt_tokens: n_prompt as u32, endpoint: ENDPOINT, priority: PRIORITY };
+    let meta = ReqMeta { key_label: p.key_label.clone(), ablit: ablit_slot_id != 0, prompt_tokens: n_prompt as u32, endpoint: ENDPOINT, priority: PRIORITY };
     let retry = prefix.then(|| Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
     let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
     let submit = Submit { prompt: ids.clone(), prefix: prefix.then_some((epoch, from.ids)), ..template };
@@ -2083,13 +2118,13 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     };
     let (text, ats) = crate::vision::expand_text(&p.prompt, &enc.rows).map_err(bad)?;
     let keys: Vec<ImageKey> = (0..ats.len()).map(|i| ImageKey { at: ats[i], rows: enc.rows[i], hash: enc.hashes[i] }).collect();
-    let ablit = p.ablit.unwrap_or(false);
+    let ablit_slot_id = p.ablit.unwrap_or(0);
     {
         let mut t = app.sessions.lock().unwrap();
         t.keep_for(info.keep_positions, info.max_context);
         t.set_image_bytes(app.image_mem.image_bytes());
     }
-    let (plan, planned) = plan_owned(app, text.clone(), ablit, keys.clone()).await?;
+    let (plan, planned) = plan_owned(app, text.clone(), ablit_slot_id, keys.clone()).await?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
     // a whole request holds the rows its images do take from here, no longer the most they could
     if let Some(r) = &rows_held {
@@ -2137,7 +2172,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             | if enc.keys { crate::protocol::FLAG_IMAGE_KEYS } else { 0 }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs.is_some() { FLAG_LOGPROBS } else { 0 }
-            | if ablit { FLAG_ABLIT } else { 0 },
+            | ablit_flags(ablit_slot_id),
         n_top_logprobs: p.logprobs.unwrap_or(0),
         prefix_hint: hint,
         stop_ids: stop_ids.clone(),
@@ -2145,7 +2180,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: None,
         prefix: None,
     };
-    let meta = ReqMeta { key_label: p.key_label.clone(), ablit, prompt_tokens: ids.len() as u32, endpoint: ENDPOINT, priority: PRIORITY };
+    let meta = ReqMeta { key_label: p.key_label.clone(), ablit: ablit_slot_id != 0, prompt_tokens: ids.len() as u32, endpoint: ENDPOINT, priority: PRIORITY };
     let repair = Some(Retry { submit: template.clone(), meta: meta.clone(), ctx, max_tokens: p.max_tokens });
     let start = parser_start(p.reasoning_first);
     // Loop Repair: a reply that starts in its reasoning keeps what its follow-up (which carries its images) needs, until the reasoning
@@ -2290,6 +2325,7 @@ pub(crate) mod tests {
         ServerConfig {
             model_name: "m".into(),
             ablit_alias: true,
+            ablit_aliases: Vec::new(),
             dashboard_hosts: vec!["localhost".into(), "127.0.0.1".into()],
             api_key: None,
             max_tokens_cap: 32768,
@@ -2484,7 +2520,7 @@ pub(crate) mod tests {
     fn model_names_resolve_to_a_weights_path() {
         let c = cfg();
         let r = |m: Option<Value>| resolve_model(&c, m.as_ref());
-        assert_eq!(r(Some(json!("m-ablit"))), ("m-ablit".to_string(), Some(true)));
+        assert_eq!(r(Some(json!("m-ablit"))), ("m-ablit".to_string(), Some(1)));
         assert_eq!(r(Some(json!("m"))), ("m".to_string(), None));
         assert_eq!(r(Some(json!("gpt-4"))), ("m".to_string(), None));
         assert_eq!(r(Some(json!(null))), ("m".to_string(), None));
@@ -2492,6 +2528,14 @@ pub(crate) mod tests {
         assert_eq!(r(Some(json!("M-ablit"))), ("m".to_string(), None), "names are exact");
         let off = ServerConfig { ablit_alias: false, ..cfg() };
         assert_eq!(resolve_model(&off, Some(&json!("m-ablit"))), ("m".to_string(), None));
+        let multi = ServerConfig { ablit_aliases: vec!["ablit".into(), "derisked".into()], ..cfg() };
+        assert_eq!(resolve_model(&multi, Some(&json!("m"))), ("m".to_string(), None));
+        assert_eq!(resolve_model(&multi, Some(&json!("m-ablit"))), ("m-ablit".to_string(), Some(1)));
+        assert_eq!(resolve_model(&multi, Some(&json!("m-derisked"))), ("m-derisked".to_string(), Some(2)));
+        assert_eq!(ablit_slot(ablit_flags(0)), 0);
+        assert_eq!(ablit_slot(ablit_flags(1)), 1);
+        assert_eq!(ablit_slot(ablit_flags(2)), 2);
+        assert_eq!(ablit_flags(1), FLAG_ABLIT, "slot 1 wire bit unchanged");
         // the chat route's conversion carries it: recipe_routes::tests::chat_model_names_resolve_to_a_weights_path
     }
 
@@ -2503,9 +2547,9 @@ pub(crate) mod tests {
         let r = |c: &ServerConfig, m: &str| resolve_model(c, Some(&json!(m)));
         let (new, old) = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017");
         assert_eq!(r(&c, new), (new.to_string(), None));
-        assert_eq!(r(&c, &format!("{new}-ablit")), (format!("{new}-ablit"), Some(true)));
+        assert_eq!(r(&c, &format!("{new}-ablit")), (format!("{new}-ablit"), Some(1)));
         assert_eq!(r(&c, old), (old.to_string(), None));
-        assert_eq!(r(&c, &format!("{old}-ablit")), (format!("{old}-ablit"), Some(true)));
+        assert_eq!(r(&c, &format!("{old}-ablit")), (format!("{old}-ablit"), Some(1)));
         assert_eq!(r(&c, "gpt-4"), (new.to_string(), None));
         assert_eq!(resolve_model(&c, None), (new.to_string(), None));
         let off = ServerConfig { ablit_alias: false, ..c.clone() };

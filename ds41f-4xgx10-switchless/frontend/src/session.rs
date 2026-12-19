@@ -118,8 +118,8 @@ struct Session {
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
     t_used: u64,
-    /// The ablated weights path: its state was computed with the ablation direction applied.
-    ablit: bool,
+    /// The runtime-abliteration slot (0 = stock, 1..=15 = loaded --ablit slot).
+    ablit: u8,
     /// The YaRN factor its state was computed at (`factor_for` its prompt's ids when it was created).
     factor: u32,
     /// The images of its prompt, in order.
@@ -147,8 +147,8 @@ impl Session {
     }
 
     /// A record with no history, for a session that starts (a new conversation or a fork).
-    fn empty(ablit: bool, factor: u32, clock: u64) -> Session {
-        Session { cuts: Vec::new(), prompt_len: 0, busy: false, last_used: clock, t_used: 0, ablit, factor, images: Vec::new(), keys: Vec::new(), epoch: 0, n_hist: 0, born: 0 }
+    fn empty(ablit: impl Into<u8>, factor: u32, clock: u64) -> Session {
+        Session { cuts: Vec::new(), prompt_len: 0, busy: false, last_used: clock, t_used: 0, ablit: ablit.into(), factor, images: Vec::new(), keys: Vec::new(), epoch: 0, n_hist: 0, born: 0 }
     }
 
     /// Whether a request can continue it: its last turn finished and the engine reported its history.
@@ -161,17 +161,17 @@ impl Session {
 /// range and at every index level.
 pub struct Prompt<'a> {
     rendered: &'a Rendered,
-    ablit: bool,
+    ablit: u8,
     images: &'a [ImageKey],
     edges: Vec<Edge>,
     keys: Vec<u128>,
 }
 
 impl<'a> Prompt<'a> {
-    pub fn new(rendered: &'a Rendered, ablit: bool, images: &'a [ImageKey]) -> Prompt<'a> {
+    pub fn new(rendered: &'a Rendered, ablit: impl Into<u8>, images: &'a [ImageKey]) -> Prompt<'a> {
         let (mut edges, keys) = scan(&rendered.text, &rendered.ranges, &Resume::start(), 0);
         edges.retain(|e| !in_image_run(images, e.bytes));
-        Prompt { rendered, ablit, images, edges, keys }
+        Prompt { rendered, ablit: ablit.into(), images, edges, keys }
     }
 
     /// The ids of the prompt after byte `from` (0 or an edge), on up to `threads` threads.
@@ -350,6 +350,9 @@ fn older_layout(f: &[u8]) -> Option<&str> {
 const TABLE_FLAG_ABLIT: u64 = 1;
 /// The session's record ends with its images: u64 count, then (at, rows, hash) as three u64 each.
 const TABLE_FLAG_IMAGES: u64 = 2;
+/// Runtime-abliteration slot (1..=15) in bits 8..11; when 0, falls back to TABLE_FLAG_ABLIT (slot 1).
+const TABLE_FLAG_ABLIT_SLOT_SHIFT: u32 = 8;
+const TABLE_FLAG_ABLIT_SLOT_MASK: u64 = 0xFu64 << TABLE_FLAG_ABLIT_SLOT_SHIFT;
 
 const FNV_START: u64 = 1469598103934665603;
 
@@ -497,7 +500,12 @@ fn saved_in(s: &Session, now: u64, max_age_s: u64) -> bool {
 /// One session's record in a saved table: u64 id, last_used, t_used, prompt_len, flags, factor, epoch, n_hist, n_keys, n_cuts; the
 /// keys (16 bytes each); the cuts as (bytes u64, ids u64, hash 16 bytes); with `TABLE_FLAG_IMAGES` the images.
 fn write_session(body: &mut Vec<u8>, id: u64, s: &Session) {
-    let flags = (if s.ablit { TABLE_FLAG_ABLIT } else { 0 }) | (if s.images.is_empty() { 0 } else { TABLE_FLAG_IMAGES });
+    let ablit_bits = match s.ablit {
+        0 => 0,
+        1 => TABLE_FLAG_ABLIT,
+        slot => TABLE_FLAG_ABLIT | (((slot as u64) & 0xF) << TABLE_FLAG_ABLIT_SLOT_SHIFT),
+    };
+    let flags = ablit_bits | (if s.images.is_empty() { 0 } else { TABLE_FLAG_IMAGES });
     for v in [id, s.last_used, s.t_used, s.prompt_len as u64, flags, s.factor as u64, s.epoch, s.n_hist as u64, s.keys.len() as u64, s.cuts.len() as u64] {
         body.extend(v.to_le_bytes());
     }
@@ -554,7 +562,8 @@ fn read_session(r: &mut Bytes, now: u64, max_age_s: u64) -> Result<Option<(u64, 
     if !shaped || now.saturating_sub(t_used) > max_age_s || images.iter().any(|k| k.rows < 3) {
         return Ok(None);
     }
-    let ablit = flags & TABLE_FLAG_ABLIT != 0;
+    let slot_bits = ((flags & TABLE_FLAG_ABLIT_SLOT_MASK) >> TABLE_FLAG_ABLIT_SLOT_SHIFT) as u8;
+    let ablit = if slot_bits != 0 { slot_bits } else if flags & TABLE_FLAG_ABLIT != 0 { 1 } else { 0 };
     Ok(Some((id, Session { cuts, prompt_len, busy: false, last_used, t_used, ablit, factor: factor as u32, images, keys, epoch, n_hist: n_hist as u32, born: 0 })))
 }
 
@@ -823,14 +832,14 @@ struct Found {
 /// tokenised: the prompt is scanned first, the table picks a session under the lock, the text after its cut is tokenised outside it,
 /// and the choice is made again under the lock to commit. A choice the table has since changed is made over (after a few times,
 /// under the lock). Returns the plan and the sessions to RELEASE on the engine.
-pub fn plan_shared(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey]) -> (Plan, Vec<u64>) {
-    plan_shared_with(table, prompt, tok, threads, ablit, images, &mut || {})
+pub fn plan_shared(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: impl Into<u8>, images: &[ImageKey]) -> (Plan, Vec<u64>) {
+    plan_shared_with(table, prompt, tok, threads, ablit.into(), images, &mut || {})
 }
 
 /// `plan_shared`, with `between` called after each choice is tokenised and before the table is locked again to commit it: the moment
 /// another request may take the session (a test's hook).
-fn plan_shared_with(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey], between: &mut dyn FnMut()) -> (Plan, Vec<u64>) {
-    let p = Prompt::new(prompt, ablit, images);
+fn plan_shared_with(table: &Mutex<SessionTable>, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: impl Into<u8>, images: &[ImageKey], between: &mut dyn FnMut()) -> (Plan, Vec<u64>) {
+    let p = Prompt::new(prompt, ablit.into(), images);
     let (mut only, mut tries) = (None, 0);
     let mut tokenised: Option<(usize, Vec<u32>)> = None;
     let mut held = Duration::ZERO;
@@ -1147,15 +1156,15 @@ impl SessionTable {
     /// Choose the session and the ids for a prompt of the weights path `ablit`: only sessions of
     /// that path are candidates. The chosen session is busy until `finish`, `give_up` or `abandon`. Returns the
     /// plan and the sessions to RELEASE on the engine.
-    pub fn plan(&mut self, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
-        self.plan_images(prompt, tok, threads, ablit, &[])
+    pub fn plan(&mut self, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: impl Into<u8>) -> (Plan, Vec<u64>) {
+        self.plan_images(prompt, tok, threads, ablit.into(), &[])
     }
 
     /// `plan` for a prompt with images: `prompt` has each image's placeholder written once per row (each a special range), and
     /// `images` says where each run starts in it, how long it is and what the image is. A session whose
     /// images inside the shared text are not these (see the module comment) is no candidate.
-    pub fn plan_images(&mut self, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: bool, images: &[ImageKey]) -> (Plan, Vec<u64>) {
-        let p = Prompt::new(prompt, ablit, images);
+    pub fn plan_images(&mut self, prompt: &Rendered, tok: &Tokenizer, threads: usize, ablit: impl Into<u8>, images: &[ImageKey]) -> (Plan, Vec<u64>) {
+        let p = Prompt::new(prompt, ablit.into(), images);
         self.plan_locked(&p, tok, threads)
     }
 
@@ -1653,7 +1662,7 @@ mod tests {
             // never across the weights path or the factor
             let src = if plan.base_session_id != 0 { plan.base_session_id } else { plan.session_id };
             if let Some(s) = self.t.sessions.get(&src).filter(|s| s.ready()) {
-                assert_eq!(s.ablit, ablit, "a session of the other weights path was continued");
+                assert_eq!(s.ablit, u8::from(ablit), "a session of the other weights path was continued");
                 assert_eq!(s.factor, factor_for(plan.total()), "a session of another factor was continued");
             }
             let prefix = plan.prefix_mode(self.version, !images.is_empty());
@@ -3904,5 +3913,45 @@ mod tests {
         assert!(counted < 32 << 20, "{} MiB counted for {big_tokens} tokens", counted >> 20);
         assert!(counted.abs_diff(held_big) * 10 < held_big, "counted {counted}, allocated {held_big}");
         assert!(old_at_target > 500 << 20, "text-and-ids records count {} MiB for the same tokens", old_at_target >> 20);
+    }
+
+    #[test]
+    fn multi_slot_ablit_sessions_stay_isolated_and_persist() {
+        let tok = syn();
+        let mut t = SessionTable::new(100, 1 << 20);
+        let text = turn(SYS, "Shared long prompt used across stock, ablit, and derisked variants.");
+        let pr = marked(&tok, &text);
+        let rep = reply(&tok, "OK.");
+        // Stock (0), ablit (1), derisked (2) all get distinct sessions and never reuse each other
+        let (p0, _) = t.plan(&pr, &tok, 1, 0u8);
+        finish_plan_r(&mut t, &tok, &p0, &pr, &rep, &[]);
+        let (p1, _) = t.plan(&pr, &tok, 1, 1u8);
+        assert_ne!(p1.session_id, p0.session_id);
+        assert_eq!(p1.base_session_id, 0);
+        finish_plan_r(&mut t, &tok, &p1, &pr, &rep, &[]);
+        let (p2, _) = t.plan(&pr, &tok, 1, 2u8);
+        assert_ne!(p2.session_id, p0.session_id);
+        assert_ne!(p2.session_id, p1.session_id);
+        assert_eq!(p2.base_session_id, 0);
+        finish_plan_r(&mut t, &tok, &p2, &pr, &rep, &[]);
+        // Each slot reuses its own session
+        let (r0, _) = t.plan(&pr, &tok, 1, 0u8);
+        assert_eq!(r0.session_id, p0.session_id);
+        t.give_up(r0.session_id);
+        let (r1, _) = t.plan(&pr, &tok, 1, 1u8);
+        assert_eq!(r1.session_id, p1.session_id);
+        t.give_up(r1.session_id);
+        let (r2, _) = t.plan(&pr, &tok, 1, 2u8);
+        assert_eq!(r2.session_id, p2.session_id);
+        t.give_up(r2.session_id);
+        // Disk save/load preserves slot 0, 1, 2
+        let path = std::env::temp_dir().join(format!("dsfront-multislot-{}.table", std::process::id()));
+        t.save(&path, 3600).unwrap();
+        let mut t2 = SessionTable::new(100, 1 << 20);
+        t2.load(&path, 3600).unwrap();
+        assert_eq!(t2.sessions.get(&p0.session_id).unwrap().ablit, 0);
+        assert_eq!(t2.sessions.get(&p1.session_id).unwrap().ablit, 1);
+        assert_eq!(t2.sessions.get(&p2.session_id).unwrap().ablit, 2);
+        let _ = std::fs::remove_file(&path);
     }
 }

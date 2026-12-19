@@ -493,7 +493,7 @@ struct Args {
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
   int vit_beside_sms = 8;  // --vit-beside-sms N (serve with vision weights): the image encoder beside decode on a green context of N SMs; 0: in place
   std::string vision_weights;  // --vision-weights FILE: this rank's quarter of the image encoder (dsw_convert --vision), loaded before the store is sized
-  std::string ablit;          // --ablit FILE: the runtime abliteration (model/ablit.h); requests opt in per request
+  std::vector<std::string> ablit;  // --ablit FILE (repeatable, up to kMaxSlots): runtime abliterations; requests opt in per slot
   int node_stats_port = 9760;  // serve: the dashboard's node sampler on this rank's first link address (0: none)
   std::string node_stats_addr, node_stats_rails[2];  // from the fleet file: that address (or RANK<r>_STATS_IP) and the rails' devices
   int spec_drafts = -1;  // -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
@@ -688,7 +688,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--no-draft-head4") a.draft_head4 = false;
     else if (s == "--draft-markov8") a.draft_markov8 = true;
     else if (s == "--no-draft-markov8") a.draft_markov8 = false;
-    else if (s == "--ablit") a.ablit = val();
+    else if (s == "--ablit") a.ablit.push_back(val());
     else if (s == "--node-stats-port") a.node_stats_port = std::atoi(val().c_str());
     else if (s == "--tree-probe") a.tree_probe = val();
     else if (s == "--tree-sib") a.tree_sib = std::atoi(val().c_str());

@@ -646,16 +646,18 @@ void Model::Impl::ffn_p(int L, int M) {
   rs_join(p, st, 1);
   // the abliteration's shared-expert share: every rank's dot products of every row (each rank holds its 576 of the
   // intermediate units), gathered on every rank (a collective: a rank without rows of its own takes part)
-  const bool ab_sh = pf_ablit != 0.f && ab.s[L][1] != 0.f;
+  const int ab_slot = ablit::slot_of(pf_ablit);
+  const bool ab_sh = ab.slot_shexp(ab_slot, L);
   if (ab_sh) {
     const uint8_t *hq, *hs;
     dsk::moe_prefill_shared(p.rs->moe_ws, M, kExperts, &hq, &hs);
-    ablit::shexp_dots(ab, L, M, hq, 576, hs, 18, st);
+    ablit::shexp_dots(ab, L, M, hq, 576, hs, 18, st, ab_slot);
     comm::allgather(ch, ab.c_part, ab.c_all, (size_t)((M + 1) & ~1) * ablit::kK * 4, st);
   }
   if (n == 0) return;
   if (fuses) ops::f32_to_bf16(p.ysum, p.rs->sub, n * kDim, st);
   if (ab_sh) ablit::shexp_apply_bf16(U(p.rs->sub), n, kDim, r0, M, ab, L, pf_ablit, st);
+  if (ab.slot_ffn_all(ab_slot, L)) ablit::ffn_rows_bf16_lam(U(p.rs->sub), n, kDim, ab, L, pf_ablit, st);
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;

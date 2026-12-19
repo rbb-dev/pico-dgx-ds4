@@ -226,7 +226,7 @@ pub(super) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
 /// for the ablit path), the dashboard's key label, the sampling as this server sets it, and the body for --dump-dir.
 struct Asked {
     model: String,
-    ablit: Option<bool>,
+    ablit: Option<u8>,
     key_label: String,
     temperature: f32,
     top_p: f32,
@@ -240,12 +240,14 @@ struct Asked {
 /// web search tool (which this server does not run) is dropped from the request rather than refused; the image token spelled as
 /// this checkpoint's tokenizer spells id 129264 (`IMAGE_PLACEHOLDER`; recipe's default spelling, `<｜image｜>`, is not in it).
 fn options(cfg: &ServerConfig) -> ConversionOptions {
+    let aliases = cfg.effective_ablit_aliases();
     let mut names = vec![(cfg.model_name.clone(), ModelVersion::DeepseekV41Flash)];
-    if cfg.ablit_alias {
-        names.push((format!("{}-ablit", cfg.model_name), ModelVersion::DeepseekV41Flash));
+    for suffix in &aliases {
+        names.push((format!("{}-{suffix}", cfg.model_name), ModelVersion::DeepseekV41Flash));
     }
     // the older engine's names, which `resolve_model` lets through under the name sent
-    names.extend(crate::served::legacy_names(&cfg.model_name, cfg.ablit_alias).into_iter().map(|(n, _)| (n, ModelVersion::DeepseekV41Flash)));
+    let has_ablit = aliases.iter().any(|&s| s == "ablit");
+    names.extend(crate::served::legacy_names(&cfg.model_name, has_ablit).into_iter().map(|(n, _)| (n, ModelVersion::DeepseekV41Flash)));
     ConversionOptions::new()
         .with_model_versions_by_name(names)
         .with_default_thinking_mode(cfg.default_thinking)

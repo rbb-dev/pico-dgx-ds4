@@ -26,6 +26,8 @@ fn usage() -> ! {
                                 the plain path). On the default name the 1017 engine's two names,
                                 deepseek-v4.1-flash-1017 and deepseek-v4.1-flash-1017-ablit, are still
                                 answered as they were (the same two paths, the reply under the name sent)
+      --ablit-alias SUFFIX      serve NAME-SUFFIX on the next --ablit slot (repeatable, up to 4;
+                                default: `ablit` unless --no-ablit-alias)
       --no-ablit-alias          serve NAME only
       --max-tokens N            default and cap for max_tokens: 1048576
       --thinking                thinking on when a request does not say (the default)
@@ -200,10 +202,25 @@ fn serve(args: &[String]) {
     let mut dashboard_hosts: Vec<String> = vec!["localhost".into()];
     dashboard_hosts.extend(listen.iter().map(|a| a.ip().to_string()));
     dashboard_hosts.extend(opts(args, "--dashboard-host").into_iter().map(|h| h.to_ascii_lowercase()));
+    let no_ablit = args.iter().any(|a| a == "--no-ablit-alias");
+    let ablit_aliases = opts(args, "--ablit-alias");
+    if no_ablit && !ablit_aliases.is_empty() {
+        eprintln!("cannot pass both --no-ablit-alias and --ablit-alias");
+        std::process::exit(2);
+    }
+    if ablit_aliases.len() > 4 {
+        eprintln!("at most 4 --ablit-alias flags are supported");
+        std::process::exit(2);
+    }
+    if ablit_aliases.iter().any(|s| s.is_empty()) {
+        eprintln!("--ablit-alias requires a non-empty suffix");
+        std::process::exit(2);
+    }
     let mut cfg = ServerConfig {
         dashboard_hosts,
         model_name: opt(args, "--model-name").unwrap_or_else(|| dsfront::served::MODEL_NAME.into()),
-        ablit_alias: !args.iter().any(|a| a == "--no-ablit-alias"),
+        ablit_alias: !no_ablit,
+        ablit_aliases,
         api_key,
         max_tokens_cap: parse_opt(args, "--max-tokens", dsfront::served::MAX_TOKENS),
         default_thinking: dsfront::served::default_thinking(args),

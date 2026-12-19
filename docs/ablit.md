@@ -8,15 +8,16 @@ batch, and a request picks per request.
 
 ## Serving it
 
-Start every rank with `--ablit FILE` (below). With the services of [setup.md](setup.md), put `ablit.bin` on rank 0 only: the start helper copies it to the workers at every start. The front-end then serves two model names from the one engine:
-`--model-name NAME` runs the checkpoint as published, and `NAME-ablit` runs the same request with the edit applied.
-`GET /v1/models` lists both, a request picks one with its `model` field (names match exactly), and the response's
+Start every rank with `--ablit FILE` (repeatable, up to 4 slots). With one `--ablit FILE` and the services of [setup.md](setup.md), put `ablit.bin` on rank 0 only: the start helper copies it to the workers at every start. The front-end then serves two model names from the one engine:
+`--model-name NAME` runs the checkpoint as published (slot 0), and `NAME-ablit` runs the same request with slot 1 applied.
+With multiple `--ablit FILE` flags (slots 1..4), pass matching repeatable `--ablit-alias SUFFIX` flags on `dsfront` (for example `--ablit-alias ablit --ablit-alias derisked` serves `NAME`, `NAME-ablit` on slot 1, and `NAME-derisked` on slot 2 simultaneously in the same batch).
+`GET /v1/models` lists `NAME` and every configured alias, a request picks one with its `model` field (names match exactly), and the response's
 `model` is the name the request asked for; any other `model` runs as `NAME`. On the default `NAME`, `deepseek-v4.1-flash-1214`,
-the names `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit` are still accepted (the plain path and the edit, the response
-under the name sent), so existing clients keep working; `/v1/models` does not list them, and a front-end started with its own `--model-name` has no such names. Conversations on the two names never share
-a session, since a session is keyed by its weights path too. `--no-ablit-alias` on the front-end serves `NAME` only.
-The front-end does not know whether the engine has a file: without `--ablit` a request for `NAME-ablit` runs as published,
-so serve the second name only with the file loaded.
+the names `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash-1017-ablit` are still accepted (the plain path and slot 1, the response
+under the name sent), so existing clients keep working; `/v1/models` does not list them, and a front-end started with its own `--model-name` has no such names. Conversations on different slots never share
+a session, since a session is keyed by its slot index (`0..=15`) in both memory and saved tables. `--no-ablit-alias` on the front-end serves `NAME` only.
+The front-end does not know whether the engine has a file: without `--ablit` a request for an alias runs as published,
+so serve each alias only with its corresponding slot loaded.
 
 ## The file
 
@@ -39,6 +40,18 @@ subspace, strength 1.6 on wo_b and on the shared expert of every layer 0-39: 80 
 `G = W2^T Q` from the checkpoint's shared expert (`[2304][2]`) make a 778,624-byte file (the script prints the size and the sha256 of what it wrote). Every rank reads the same file
 (`--ablit FILE`) and keeps its G rows `[576 r, 576 r + 576)`, the intermediate units it holds.
 
+## File format (`DSGB10AB` v1 and v2)
+
+Header (64 bytes, little-endian): magic `DSGB10AB`, six `u32` words `(version, layers, dim, inter, k, flags)`, and the 32-byte sha256 of the source edit.
+
+- **v1** (`flags == 0`): shared `Q f32 [dim][k]`, `scales f32 [layers][2]`, `G f32 [layers][inter][k]`.
+- **v2** (`flags` bitmask: `1` = per-layer `Q`, `2` = per-layer row-scale `R`, `4` = full FFN output projection):
+  - `Q`: `f32 [layers][dim][k]` when bit 0 is set, else shared `f32 [dim][k]`.
+  - `scales`: `f32 [layers][2]`.
+  - `G`: `f32 [layers][inter][k]` when bit 2 is **clear** (omitted when bit 2 is set).
+  - `R` (when bit 1 is set): `f32 [layers][dim]`, static per-row L2 norm-restoration factor `‖W_stock[i]‖₂ / ‖W_proj[i]‖₂` applied to `wo_b`'s output (`y'_i = R[L][i] * (y_i - s Q_L[i] (Q_L^T y))`). Because `diag(R_L) (I - s Q_L Q_L^T)` is linear, it commutes with TP=4 all-reduce and runs in the same single `k_rows` kernel without FP8 weight requantization.
+  - Full FFN output projection (bit 2, `kFlagFfnAll`): `scales[L][1]` projects `Q` out of the combined FFN output (`ymoe` in decode/wide, `sub` in prefill — covering both shared and all routed experts simultaneously) directly via `k_rows`, with no `G` matrix or prefill all-gather.
+
 ## What the engine does
 
 - wo_b is row-parallel: each rank's partial sum is full length before the all-reduce, so each rank projects its own
@@ -50,15 +63,14 @@ subspace, strength 1.6 on wo_b and on the shared expert of every layer 0-39: 80 
 - Prefill (a chunk is one session's): attention's sums are projected on each rank's own rows; the shared expert's dot
   products of every row are all-gathered (8 bytes a row) and each rank corrects its rows. CED's replay goes through the
   same code.
-- A row's strength is its session's `Sampling::ablit` (the front-end's SUBMIT flag `kFlagAblit`) times the layer's s.
-  The step kernels read it from the step input (`StepSamp::ablit`), so the captured graphs serve both kinds of rows; a
-  row at 0 keeps its bits. Prefill skips the edit's launches when the chunk's session does not ask for it.
+- A row's variant slot is its session's `Sampling::ablit` (`0` = stock, `1..4` = loaded `--ablit` slot, encoded in `kFlagAblit` + bits 16..19 of `SubmitFlags`).
+  One kernel launch per active layer reads the slot table and serves mixed batches of stock and all loaded variants in the same captured graph; a
+  row at slot 0 keeps its bits. Prefill skips the edit's launches when the chunk's session is at slot 0.
 - Without `--ablit` nothing is launched.
 
-Cost (estimated, not timed on its own): with `--ablit` on, one launch per edited site and layer and step (80 for this
-edit), each a few microseconds; an edited row reads its 5,120 values once more.
+Cost (estimated, not timed on its own): with `--ablit` on, one launch per active site and layer and step regardless of
+how many slots are loaded (up to 4), each a few microseconds; an edited row reads its 5,120 values once more.
 
 ## Tests
 
-`model/tests/ablit_test` (one GB10): the file's per-rank G slices; the projected rows against a double-precision
-reference; the rows without the edit bit for bit; the prefill pair against the reference with the gather done by copies.
+`model/tests/ablit_test` (one GB10): v1 per-rank G slices; v2 per-layer Q + per-row R loading; simultaneous mixed batches of stock (slot 0), v1 (slot 1), and v2 (slot 2) against a double-precision reference; rows at slot 0 bit for bit; prefill paths for both v1 and v2.

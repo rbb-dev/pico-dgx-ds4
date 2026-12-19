@@ -682,9 +682,12 @@ fn chat_renders_as_deepseek_recipe_does() {
 #[test]
 fn chat_model_names_resolve_to_a_weights_path() {
     let a = answer(&cfg(), &json!({"model": "m-ablit", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
-    assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m-ablit", Some(true)));
+    assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m-ablit", Some(1)));
     let a = answer(&cfg(), &json!({"model": "other", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
     assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m", None));
+    let multi = ServerConfig { ablit_aliases: vec!["ablit".into(), "derisked".into()], ..cfg() };
+    let a = answer(&multi, &json!({"model": "m-derisked", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    assert_eq!((a.asked.model.as_str(), a.asked.ablit), ("m-derisked", Some(2)));
 }
 
 #[test]
@@ -693,9 +696,9 @@ fn chat_1017_names_still_convert() {
     let ask = |c: &ServerConfig, m: &str| answer(c, &json!({"model": m, "messages": [{"role": "user", "content": "hi"}]})).map(|a| (a.asked.model.clone(), a.asked.ablit));
     let (new, old) = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017");
     assert_eq!(ask(&served, new).unwrap(), (new.to_string(), None));
-    assert_eq!(ask(&served, &format!("{new}-ablit")).unwrap(), (format!("{new}-ablit"), Some(true)));
+    assert_eq!(ask(&served, &format!("{new}-ablit")).unwrap(), (format!("{new}-ablit"), Some(1)));
     assert_eq!(ask(&served, old).unwrap(), (old.to_string(), None));
-    assert_eq!(ask(&served, &format!("{old}-ablit")).unwrap(), (format!("{old}-ablit"), Some(true)));
+    assert_eq!(ask(&served, &format!("{old}-ablit")).unwrap(), (format!("{old}-ablit"), Some(1)));
     assert_eq!(ask(&served, "other").unwrap(), (new.to_string(), None));
     assert_eq!(ask(&cfg(), old).unwrap(), ("m".to_string(), None));
 }

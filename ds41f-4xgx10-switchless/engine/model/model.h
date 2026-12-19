@@ -35,7 +35,7 @@ struct Sampling {
   int32_t top_k = 0;        // 0: off
   int32_t n_top = 0;        // top logprobs per row, 0..ops::kTopLogprobs
   uint64_t seed = 0;
-  float ablit = 0.f;  // 1: the runtime abliteration (Options::ablit) on this request's rows; 0: the checkpoint's model
+  float ablit = 0.f;  // 0: the checkpoint's model; 1..kMaxSlots: the corresponding Options::ablit file
 };
 // A session's sampling as a step's input carries it, every field: every step kind (one session, batch, batch spec)
 // builds its input with this one function, so a field such as the abliteration's strength (read per row by
@@ -205,8 +205,8 @@ struct Options {
   // EXPERIMENT, bench only (docs/engine.md, "Draft trees"): every spec step's draft pass also runs the
   // drafter's probe (dspark::Draft::probe) along SpecCfg::probe, into SampleOut::probe
   bool tree_probe = false;
-  // the runtime abliteration (model/ablit.h, tools/ablit/make_ablit.py): its file; empty: none (Sampling::ablit is ignored)
-  std::string ablit;
+  // runtime abliterations (model/ablit.h, tools/ablit/make_ablit.py): 1-based slots, empty = none (Sampling::ablit ignored)
+  std::vector<std::string> ablit;
   // the hand-over proof's MemAvailable tolerance is at least 256 MiB; this is the null control's spread (MiB) when that is larger
   int lend_null_mib = 0;
   PScan pscan = PScan::Off;  // --pscan off|ext|all: which step graphs split the decode index scan over the ranks

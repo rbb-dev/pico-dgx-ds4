@@ -703,11 +703,11 @@ async fn a_plan_whose_request_was_dropped_is_given_up() {
     text.push_special("<｜Assistant｜>");
     text.push_special("</think>");
     // polled once (the plan starts on its blocking thread), then dropped before the plan comes back
-    let _ = tokio::time::timeout(Duration::ZERO, plan_owned(&r.app, text.clone(), false, Vec::new())).await;
+    let _ = tokio::time::timeout(Duration::ZERO, plan_owned(&r.app, text.clone(), 0, Vec::new())).await;
     tokio::time::sleep(Duration::from_millis(500)).await; // the plan of a short prompt is made in milliseconds
     assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 0, "no session is left in a request");
     // the same for a plan dropped after it came back, before its SUBMIT (the guard)
-    let (_plan, planned) = plan_owned(&r.app, text, false, Vec::new()).await.ok().expect("the plan is made");
+    let (_plan, planned) = plan_owned(&r.app, text, 0, Vec::new()).await.ok().expect("the plan is made");
     assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 1);
     drop(planned);
     assert_eq!(r.app.sessions.lock().unwrap().busy_count(), 0, "the guard gave the session up");

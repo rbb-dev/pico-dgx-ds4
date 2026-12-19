@@ -81,9 +81,12 @@ enum SubmitFlags : uint32_t {
   // vision (docs/vision.md): after prompt[], uint32 n_images, ImageSpan spans[n_images], then the spans' rows,
   // bf16 [sum rows][5120] in span order. Only image requests set it; a text SUBMIT is unchanged.
   kFlagImages = 8,
-  // ablated weights path: the request runs with the ablation direction applied. Sessions are kept per flag: the
-  // front-end never continues or forks a session with a request of the other flag.
+  // ablated weights path: the request runs with the ablation direction applied. Sessions are kept per slot: the
+  // front-end never continues or forks a session with a request of another slot. kFlagAblit alone selects slot 1
+  // (backwards-compatible); bits 16..19 carry slot 1..15 when multiple --ablit files are loaded.
   kFlagAblit = 16,
+  kFlagAblitSlotShift = 16,
+  kFlagAblitSlotMask = 0xFu << 16,
   // vision, pixels (server/pixels.h): the image part carries the images' u8 pixels and their grids instead of rows. Never with kFlagImages
   // (both: malformed). On a connection of either version, with or without kFlagPrefix; it changes no frame the engine sends.
   kFlagPixels = 32,
@@ -101,6 +104,12 @@ enum SubmitFlags : uint32_t {
   // the key up in its stored results before it asks for the pixels; a hit needs none. Only on a connection of kVersionKeys (on an older connection it is malformed).
   kFlagImageKeys = 256,
 };
+
+// The requested runtime-abliteration slot (0 = stock, 1..15 = loaded --ablit slot).
+inline uint32_t ablit_slot(uint32_t flags) {
+  const uint32_t s = (flags & kFlagAblitSlotMask) >> kFlagAblitSlotShift;
+  return s ? s : ((flags & kFlagAblit) ? 1u : 0u);
+}
 
 // With kFlagPrefix, directly after the SubmitHeader: the history entry's epoch (the DONE that taught it) and how many of its ids
 // the prompt begins with. The entry is the session's, or with a base_session_id the base's, at the factor of the built prompt.

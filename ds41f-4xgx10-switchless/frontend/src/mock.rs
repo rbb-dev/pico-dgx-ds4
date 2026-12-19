@@ -21,7 +21,7 @@
 //! `MOCK_THINK_LOOP_REFUSED`: as `MOCK_THINK_LOOP`, and the follow-up that ends the reasoning is refused as past the context.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_ABLIT, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
+use crate::protocol::{read_frame, Caps, ConfigFrame, Done, DoneReason, DoneTail, EngineStats, Frame, HelloEngine, Stage, Staged, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PIXELS, FLAG_PIXELS_PULL, STAGED_CLOSED, STAGED_GRANTED, STAGED_MAY_READ_AGAIN, STAGED_READ_ENDED, STAGED_REFUSED, STAGE_FINAL, VERSION, VERSION_KEYS, VERSION_LEASE, VERSION_PREFIX, VERSION_PULL, VERSION_REFUSE};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -111,7 +111,7 @@ const BYTES_PER_POSITION: u64 = 890;
 /// continues it must name (new when the history loses or rewrites a position below `n_reported`) and how many ids the last DONE reported.
 struct Entry {
     hist: Vec<u32>,
-    ablit: bool,
+    ablit: u8,
     epoch: u64,
     n_reported: usize,
 }
@@ -729,12 +729,12 @@ async fn generate(
         let _ = tx.send(Frame::Done(done).encode());
         return;
     }
-    let ablit = s.flags & FLAG_ABLIT != 0;
+    let ablit = crate::protocol::ablit_slot(s.flags);
     let cached = {
         let ss = sessions.lock().unwrap();
         let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
         if hist.is_some_and(|h| h.ablit != ablit) {
-            // rank 0 never continues or forks a session across the two weights paths
+            // rank 0 never continues or forks a session across two weights paths
             drop(ss);
             done.error = "session was made on the other weights path".into();
             let _ = tx.send(Frame::Done(done).encode());
@@ -760,8 +760,9 @@ async fn generate(
     let t_first = Instant::now();
     done.prefill_us = (t_first - t0).as_micros() as u64;
 
-    if ablit && !script.endless {
-        script.body.insert_str(0, "[ablit] ");
+    if ablit > 0 && !script.endless {
+        let tag = if ablit == 1 { "[ablit] ".to_string() } else { format!("[ablit{ablit}] ") };
+        script.body.insert_str(0, &tag);
     }
     let pre = cfg.tok.encode(&script.prefix);
     let plain = |t: &str| -> Vec<u32> { t.chars().flat_map(|c| cfg.tok.encode(c.encode_utf8(&mut [0; 4]))).collect() };
